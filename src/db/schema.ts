@@ -40,21 +40,26 @@ export const discordAccounts = pgTable('discord_accounts', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
-// 3. Google Accounts
-export const googleAccounts = pgTable('google_accounts', {
-  id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
-    .notNull()
-    .unique(),
-  googleSub: text('google_sub').notNull(),
-  email: text('email').notNull(),
-  scope: text('scope').notNull().default('https://www.googleapis.com/auth/drive.readonly'),
-  encryptedAccessToken: text('encrypted_access_token'),
-  tokenExpiresAt: timestamp('token_expires_at'),
-  driveConnected: boolean('drive_connected').notNull().default(true),
-  updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
+// 3. Google Accounts (supports multiple connected Drive accounts per user)
+export const googleAccounts = pgTable(
+  'google_accounts',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    googleSub: text('google_sub').notNull(),
+    email: text('email').notNull(),
+    label: text('label').notNull().default('Primary Drive'),
+    scope: text('scope').notNull().default('https://www.googleapis.com/auth/drive.readonly'),
+    encryptedAccessToken: text('encrypted_access_token'),
+    tokenExpiresAt: timestamp('token_expires_at'),
+    driveConnected: boolean('drive_connected').notNull().default(true),
+    status: text('status').notNull().default('connected'), // 'connected' | 'expired' | 'disconnected'
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('google_accounts_user_email_idx').on(table.userId, table.email)]
+);
 
 // 4. Drive Files
 export const driveFiles = pgTable(
@@ -64,11 +69,16 @@ export const driveFiles = pgTable(
     ownerUserId: integer('owner_user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
+    googleAccountId: integer('google_account_id').references(() => googleAccounts.id, {
+      onDelete: 'set null',
+    }),
     driveFileId: text('drive_file_id').notNull(),
     name: text('name').notNull(),
     mimeType: text('mime_type').notNull(),
     sizeBytes: text('size_bytes').notNull().default('0'),
     durationSec: integer('duration_sec').notNull().default(0),
+    videoWidth: integer('video_width'),
+    videoHeight: integer('video_height'),
     thumbnailUrl: text('thumbnail_url'),
     driveCreatedTime: text('drive_created_time'),
     canDownload: boolean('can_download').notNull().default(true),
@@ -102,9 +112,16 @@ export const movies = pgTable(
       .notNull(),
     publisherName: text('publisher_name').notNull(),
     visibility: text('visibility').notNull().default('public'), // 'public' | 'unlisted' | 'private'
+    unlistedToken: text('unlisted_token'),
     sharingConsentConfirmed: boolean('sharing_consent_confirmed').notNull().default(true),
+    mediaFormat: text('media_format').notNull().default('MP4 (H.264)'),
+    qualityLabel: text('quality_label').notNull().default('1080p HD'),
+    audioTracksJson: text('audio_tracks_json').notNull().default('["Original Audio"]'),
+    subtitleTracksJson: text('subtitle_tracks_json').notNull().default('[]'),
+    revokedAt: timestamp('revoked_at'),
     viewsCount: integer('views_count').notNull().default(0),
     likesCount: integer('likes_count').notNull().default(0),
+    commentsCount: integer('comments_count').notNull().default(0),
     isFeatured: boolean('is_featured').notNull().default(false),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
@@ -181,7 +198,10 @@ export const watchRooms = pgTable(
     visibility: text('visibility').notNull().default('public'), // 'public' | 'private'
     accessMode: text('access_mode').notNull().default('open'), // 'open' | 'approval' | 'invite_only'
     passwordHash: text('password_hash'),
+    allowCallMembers: boolean('allow_call_members').notNull().default(false),
+    allowedCallMemberIdsJson: text('allowed_call_member_ids_json').notNull().default('[]'),
     status: text('status').notNull().default('active'), // 'active' | 'ended'
+    closeReason: text('close_reason'),
     allowMemberInvites: boolean('allow_member_invites').notNull().default(true),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     endedAt: timestamp('ended_at'),
@@ -293,23 +313,124 @@ export const notifications = pgTable(
   (table) => [index('notifications_user_created_idx').on(table.userId, table.createdAt)]
 );
 
+// 15. Movie Comments
+export const movieComments = pgTable(
+  'movie_comments',
+  {
+    id: serial('id').primaryKey(),
+    movieId: integer('movie_id')
+      .references(() => movies.id, { onDelete: 'cascade' })
+      .notNull(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    authorName: text('author_name').notNull(),
+    authorAvatar: text('author_avatar'),
+    content: text('content').notNull(),
+    editedAt: timestamp('edited_at'),
+    deletedAt: timestamp('deleted_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('movie_comments_movie_created_idx').on(table.movieId, table.createdAt)]
+);
+
+// 16. Movie & Comment Reports (Moderation)
+export const movieReports = pgTable(
+  'movie_reports',
+  {
+    id: serial('id').primaryKey(),
+    movieId: integer('movie_id')
+      .references(() => movies.id, { onDelete: 'cascade' })
+      .notNull(),
+    commentId: integer('comment_id').references(() => movieComments.id, { onDelete: 'set null' }),
+    reporterUserId: integer('reporter_user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    reason: text('reason').notNull(),
+    details: text('details'),
+    status: text('status').notNull().default('open'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('movie_reports_movie_idx').on(table.movieId)]
+);
+
+// 17. Host Transfer Records
+export const hostTransfers = pgTable(
+  'host_transfers',
+  {
+    id: serial('id').primaryKey(),
+    roomId: integer('room_id')
+      .references(() => watchRooms.id, { onDelete: 'cascade' })
+      .notNull(),
+    fromUserId: integer('from_user_id').references(() => users.id, { onDelete: 'set null' }),
+    toUserId: integer('to_user_id').references(() => users.id, { onDelete: 'set null' }),
+    reason: text('reason').notNull(), // 'host_left' | 'host_disconnected' | 'manual_transfer'
+    playbackPositionSec: doublePrecision('playback_position_sec').notNull().default(0),
+    wasPlaying: boolean('was_playing').notNull().default(false),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('host_transfers_room_idx').on(table.roomId)]
+);
+
+// 18. Independent User Watch History
+export const watchHistory = pgTable(
+  'watch_history',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    movieId: integer('movie_id')
+      .references(() => movies.id, { onDelete: 'cascade' })
+      .notNull(),
+    roomId: integer('room_id').references(() => watchRooms.id, { onDelete: 'set null' }),
+    roomCode: text('room_code').notNull(),
+    hostName: text('host_name').notNull(),
+    joinedAt: timestamp('joined_at').defaultNow().notNull(),
+    leftAt: timestamp('left_at'),
+    lastPositionSec: doublePrecision('last_position_sec').notNull().default(0),
+    durationSec: integer('duration_sec').notNull().default(0),
+    completed: boolean('completed').notNull().default(false),
+    terminationReason: text('termination_reason').notNull().default('active'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('watch_history_user_created_idx').on(table.userId, table.createdAt),
+    uniqueIndex('watch_history_user_room_idx').on(table.userId, table.roomCode),
+  ]
+);
+
+// 19. Security & Permission Audit Logs
+export const auditLogs = pgTable(
+  'audit_logs',
+  {
+    id: serial('id').primaryKey(),
+    actorUserId: integer('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    action: text('action').notNull(),
+    resourceType: text('resource_type').notNull(),
+    resourceId: text('resource_id').notNull(),
+    metadataJson: text('metadata_json').notNull().default('{}'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('audit_logs_actor_created_idx').on(table.actorUserId, table.createdAt)]
+);
+
 // Relations
 export const usersRelations = relations(users, ({ one, many }) => ({
   discordAccount: one(discordAccounts, {
     fields: [users.id],
     references: [discordAccounts.userId],
   }),
-  googleAccount: one(googleAccounts, {
-    fields: [users.id],
-    references: [googleAccounts.userId],
-  }),
+  googleAccounts: many(googleAccounts),
   driveFiles: many(driveFiles),
   movies: many(movies),
   likes: many(movieLikes),
+  comments: many(movieComments),
   views: many(movieViews),
   watchlists: many(watchlists),
   hostedRooms: many(watchRooms),
   participations: many(roomParticipants),
+  watchHistory: many(watchHistory),
   notifications: many(notifications),
 }));
 

@@ -209,6 +209,7 @@ export interface RoomAccessCheckInput {
   hasValidInvite: boolean;
   hasPassword: boolean;
   passwordValid: boolean;
+  isDirectCallMemberAuthorized?: boolean;
 }
 
 export type RoomAccessDecision =
@@ -223,6 +224,9 @@ export function evaluateRoomAccess(input: RoomAccessCheckInput): RoomAccessDecis
     return { allowed: false, nextStatus: 'denied', reason: 'You were removed from this room by the host.' };
   }
   if (input.existingStatus === 'joined') {
+    return { allowed: true, nextStatus: 'joined' };
+  }
+  if (input.isDirectCallMemberAuthorized) {
     return { allowed: true, nextStatus: 'joined' };
   }
 

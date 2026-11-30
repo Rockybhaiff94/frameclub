@@ -1,3 +1,13 @@
+export interface GoogleDriveAccountSummary {
+  id: number;
+  email: string;
+  label: string;
+  status: 'connected' | 'expired' | 'disconnected';
+  scope: string;
+  driveConnected: boolean;
+  updatedAt: string;
+}
+
 export interface UserProfile {
   id: number;
   uid: string;
@@ -8,6 +18,7 @@ export interface UserProfile {
   provider: 'guest' | 'discord' | 'firebase';
   driveConnected: boolean;
   driveEmail: string | null;
+  driveAccounts?: GoogleDriveAccountSummary[];
   discordConnected: boolean;
   discordUsername: string | null;
 }
@@ -28,6 +39,10 @@ export interface MovieItem {
   visibility: 'public' | 'unlisted' | 'private';
   viewsCount: number;
   likesCount: number;
+  commentsCount?: number;
+  mediaFormat?: string;
+  qualityLabel?: string;
+  unlistedToken?: string | null;
   isFeatured: boolean;
   createdAt: string;
   isLiked: boolean;
@@ -38,8 +53,46 @@ export interface MovieItem {
   activeRoomViewers: number;
 }
 
+export interface MovieCommentItem {
+  id: number;
+  movieId: number;
+  userId: number;
+  authorName: string;
+  authorAvatar: string | null;
+  content: string;
+  editedAt: string | null;
+  createdAt: string;
+}
+
+export interface MovieDetailsResponse {
+  movie: MovieItem;
+  comments: MovieCommentItem[];
+  activeRooms: WatchRoomSummary[];
+  audioTracks: string[];
+  subtitleTracks: string[];
+  canManage: boolean;
+}
+
+export interface WatchHistoryEntry {
+  id: number;
+  movieId: number;
+  movieTitle: string;
+  moviePosterUrl: string;
+  movieGenre: string;
+  roomId: number | null;
+  roomCode: string;
+  hostName: string;
+  joinedAt: string;
+  leftAt: string | null;
+  lastPositionSec: number;
+  durationSec: number;
+  completed: boolean;
+  terminationReason: string;
+}
+
 export interface DriveVideoItem {
   driveFileId: string;
+  googleAccountId?: number | null;
   name: string;
   mimeType: string;
   sizeBytes: number;
@@ -98,6 +151,8 @@ export interface WatchRoomSummary {
   visibility: 'public' | 'private';
   accessMode: 'open' | 'approval' | 'invite_only';
   hasPassword: boolean;
+  allowCallMembers?: boolean;
+  allowedCallMemberIds?: string[];
   status: 'active' | 'ended';
   viewerCount: number;
   isPlaying: boolean;

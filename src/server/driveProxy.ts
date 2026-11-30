@@ -90,19 +90,66 @@ export async function fetchGoogleDriveFileMeta(
   return (await resp.json()) as RawDriveFile;
 }
 
+const MAX_CONCURRENT_STREAMS = 48;
+
+interface ActiveStreamHandle {
+  id: string;
+  movieId: number;
+  roomId?: number;
+  abort: () => void;
+}
+
+const activeStreams = new Map<string, ActiveStreamHandle>();
+
+export function getActiveStreamCount(): number {
+  return activeStreams.size;
+}
+
+export function cancelStreamsForRoom(roomId: number): number {
+  let cancelled = 0;
+  for (const handle of Array.from(activeStreams.values())) {
+    if (handle.roomId === roomId) {
+      handle.abort();
+      activeStreams.delete(handle.id);
+      cancelled += 1;
+    }
+  }
+  return cancelled;
+}
+
+export function cancelStreamsForMovie(movieId: number): number {
+  let cancelled = 0;
+  for (const handle of Array.from(activeStreams.values())) {
+    if (handle.movieId === movieId) {
+      handle.abort();
+      activeStreams.delete(handle.id);
+      cancelled += 1;
+    }
+  }
+  return cancelled;
+}
+
 /**
  * Proxies byte-range video streaming directly from Google Drive API (`alt=media`)
- * while preserving HTTP 206 Partial Content seeking and keeping OAuth credentials strictly server-side.
+ * while preserving HTTP 206 Partial Content seeking, enforcing connection limits,
+ * supporting immediate stream cancellation on session close or owner revocation,
+ * and keeping OAuth credentials strictly server-side.
  */
 export async function proxyGoogleDriveStream(
   req: Request,
   res: Response,
   accessToken: string,
   driveFileId: string,
-  fallbackMimeType = 'video/mp4'
+  fallbackMimeType = 'video/mp4',
+  context?: { movieId: number; roomId?: number }
 ): Promise<void> {
   if (!/^[a-zA-Z0-9_-]{8,128}$/.test(driveFileId)) {
     res.status(400).json({ error: 'Invalid Drive file ID.' });
+    return;
+  }
+
+  if (activeStreams.size >= MAX_CONCURRENT_STREAMS) {
+    res.status(503).json({ error: 'Streaming capacity reached. Please retry in a moment.' });
     return;
   }
 
@@ -114,15 +161,34 @@ export async function proxyGoogleDriveStream(
     upstreamHeaders.Range = rangeHeader.trim();
   }
 
-  const upstream = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&supportsAllDrives=true`,
-    { headers: upstreamHeaders }
-  );
+  const abortController = new AbortController();
+  const timeout = setTimeout(() => abortController.abort(), 45_000);
+
+  let upstream: globalThis.Response;
+  try {
+    upstream = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&supportsAllDrives=true`,
+      { headers: upstreamHeaders, signal: abortController.signal }
+    );
+  } catch {
+    clearTimeout(timeout);
+    if (!res.headersSent) {
+      res.status(504).json({ error: 'Upstream Google Drive stream timed out.' });
+    }
+    return;
+  }
+  clearTimeout(timeout);
 
   if (!upstream.ok && upstream.status !== 206) {
     if (upstream.status === 401 || upstream.status === 403) {
       res.status(403).json({
-        error: 'Google Drive stream authorization expired. The publisher must reconnect Google Drive.',
+        error: 'Google Drive stream authorization expired or quota restricted. The movie owner must reauthorize Google Drive.',
+      });
+      return;
+    }
+    if (upstream.status === 429) {
+      res.status(429).json({
+        error: 'Google Drive bandwidth quota temporarily exceeded for this file. Please try again later.',
       });
       return;
     }
@@ -151,13 +217,33 @@ export async function proxyGoogleDriveStream(
   }
 
   const nodeStream = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream);
-  req.on('close', () => {
-    nodeStream.destroy();
-  });
+  const streamId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  const cleanup = () => {
+    activeStreams.delete(streamId);
+    if (!nodeStream.destroyed) nodeStream.destroy();
+    abortController.abort();
+  };
+
+  if (context) {
+    activeStreams.set(streamId, {
+      id: streamId,
+      movieId: context.movieId,
+      roomId: context.roomId,
+      abort: () => {
+        cleanup();
+        if (!res.writableEnded) res.end();
+      },
+    });
+  }
+
+  req.on('close', cleanup);
+  res.on('finish', cleanup);
   nodeStream.on('error', () => {
+    cleanup();
     if (!res.headersSent) {
       res.status(502).end();
-    } else {
+    } else if (!res.writableEnded) {
       res.end();
     }
   });
@@ -165,13 +251,24 @@ export async function proxyGoogleDriveStream(
 }
 
 /**
- * Serves built-in Open Cinema MP4 files with full HTTP 206 Partial Content byte-range seeking.
+ * Serves built-in Open Cinema MP4 files with full HTTP 206 Partial Content byte-range seeking
+ * and active stream cancellation tracking.
  */
-export function streamLocalMediaFile(req: Request, res: Response, absoluteFilePath: string): void {
+export function streamLocalMediaFile(
+  req: Request,
+  res: Response,
+  absoluteFilePath: string,
+  context?: { movieId: number; roomId?: number }
+): void {
   const mediaRoot = path.resolve(process.cwd(), 'public', 'media');
   const resolved = path.resolve(absoluteFilePath);
   if (!resolved.startsWith(mediaRoot + path.sep) || !fs.existsSync(resolved)) {
     res.status(404).json({ error: 'Media stream not found.' });
+    return;
+  }
+
+  if (activeStreams.size >= MAX_CONCURRENT_STREAMS) {
+    res.status(503).json({ error: 'Streaming capacity reached. Please retry in a moment.' });
     return;
   }
 
@@ -183,6 +280,28 @@ export function streamLocalMediaFile(req: Request, res: Response, absoluteFilePa
   res.setHeader('Content-Type', 'video/mp4');
   res.setHeader('Cache-Control', 'public, max-age=3600');
 
+  const attachTracking = (stream: fs.ReadStream) => {
+    const streamId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const cleanup = () => {
+      activeStreams.delete(streamId);
+      if (!stream.destroyed) stream.destroy();
+    };
+    if (context) {
+      activeStreams.set(streamId, {
+        id: streamId,
+        movieId: context.movieId,
+        roomId: context.roomId,
+        abort: () => {
+          cleanup();
+          if (!res.writableEnded) res.end();
+        },
+      });
+    }
+    req.on('close', cleanup);
+    res.on('finish', cleanup);
+    stream.pipe(res);
+  };
+
   if (range) {
     const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
     if (!match) {
@@ -190,7 +309,9 @@ export function streamLocalMediaFile(req: Request, res: Response, absoluteFilePa
       return;
     }
     const start = match[1] ? Number.parseInt(match[1], 10) : 0;
-    const end = match[2] ? Math.min(Number.parseInt(match[2], 10), fileSize - 1) : Math.min(start + 1024 * 1024 - 1, fileSize - 1);
+    const end = match[2]
+      ? Math.min(Number.parseInt(match[2], 10), fileSize - 1)
+      : Math.min(start + 1024 * 1024 - 1, fileSize - 1);
 
     if (Number.isNaN(start) || Number.isNaN(end) || start >= fileSize || start > end) {
       res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
@@ -203,14 +324,12 @@ export function streamLocalMediaFile(req: Request, res: Response, absoluteFilePa
     res.setHeader('Content-Length', String(chunkSize));
 
     const stream = fs.createReadStream(resolved, { start, end });
-    req.on('close', () => stream.destroy());
-    stream.pipe(res);
+    attachTracking(stream);
     return;
   }
 
   res.status(200);
   res.setHeader('Content-Length', String(fileSize));
   const stream = fs.createReadStream(resolved);
-  req.on('close', () => stream.destroy());
-  stream.pipe(res);
+  attachTracking(stream);
 }
