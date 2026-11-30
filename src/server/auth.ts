@@ -1,0 +1,234 @@
+import type { NextFunction, Request, Response } from 'express';
+import { eq } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import { discordAccounts, googleAccounts, users } from '../db/schema.ts';
+import { adminAuth } from '../lib/firebase-admin.ts';
+import { verifySessionToken } from '../lib/security.ts';
+import type { UserProfile } from '../types.ts';
+import {
+  fallbackStore,
+  isDbConnectionError,
+  isUsingFallbackStore,
+  markDbFallbackActive,
+} from './fallbackStore.ts';
+
+export interface AuthedRequest extends Request {
+  authUser?: {
+    id: number;
+    uid: string;
+    username: string;
+    displayName: string;
+    email: string | null;
+    avatarUrl: string | null;
+    provider: 'guest' | 'discord' | 'firebase';
+  };
+}
+
+export async function upsertUserRecord(input: {
+  uid: string;
+  username: string;
+  displayName: string;
+  email?: string | null;
+  avatarUrl?: string | null;
+}) {
+  if (isUsingFallbackStore()) {
+    return fallbackStore.upsertUser(input);
+  }
+  try {
+    const [record] = await db
+      .insert(users)
+      .values({
+        uid: input.uid,
+        username: input.username,
+        displayName: input.displayName,
+        email: input.email ?? null,
+        avatarUrl: input.avatarUrl ?? null,
+      })
+      .onConflictDoUpdate({
+        target: users.uid,
+        set: {
+          displayName: input.displayName,
+          email: input.email ?? undefined,
+          avatarUrl: input.avatarUrl ?? undefined,
+          updatedAt: new Date(),
+        },
+      })
+      .returning();
+    return record;
+  } catch (error) {
+    if (isDbConnectionError(error)) {
+      markDbFallbackActive();
+      return fallbackStore.upsertUser(input);
+    }
+    console.error('Database user upsert failed:', error);
+    throw new Error('Unable to synchronize user account.', { cause: error });
+  }
+}
+
+export async function buildUserProfile(
+  userId: number,
+  provider: 'guest' | 'discord' | 'firebase'
+): Promise<UserProfile | null> {
+  if (isUsingFallbackStore()) {
+    return fallbackStore.buildUserProfile(userId, provider);
+  }
+  try {
+    const [u] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+    if (!u) return null;
+
+    const gAccounts = await db
+      .select()
+      .from(googleAccounts)
+      .where(eq(googleAccounts.userId, userId));
+    const [dAcc] = await db
+      .select()
+      .from(discordAccounts)
+      .where(eq(discordAccounts.userId, userId))
+      .limit(1);
+
+    const driveAccounts = gAccounts.map((acc) => ({
+      id: acc.id,
+      email: acc.email,
+      label: acc.label || 'Primary Drive',
+      status: (acc.driveConnected && acc.encryptedAccessToken
+        ? acc.status || 'connected'
+        : 'disconnected') as 'connected' | 'expired' | 'disconnected',
+      scope: acc.scope,
+      driveConnected: Boolean(acc.driveConnected && acc.encryptedAccessToken),
+      updatedAt: acc.updatedAt.toISOString(),
+    }));
+    const activeAcc = driveAccounts.find((a) => a.driveConnected) ?? null;
+
+    return {
+      id: u.id,
+      uid: u.uid,
+      username: u.username,
+      displayName: u.displayName,
+      email: u.email,
+      avatarUrl: u.avatarUrl,
+      provider,
+      driveConnected: Boolean(activeAcc),
+      driveEmail: activeAcc?.email ?? null,
+      driveAccounts,
+      discordConnected: Boolean(dAcc),
+      discordUsername: dAcc?.globalName ?? dAcc?.username ?? null,
+    };
+  } catch (error) {
+    if (isDbConnectionError(error)) {
+      markDbFallbackActive();
+      return fallbackStore.buildUserProfile(userId, provider);
+    }
+    console.error('Failed to build user profile:', error);
+    throw new Error('Failed to load user profile.', { cause: error });
+  }
+}
+
+export async function resolveBearerUser(rawToken: string): Promise<AuthedRequest['authUser'] | null> {
+  if (!rawToken) return null;
+
+  // 1. Check Watch Party HMAC session token (Discord Activity / Guest Web Activity)
+  const session = verifySessionToken(rawToken);
+  if (session) {
+    if (isUsingFallbackStore()) {
+      const u = fallbackStore.getUserById(session.userId);
+      if (!u) return null;
+      return {
+        id: u.id,
+        uid: u.uid,
+        username: u.username,
+        displayName: u.displayName,
+        email: u.email,
+        avatarUrl: u.avatarUrl,
+        provider: session.provider,
+      };
+    }
+    try {
+      const [u] = await db.select().from(users).where(eq(users.id, session.userId)).limit(1);
+      if (!u) return null;
+      return {
+        id: u.id,
+        uid: u.uid,
+        username: u.username,
+        displayName: u.displayName,
+        email: u.email,
+        avatarUrl: u.avatarUrl,
+        provider: session.provider,
+      };
+    } catch (error) {
+      if (isDbConnectionError(error)) {
+        markDbFallbackActive();
+        const u = fallbackStore.getUserById(session.userId);
+        if (!u) return null;
+        return {
+          id: u.id,
+          uid: u.uid,
+          username: u.username,
+          displayName: u.displayName,
+          email: u.email,
+          avatarUrl: u.avatarUrl,
+          provider: session.provider,
+        };
+      }
+      return null;
+    }
+  }
+
+  // 2. Check Firebase ID token
+  try {
+    const decoded = await adminAuth.verifyIdToken(rawToken);
+    const email = decoded.email ?? null;
+    const displayName =
+      decoded.name ?? (email ? email.split('@')[0] : `Viewer_${decoded.uid.slice(0, 6)}`);
+    const username = (email ? email.split('@')[0] : displayName)
+      .toLowerCase()
+      .replace(/[^a-z0-9_]/g, '_');
+
+    const record = await upsertUserRecord({
+      uid: decoded.uid,
+      username,
+      displayName,
+      email,
+      avatarUrl: decoded.picture ?? null,
+    });
+
+    return {
+      id: record.id,
+      uid: record.uid,
+      username: record.username,
+      displayName: record.displayName,
+      email: record.email,
+      avatarUrl: record.avatarUrl,
+      provider: 'firebase',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const token = header.slice('Bearer '.length).trim();
+  const user = await resolveBearerUser(token);
+  if (!user) {
+    res.status(401).json({ error: 'Invalid or expired session token.' });
+    return;
+  }
+  req.authUser = user;
+  next();
+}
+
+export async function optionalAuth(req: AuthedRequest, _res: Response, next: NextFunction) {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    const token = header.slice('Bearer '.length).trim();
+    const user = await resolveBearerUser(token);
+    if (user) {
+      req.authUser = user;
+    }
+  }
+  next();
+}

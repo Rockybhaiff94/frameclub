@@ -1,0 +1,384 @@
+import type {
+  DriveVideoItem,
+  GoogleDriveAccountSummary,
+  MovieCommentItem,
+  MovieDetailsResponse,
+  MovieItem,
+  UserProfile,
+  WatchHistoryEntry,
+  WatchRoomDetail,
+  WatchRoomSummary,
+} from '../types';
+
+// Keep auth & Google Drive OAuth tokens strictly in JS memory (never localStorage)
+let authToken: string | null = null;
+let driveAccessToken: string | null = null;
+
+export function setAuthToken(token: string | null) {
+  authToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return authToken;
+}
+
+export function setDriveAccessToken(token: string | null) {
+  driveAccessToken = token;
+}
+
+export function getDriveAccessToken(): string | null {
+  return driveAccessToken;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  data?: Record<string, unknown>;
+
+  constructor(message: string, status: number, data?: Record<string, unknown>) {
+    super(message);
+    this.status = status;
+    this.code = typeof data?.code === 'string' ? data.code : undefined;
+    this.data = data;
+  }
+}
+
+async function apiFetch<T>(
+  path: string,
+  options: RequestInit & { includeDriveToken?: boolean } = {}
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (authToken) {
+    headers.set('Authorization', `Bearer ${authToken}`);
+  }
+  if (options.includeDriveToken && driveAccessToken) {
+    headers.set('x-drive-access-token', driveAccessToken);
+  }
+
+  const resp = await fetch(path, {
+    ...options,
+    headers,
+  });
+
+  const text = await resp.text();
+  let json: Record<string, unknown> = {};
+  if (text) {
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      json = { error: text };
+    }
+  }
+
+  if (!resp.ok) {
+    throw new ApiError(
+      typeof json.error === 'string' ? json.error : `Request failed (${resp.status})`,
+      resp.status,
+      json
+    );
+  }
+
+  return json as T;
+}
+
+export const api = {
+  createGuestSession(displayName?: string) {
+    return apiFetch<{ token: string; user: UserProfile }>('/api/auth/session', {
+      method: 'POST',
+      body: JSON.stringify({ displayName }),
+    });
+  },
+
+  syncFirebaseAccount(payload: {
+    driveAccessToken?: string | null;
+    email?: string | null;
+    label?: string;
+  }) {
+    return apiFetch<{ user: UserProfile }>('/api/auth/firebase', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getMe() {
+    return apiFetch<{ user: UserProfile }>('/api/auth/me');
+  },
+
+  updateProfile(displayName: string) {
+    return apiFetch<{ user: UserProfile }>('/api/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ displayName }),
+    });
+  },
+
+  getDiscordAuthUrl() {
+    return apiFetch<{ url: string; redirectUri: string }>('/api/discord/auth-url');
+  },
+
+  listMovies() {
+    return apiFetch<{ movies: MovieItem[] }>('/api/movies');
+  },
+
+  getMovieDetails(movieId: number, unlistedToken?: string) {
+    const qs = unlistedToken ? `?unlistedToken=${encodeURIComponent(unlistedToken)}` : '';
+    return apiFetch<MovieDetailsResponse>(`/api/movies/${movieId}/details${qs}`);
+  },
+
+  updateMovie(
+    movieId: number,
+    patch: {
+      title?: string;
+      description?: string;
+      genre?: string;
+      visibility?: 'public' | 'unlisted' | 'private';
+    }
+  ) {
+    return apiFetch<{ movie: MovieItem }>(`/api/movies/${movieId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  deleteMovie(movieId: number) {
+    return apiFetch<{ ok: boolean; driveFilePreserved: boolean }>(`/api/movies/${movieId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  addMovieComment(movieId: number, content: string) {
+    return apiFetch<{ comment: MovieCommentItem }>(`/api/movies/${movieId}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    });
+  },
+
+  editMovieComment(movieId: number, commentId: number, content: string) {
+    return apiFetch<{ comment: MovieCommentItem }>(
+      `/api/movies/${movieId}/comments/${commentId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ content }),
+      }
+    );
+  },
+
+  deleteMovieComment(movieId: number, commentId: number) {
+    return apiFetch<{ ok: boolean }>(`/api/movies/${movieId}/comments/${commentId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  reportMovie(movieId: number, payload: { reason: string; details?: string; commentId?: number }) {
+    return apiFetch<{ ok: boolean }>(`/api/movies/${movieId}/report`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  toggleLike(movieId: number) {
+    return apiFetch<{ movieId: number; isLiked: boolean; likesCount: number }>(
+      `/api/movies/${movieId}/like`,
+      { method: 'POST' }
+    );
+  },
+
+  toggleWatchlist(movieId: number) {
+    return apiFetch<{ movieId: number; inWatchlist: boolean }>(
+      `/api/movies/${movieId}/watchlist`,
+      { method: 'POST' }
+    );
+  },
+
+  recordView(movieId: number, positionSec: number) {
+    return apiFetch<{ movieId: number; viewsCount: number; lastPositionSec: number }>(
+      `/api/movies/${movieId}/view`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ positionSec }),
+      }
+    );
+  },
+
+  listDriveAccounts() {
+    return apiFetch<{ accounts: GoogleDriveAccountSummary[] }>('/api/drive/accounts');
+  },
+
+  connectDriveAccount(payload: {
+    email: string;
+    driveAccessToken: string;
+    label?: string;
+    googleSub?: string;
+  }) {
+    return apiFetch<{ user: UserProfile; accounts: GoogleDriveAccountSummary[] }>(
+      '/api/drive/accounts',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  disconnectDriveAccount(accountId: number) {
+    return apiFetch<{ user: UserProfile; accounts: GoogleDriveAccountSummary[] }>(
+      `/api/drive/accounts/${accountId}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  listDriveFiles(query = '', accountId?: number) {
+    const params = new URLSearchParams();
+    if (query.trim()) params.set('q', query.trim());
+    if (accountId) params.set('accountId', String(accountId));
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return apiFetch<{ files: DriveVideoItem[] }>(`/api/drive/files${qs}`, {
+      includeDriveToken: true,
+    });
+  },
+
+  publishDriveMovie(payload: {
+    driveFileId: string;
+    title: string;
+    description: string;
+    genre: string;
+    visibility: 'public' | 'unlisted' | 'private';
+    posterUrl?: string;
+    accountId?: number;
+    sharingConsentConfirmed: boolean;
+  }) {
+    return apiFetch<{ movie: MovieItem }>('/api/drive/publish', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      includeDriveToken: true,
+    });
+  },
+
+  disconnectDrive() {
+    return apiFetch<{ user: UserProfile }>('/api/drive/disconnect', { method: 'POST' });
+  },
+
+  listLiveRooms() {
+    return apiFetch<{ rooms: WatchRoomSummary[] }>('/api/rooms/live');
+  },
+
+  createRoom(payload: {
+    movieId: number;
+    name?: string;
+    customCode?: string;
+    visibility: 'public' | 'private';
+    accessMode: 'open' | 'approval' | 'invite_only';
+    password?: string;
+    allowMemberInvites?: boolean;
+    allowCallMembers?: boolean;
+    allowedCallMemberIds?: string[];
+    discordInstanceId?: string | null;
+    discordChannelId?: string | null;
+  }) {
+    return apiFetch<{ room: WatchRoomDetail }>('/api/rooms', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  joinRoom(
+    code: string,
+    payload?: {
+      inviteToken?: string;
+      password?: string;
+      discordInstanceId?: string | null;
+      discordUserId?: string | null;
+    }
+  ) {
+    return apiFetch<
+      | { status: 'joined'; room: WatchRoomDetail }
+      | { status: 'pending'; message: string; roomCode: string }
+    >(`/api/rooms/${encodeURIComponent(code)}/join`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+
+  getRoom(code: string) {
+    return apiFetch<{ room: WatchRoomDetail }>(`/api/rooms/${encodeURIComponent(code)}`);
+  },
+
+  createRoomInvite(code: string) {
+    return apiFetch<{ inviteToken: string; roomCode: string }>(
+      `/api/rooms/${encodeURIComponent(code)}/invite`,
+      { method: 'POST' }
+    );
+  },
+
+  updateRoomSettings(
+    code: string,
+    payload: {
+      visibility?: 'public' | 'private';
+      accessMode?: 'open' | 'approval' | 'invite_only';
+      allowMemberInvites?: boolean;
+      password?: string;
+    }
+  ) {
+    return apiFetch<{ room: WatchRoomDetail }>(
+      `/api/rooms/${encodeURIComponent(code)}/settings`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  kickParticipant(code: string, targetUserId: number) {
+    return apiFetch<{ ok: boolean }>(
+      `/api/rooms/${encodeURIComponent(code)}/participants/${targetUserId}/kick`,
+      { method: 'POST' }
+    );
+  },
+
+  approveParticipant(code: string, targetUserId: number) {
+    return apiFetch<{ ok: boolean }>(
+      `/api/rooms/${encodeURIComponent(code)}/participants/${targetUserId}/approve`,
+      { method: 'POST' }
+    );
+  },
+
+  transferHost(code: string, targetUserId: number) {
+    return apiFetch<{ ok: boolean; hostUserId: number }>(
+      `/api/rooms/${encodeURIComponent(code)}/transfer-host`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ targetUserId }),
+      }
+    );
+  },
+
+  leaveRoom(code: string) {
+    return apiFetch<{
+      ok: boolean;
+      sessionPreserved: boolean;
+      transferredHostUserId: number | null;
+      transferredHostName: string | null;
+    }>(`/api/rooms/${encodeURIComponent(code)}/leave`, {
+      method: 'POST',
+    });
+  },
+
+  closeRoom(code: string) {
+    return apiFetch<{ ok: boolean; moviePreserved: boolean }>(
+      `/api/rooms/${encodeURIComponent(code)}/close`,
+      { method: 'POST' }
+    );
+  },
+
+  endRoom(code: string) {
+    return apiFetch<{ ok: boolean; moviePreserved?: boolean }>(
+      `/api/rooms/${encodeURIComponent(code)}/close`,
+      { method: 'POST' }
+    );
+  },
+
+  listWatchHistory() {
+    return apiFetch<{ history: WatchHistoryEntry[] }>('/api/history');
+  },
+};
