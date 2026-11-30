@@ -1,7 +1,11 @@
 import type {
   DriveVideoItem,
+  GoogleDriveAccountSummary,
+  MovieCommentItem,
+  MovieDetailsResponse,
   MovieItem,
   UserProfile,
+  WatchHistoryEntry,
   WatchRoomDetail,
   WatchRoomSummary,
 } from '../types';
@@ -88,7 +92,11 @@ export const api = {
     });
   },
 
-  syncFirebaseAccount(payload: { driveAccessToken?: string | null; email?: string | null }) {
+  syncFirebaseAccount(payload: {
+    driveAccessToken?: string | null;
+    email?: string | null;
+    label?: string;
+  }) {
     return apiFetch<{ user: UserProfile }>('/api/auth/firebase', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -112,6 +120,62 @@ export const api = {
 
   listMovies() {
     return apiFetch<{ movies: MovieItem[] }>('/api/movies');
+  },
+
+  getMovieDetails(movieId: number, unlistedToken?: string) {
+    const qs = unlistedToken ? `?unlistedToken=${encodeURIComponent(unlistedToken)}` : '';
+    return apiFetch<MovieDetailsResponse>(`/api/movies/${movieId}/details${qs}`);
+  },
+
+  updateMovie(
+    movieId: number,
+    patch: {
+      title?: string;
+      description?: string;
+      genre?: string;
+      visibility?: 'public' | 'unlisted' | 'private';
+    }
+  ) {
+    return apiFetch<{ movie: MovieItem }>(`/api/movies/${movieId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  deleteMovie(movieId: number) {
+    return apiFetch<{ ok: boolean; driveFilePreserved: boolean }>(`/api/movies/${movieId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  addMovieComment(movieId: number, content: string) {
+    return apiFetch<{ comment: MovieCommentItem }>(`/api/movies/${movieId}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    });
+  },
+
+  editMovieComment(movieId: number, commentId: number, content: string) {
+    return apiFetch<{ comment: MovieCommentItem }>(
+      `/api/movies/${movieId}/comments/${commentId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ content }),
+      }
+    );
+  },
+
+  deleteMovieComment(movieId: number, commentId: number) {
+    return apiFetch<{ ok: boolean }>(`/api/movies/${movieId}/comments/${commentId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  reportMovie(movieId: number, payload: { reason: string; details?: string; commentId?: number }) {
+    return apiFetch<{ ok: boolean }>(`/api/movies/${movieId}/report`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   toggleLike(movieId: number) {
@@ -138,8 +202,37 @@ export const api = {
     );
   },
 
-  listDriveFiles(query = '') {
-    const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
+  listDriveAccounts() {
+    return apiFetch<{ accounts: GoogleDriveAccountSummary[] }>('/api/drive/accounts');
+  },
+
+  connectDriveAccount(payload: {
+    email: string;
+    driveAccessToken: string;
+    label?: string;
+    googleSub?: string;
+  }) {
+    return apiFetch<{ user: UserProfile; accounts: GoogleDriveAccountSummary[] }>(
+      '/api/drive/accounts',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  disconnectDriveAccount(accountId: number) {
+    return apiFetch<{ user: UserProfile; accounts: GoogleDriveAccountSummary[] }>(
+      `/api/drive/accounts/${accountId}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  listDriveFiles(query = '', accountId?: number) {
+    const params = new URLSearchParams();
+    if (query.trim()) params.set('q', query.trim());
+    if (accountId) params.set('accountId', String(accountId));
+    const qs = params.toString() ? `?${params.toString()}` : '';
     return apiFetch<{ files: DriveVideoItem[] }>(`/api/drive/files${qs}`, {
       includeDriveToken: true,
     });
@@ -152,6 +245,7 @@ export const api = {
     genre: string;
     visibility: 'public' | 'unlisted' | 'private';
     posterUrl?: string;
+    accountId?: number;
     sharingConsentConfirmed: boolean;
   }) {
     return apiFetch<{ movie: MovieItem }>('/api/drive/publish', {
@@ -172,10 +266,13 @@ export const api = {
   createRoom(payload: {
     movieId: number;
     name?: string;
+    customCode?: string;
     visibility: 'public' | 'private';
     accessMode: 'open' | 'approval' | 'invite_only';
     password?: string;
     allowMemberInvites?: boolean;
+    allowCallMembers?: boolean;
+    allowedCallMemberIds?: string[];
     discordInstanceId?: string | null;
     discordChannelId?: string | null;
   }) {
@@ -185,7 +282,15 @@ export const api = {
     });
   },
 
-  joinRoom(code: string, payload?: { inviteToken?: string; password?: string }) {
+  joinRoom(
+    code: string,
+    payload?: {
+      inviteToken?: string;
+      password?: string;
+      discordInstanceId?: string | null;
+      discordUserId?: string | null;
+    }
+  ) {
     return apiFetch<
       | { status: 'joined'; room: WatchRoomDetail }
       | { status: 'pending'; message: string; roomCode: string }
@@ -248,9 +353,32 @@ export const api = {
     );
   },
 
-  endRoom(code: string) {
-    return apiFetch<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(code)}/end`, {
+  leaveRoom(code: string) {
+    return apiFetch<{
+      ok: boolean;
+      sessionPreserved: boolean;
+      transferredHostUserId: number | null;
+      transferredHostName: string | null;
+    }>(`/api/rooms/${encodeURIComponent(code)}/leave`, {
       method: 'POST',
     });
+  },
+
+  closeRoom(code: string) {
+    return apiFetch<{ ok: boolean; moviePreserved: boolean }>(
+      `/api/rooms/${encodeURIComponent(code)}/close`,
+      { method: 'POST' }
+    );
+  },
+
+  endRoom(code: string) {
+    return apiFetch<{ ok: boolean; moviePreserved?: boolean }>(
+      `/api/rooms/${encodeURIComponent(code)}/close`,
+      { method: 'POST' }
+    );
+  },
+
+  listWatchHistory() {
+    return apiFetch<{ history: WatchHistoryEntry[] }>('/api/history');
   },
 };

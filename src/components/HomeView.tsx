@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Heart,
+  Info,
   Play,
   Radio,
   Star,
@@ -25,6 +26,7 @@ interface HomeViewProps {
   liveRooms: WatchRoomSummary[];
   onStartParty: (movie: MovieItem) => void;
   onJoinRoom: (roomCode: string) => void;
+  onOpenDetails?: (movie: MovieItem) => void;
   onToggleLike: (movieId: number) => void;
   onToggleWatchlist: (movieId: number) => void;
   onShare: (movie: MovieItem) => void;
@@ -55,6 +57,7 @@ export function HomeView({
   liveRooms,
   onStartParty,
   onJoinRoom,
+  onOpenDetails,
   onToggleLike,
   onToggleWatchlist,
   onShare,
@@ -268,6 +271,18 @@ export function HomeView({
                     <span>{activeSlide.movie.inWatchlist ? 'Saved' : 'Watchlist'}</span>
                   </button>
 
+                  {onOpenDetails && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenDetails(activeSlide.movie)}
+                      aria-label={`View details and comments for ${activeSlide.movie.title}`}
+                      className="paper-btn-secondary inline-flex h-11 items-center gap-2 rounded-xl px-4 text-sm font-semibold whitespace-nowrap"
+                    >
+                      <Info className="h-4 w-4" aria-hidden="true" />
+                      <span>Details</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => onToggleLike(activeSlide.movie.id)}
@@ -383,6 +398,7 @@ export function HomeView({
               movie={movie}
               onStartParty={onStartParty}
               onJoinActiveRoom={onJoinRoom}
+              onOpenDetails={onOpenDetails}
               onToggleLike={onToggleLike}
               onToggleWatchlist={onToggleWatchlist}
               onShare={onShare}
@@ -531,6 +547,7 @@ export function HomeView({
                 movie={movie}
                 onStartParty={onStartParty}
                 onJoinActiveRoom={onJoinRoom}
+                onOpenDetails={onOpenDetails}
                 onToggleLike={onToggleLike}
                 onToggleWatchlist={onToggleWatchlist}
                 onShare={onShare}
@@ -585,6 +602,7 @@ export function HomeView({
               movie={movie}
               onStartParty={onStartParty}
               onJoinActiveRoom={onJoinRoom}
+              onOpenDetails={onOpenDetails}
               onToggleLike={onToggleLike}
               onToggleWatchlist={onToggleWatchlist}
               onShare={onShare}

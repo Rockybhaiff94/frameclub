@@ -20,6 +20,7 @@ interface DiscoverViewProps {
   title?: string;
   onStartParty: (movie: MovieItem) => void;
   onJoinRoom: (roomCode: string) => void;
+  onOpenDetails?: (movie: MovieItem) => void;
   onToggleLike: (movieId: number) => void;
   onToggleWatchlist: (movieId: number) => void;
   onShare: (movie: MovieItem) => void;
@@ -43,6 +44,7 @@ export function DiscoverView({
   title = 'Discover Movies',
   onStartParty,
   onJoinRoom,
+  onOpenDetails,
   onToggleLike,
   onToggleWatchlist,
   onShare,
@@ -206,6 +208,7 @@ export function DiscoverView({
               movie={movie}
               onStartParty={onStartParty}
               onJoinActiveRoom={onJoinRoom}
+              onOpenDetails={onOpenDetails}
               onToggleLike={onToggleLike}
               onToggleWatchlist={onToggleWatchlist}
               onShare={onShare}

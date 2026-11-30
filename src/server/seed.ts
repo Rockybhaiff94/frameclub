@@ -337,6 +337,8 @@ export async function ensureSeedData(): Promise<void> {
     } catch (err) {
       if (isDbConnectionError(err)) {
         markDbFallbackActive();
+        seedingPromise = null;
+        return;
       }
       console.error('Seed initialization warning:', err);
       seedingPromise = null;

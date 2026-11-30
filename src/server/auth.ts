@@ -76,16 +76,28 @@ export async function buildUserProfile(
     const [u] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
     if (!u) return null;
 
-    const [gAcc] = await db
+    const gAccounts = await db
       .select()
       .from(googleAccounts)
-      .where(eq(googleAccounts.userId, userId))
-      .limit(1);
+      .where(eq(googleAccounts.userId, userId));
     const [dAcc] = await db
       .select()
       .from(discordAccounts)
       .where(eq(discordAccounts.userId, userId))
       .limit(1);
+
+    const driveAccounts = gAccounts.map((acc) => ({
+      id: acc.id,
+      email: acc.email,
+      label: acc.label || 'Primary Drive',
+      status: (acc.driveConnected && acc.encryptedAccessToken
+        ? acc.status || 'connected'
+        : 'disconnected') as 'connected' | 'expired' | 'disconnected',
+      scope: acc.scope,
+      driveConnected: Boolean(acc.driveConnected && acc.encryptedAccessToken),
+      updatedAt: acc.updatedAt.toISOString(),
+    }));
+    const activeAcc = driveAccounts.find((a) => a.driveConnected) ?? null;
 
     return {
       id: u.id,
@@ -95,8 +107,9 @@ export async function buildUserProfile(
       email: u.email,
       avatarUrl: u.avatarUrl,
       provider,
-      driveConnected: Boolean(gAcc?.driveConnected && gAcc.encryptedAccessToken),
-      driveEmail: gAcc?.email ?? null,
+      driveConnected: Boolean(activeAcc),
+      driveEmail: activeAcc?.email ?? null,
+      driveAccounts,
       discordConnected: Boolean(dAcc),
       discordUsername: dAcc?.globalName ?? dAcc?.username ?? null,
     };

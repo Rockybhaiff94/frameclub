@@ -1,4 +1,4 @@
-import { Bookmark, Heart, Play, Radio, Share2, Star } from 'lucide-react';
+import { Bookmark, Heart, Info, Play, Radio, Share2, Star } from 'lucide-react';
 import type { MovieItem } from '../types';
 import { computeMovieRating } from '../lib/homeSlides';
 import { formatTimecode } from '../lib/syncEngine';
@@ -8,6 +8,7 @@ interface MovieCardProps {
   movie: MovieItem;
   onStartParty: (movie: MovieItem) => void;
   onJoinActiveRoom?: (roomCode: string) => void;
+  onOpenDetails?: (movie: MovieItem) => void;
   onToggleLike: (movieId: number) => void;
   onToggleWatchlist: (movieId: number) => void;
   onShare: (movie: MovieItem) => void;
@@ -19,6 +20,7 @@ export function MovieCard({
   movie,
   onStartParty,
   onJoinActiveRoom,
+  onOpenDetails,
   onToggleLike,
   onToggleWatchlist,
   onShare,
@@ -87,9 +89,19 @@ export function MovieCard({
       {/* Paper-written card footer */}
       <div className="flex flex-1 flex-col justify-between p-3.5">
         <div>
-          <h3 className="truncate font-display text-base font-bold tracking-tight text-[#1C1917]">
-            {movie.title}
-          </h3>
+          {onOpenDetails ? (
+            <button
+              type="button"
+              onClick={() => onOpenDetails(movie)}
+              className="block w-full truncate text-left font-display text-base font-bold tracking-tight text-[#1C1917] hover:text-[#E04332] hover:underline decoration-2 underline-offset-4"
+            >
+              {movie.title}
+            </button>
+          ) : (
+            <h3 className="truncate font-display text-base font-bold tracking-tight text-[#1C1917]">
+              {movie.title}
+            </h3>
+          )}
           <p className="mt-0.5 truncate text-xs text-[#57534E]">
             {movie.genre} · {movie.releaseYear} · {movie.publisherName}
           </p>
@@ -101,6 +113,17 @@ export function MovieCard({
           </span>
 
           <div className="flex items-center gap-1 shrink-0">
+            {onOpenDetails && (
+              <button
+                type="button"
+                onClick={() => onOpenDetails(movie)}
+                aria-label={`Details and comments for ${movie.title}`}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border-2 border-transparent text-[#57534E] transition-colors hover:border-[#1C1917] hover:bg-[#F3ECDE] hover:text-[#1C1917] focus-visible:outline-2 focus-visible:outline-[#E04332]"
+              >
+                <Info className="h-4 w-4" />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => onToggleLike(movie.id)}

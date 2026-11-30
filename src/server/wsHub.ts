@@ -4,6 +4,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { db } from '../db/index.ts';
 import {
   chatMessages,
+  hostTransfers,
   movies,
   playbackStates,
   roomParticipants,
@@ -14,6 +15,7 @@ import {
   computeExpectedPosition,
   type AuthoritativePlaybackState,
 } from '../lib/syncEngine.ts';
+import { selectDeterministicReplacementHost } from '../lib/sessionLifecycle.ts';
 import { SlidingWindowRateLimiter } from '../lib/security.ts';
 import { resolveBearerUser } from './auth.ts';
 import {
@@ -141,15 +143,44 @@ export class WatchPartyWsHub {
     this.broadcastLobbyRefresh();
   }
 
-  public async notifyHostChanged(roomCode: string, newHostUserId: number): Promise<void> {
+  public async notifyHostChanged(
+    roomCode: string,
+    newHostUserId: number,
+    systemMessage?: ChatMessageItem
+  ): Promise<void> {
     const rt = this.rooms.get(roomCode);
     if (rt) {
+      if (rt.hostDisconnectTimer) {
+        clearTimeout(rt.hostDisconnectTimer);
+        rt.hostDisconnectTimer = undefined;
+      }
       rt.hostUserId = newHostUserId;
       this.broadcastToRoom(roomCode, {
         type: 'room:host_changed',
         roomCode,
         hostUserId: newHostUserId,
       });
+      if (systemMessage) {
+        this.broadcastToRoom(roomCode, {
+          type: 'chat:message',
+          roomCode,
+          message: systemMessage,
+        });
+      }
+      await this.broadcastParticipants(roomCode);
+    }
+    this.broadcastLobbyRefresh();
+  }
+
+  public async notifyParticipantLeft(roomCode: string, userId: number): Promise<void> {
+    const rt = this.rooms.get(roomCode);
+    if (rt) {
+      for (const client of Array.from(rt.sockets)) {
+        if (client.userId === userId) {
+          rt.sockets.delete(client);
+          client.roomCode = null;
+        }
+      }
       await this.broadcastParticipants(roomCode);
     }
     this.broadcastLobbyRefresh();
@@ -164,10 +195,14 @@ export class WatchPartyWsHub {
     this.broadcastLobbyRefresh();
   }
 
-  public async notifyRoomEnded(roomCode: string): Promise<void> {
+  public async notifyRoomEnded(
+    roomCode: string,
+    reason = 'The host closed this watch party session.'
+  ): Promise<void> {
     this.broadcastToRoom(roomCode, {
       type: 'room:ended',
       roomCode,
+      reason,
     });
     const rt = this.rooms.get(roomCode);
     if (rt) {
@@ -178,6 +213,21 @@ export class WatchPartyWsHub {
       this.rooms.delete(roomCode);
     }
     this.broadcastLobbyRefresh();
+  }
+
+  public async notifyMovieRevoked(movieId: number): Promise<void> {
+    const affectedCodes: string[] = [];
+    for (const [code, rt] of this.rooms.entries()) {
+      if (rt.playback.movieId === movieId) {
+        affectedCodes.push(code);
+      }
+    }
+    for (const code of affectedCodes) {
+      await this.notifyRoomEnded(
+        code,
+        'The movie owner revoked access or removed this film from their library.'
+      );
+    }
   }
 
   public async notifyJoinRequestPending(roomCode: string): Promise<void> {
@@ -496,13 +546,46 @@ export class WatchPartyWsHub {
     const hostStillConnected = Array.from(rt.sockets).some((c) => c.userId === rt.hostUserId);
     if (hostStillConnected) return;
 
-    const nextClient = Array.from(rt.sockets)[0];
-    if (!nextClient) return;
+    const onlineUserIds = this.getOnlineUserIds(roomCode);
+    const livePos = computeExpectedPosition(rt.playback, Date.now());
+    const previousHostId = rt.hostUserId;
+
+    if (isUsingFallbackStore()) {
+      const outcome = fallbackStore.leaveRoom(
+        roomCode,
+        previousHostId,
+        onlineUserIds,
+        livePos,
+        rt.playback.isPlaying,
+        'host_disconnected'
+      );
+      if (outcome.newHostUserId) {
+        await this.notifyHostChanged(roomCode, outcome.newHostUserId, outcome.systemMessage);
+      }
+      return;
+    }
 
     try {
+      const rows = await db
+        .select()
+        .from(roomParticipants)
+        .where(eq(roomParticipants.roomId, rt.roomId));
+
+      const replacement = selectDeterministicReplacementHost(
+        rows.map((p) => ({
+          userId: p.userId,
+          displayName: p.displayName,
+          status: p.status as 'joined' | 'pending' | 'kicked' | 'left',
+          online: onlineUserIds.has(p.userId),
+          joinedAtMs: p.joinedAt.getTime(),
+        })),
+        previousHostId
+      );
+      if (!replacement) return;
+
       await db
         .update(watchRooms)
-        .set({ hostUserId: nextClient.userId })
+        .set({ hostUserId: replacement.userId })
         .where(eq(watchRooms.id, rt.roomId));
 
       await db
@@ -516,40 +599,51 @@ export class WatchPartyWsHub {
         .where(
           and(
             eq(roomParticipants.roomId, rt.roomId),
-            eq(roomParticipants.userId, nextClient.userId)
+            eq(roomParticipants.userId, replacement.userId)
           )
         );
 
-      rt.hostUserId = nextClient.userId;
+      await db.insert(hostTransfers).values({
+        roomId: rt.roomId,
+        fromUserId: previousHostId,
+        toUserId: replacement.userId,
+        reason: 'host_disconnected',
+        playbackPositionSec: livePos,
+        wasPlaying: rt.playback.isPlaying,
+      });
 
       const [sysMsg] = await db
         .insert(chatMessages)
         .values({
           roomId: rt.roomId,
-          userId: nextClient.userId,
+          userId: replacement.userId,
           authorName: 'Watch Party',
-          content: `Host disconnected. ${nextClient.displayName} is now the room host.`,
+          content: `Host disconnected. ${replacement.displayName} is now the session host — playback continues.`,
           messageType: 'system',
         })
         .returning();
 
-      this.broadcastToRoom(roomCode, {
-        type: 'room:host_changed',
+      await this.notifyHostChanged(
         roomCode,
-        hostUserId: nextClient.userId,
-      });
-
-      if (sysMsg) {
-        this.broadcastToRoom(roomCode, {
-          type: 'chat:message',
-          roomCode,
-          message: this.formatChatRow(sysMsg),
-        });
-      }
-
-      await this.broadcastParticipants(roomCode);
-      this.broadcastLobbyRefresh();
+        replacement.userId,
+        sysMsg ? this.formatChatRow(sysMsg) : undefined
+      );
     } catch (err) {
+      if (isDbConnectionError(err)) {
+        markDbFallbackActive();
+        const outcome = fallbackStore.leaveRoom(
+          roomCode,
+          previousHostId,
+          onlineUserIds,
+          livePos,
+          rt.playback.isPlaying,
+          'host_disconnected'
+        );
+        if (outcome.newHostUserId) {
+          await this.notifyHostChanged(roomCode, outcome.newHostUserId, outcome.systemMessage);
+        }
+        return;
+      }
       console.error('Automatic host transfer failed:', err);
     }
   }

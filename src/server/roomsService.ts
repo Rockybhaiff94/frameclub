@@ -48,9 +48,10 @@ export async function getMovieCatalogForUser(
       .where(visibilityFilter)
       .orderBy(desc(movies.createdAt));
 
-    if (movieRows.length === 0) return [];
+    const activeMovieRows = movieRows.filter((m) => !m.revokedAt);
+    if (activeMovieRows.length === 0) return [];
 
-    const movieIds = movieRows.map((m) => m.id);
+    const movieIds = activeMovieRows.map((m) => m.id);
 
     const [likedRows, watchlistRows, viewRows, activeRoomRows] = await Promise.all([
       userId
@@ -97,7 +98,7 @@ export async function getMovieCatalogForUser(
       }
     }
 
-    return movieRows.map((m) => {
+    return activeMovieRows.map((m) => {
       const v = viewMap.get(m.id);
       const active = activeRoomByMovie.get(m.id);
       return {
@@ -116,6 +117,10 @@ export async function getMovieCatalogForUser(
         visibility: m.visibility as MovieItem['visibility'],
         viewsCount: m.viewsCount,
         likesCount: m.likesCount,
+        commentsCount: m.commentsCount ?? 0,
+        mediaFormat: m.mediaFormat ?? 'MP4 (H.264 / AAC)',
+        qualityLabel: m.qualityLabel ?? '1080p HD',
+        unlistedToken: userId === m.publisherUserId ? (m.unlistedToken ?? null) : null,
         isFeatured: m.isFeatured,
         createdAt: m.createdAt.toISOString(),
         isLiked: likedSet.has(m.id),
@@ -179,7 +184,7 @@ export async function listPublicLiveRooms(wsHub: WatchPartyWsHub): Promise<Watch
     for (const room of rooms) {
       const movie = movieMap.get(room.movieId);
       const host = hostMap.get(room.hostUserId);
-      if (!movie) continue;
+      if (!movie || movie.revokedAt) continue;
 
       const livePb = wsHub.getLivePlaybackSnapshot(room.code);
       const dbPb = pbMap.get(room.id);
@@ -197,6 +202,14 @@ export async function listPublicLiveRooms(wsHub: WatchPartyWsHub): Promise<Watch
       const online = wsHub.getOnlineCount(room.code);
       const dbJoined = joinedCounts.get(room.id) ?? 1;
 
+      let allowedCallMemberIds: string[] = [];
+      try {
+        const parsed = JSON.parse(room.allowedCallMemberIdsJson || '[]');
+        if (Array.isArray(parsed)) allowedCallMemberIds = parsed.map(String);
+      } catch {
+        allowedCallMemberIds = [];
+      }
+
       summaries.push({
         id: room.id,
         code: room.code,
@@ -213,6 +226,8 @@ export async function listPublicLiveRooms(wsHub: WatchPartyWsHub): Promise<Watch
         visibility: room.visibility as WatchRoomSummary['visibility'],
         accessMode: room.accessMode as WatchRoomSummary['accessMode'],
         hasPassword: Boolean(room.passwordHash),
+        allowCallMembers: Boolean(room.allowCallMembers),
+        allowedCallMemberIds,
         status: room.status as WatchRoomSummary['status'],
         viewerCount: Math.max(online, dbJoined),
         isPlaying: state.isPlaying,
@@ -286,7 +301,7 @@ export async function buildRoomDetail(
       ]);
 
     const movie = movieRows[0];
-    if (!movie) return null;
+    if (!movie || movie.revokedAt) return null;
     const host = hostRows[0];
     const dbPb = pbRows[0];
     const nowMs = Date.now();
@@ -351,6 +366,13 @@ export async function buildRoomDetail(
         : '';
 
     const joinedCount = participants.filter((p) => p.status === 'joined').length;
+    let allowedCallMemberIds: string[] = [];
+    try {
+      const parsed = JSON.parse(room.allowedCallMemberIdsJson || '[]');
+      if (Array.isArray(parsed)) allowedCallMemberIds = parsed.map(String);
+    } catch {
+      allowedCallMemberIds = [];
+    }
 
     return {
       id: room.id,
@@ -368,6 +390,8 @@ export async function buildRoomDetail(
       visibility: room.visibility as WatchRoomDetail['visibility'],
       accessMode: room.accessMode as WatchRoomDetail['accessMode'],
       hasPassword: Boolean(room.passwordHash),
+      allowCallMembers: Boolean(room.allowCallMembers),
+      allowedCallMemberIds,
       status: room.status as WatchRoomDetail['status'],
       allowMemberInvites: room.allowMemberInvites,
       viewerCount: Math.max(onlineIds.size, joinedCount),
@@ -392,6 +416,10 @@ export async function buildRoomDetail(
         visibility: movie.visibility as MovieItem['visibility'],
         viewsCount: movie.viewsCount,
         likesCount: movie.likesCount,
+        commentsCount: movie.commentsCount ?? 0,
+        mediaFormat: movie.mediaFormat ?? 'MP4 (H.264 / AAC)',
+        qualityLabel: movie.qualityLabel ?? '1080p HD',
+        unlistedToken: userId === movie.publisherUserId ? (movie.unlistedToken ?? null) : null,
         isFeatured: movie.isFeatured,
         createdAt: movie.createdAt.toISOString(),
         isLiked: likedRow.length > 0,

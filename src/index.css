@@ -181,14 +181,50 @@ input[type="range"].cinema-range:hover::-webkit-slider-thumb {
   animation: floatReaction 2.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes rejoinPulse {
+  0%, 100% {
+    box-shadow: 3px 3px 0px #1c1917, 0 0 0 0 rgba(224, 67, 50, 0.36);
+  }
+  50% {
+    box-shadow: 3px 3px 0px #1c1917, 0 0 0 6px rgba(224, 67, 50, 0);
+  }
+}
+
+.paper-btn-rejoin {
+  background-color: #e04332;
+  color: #fffdf8;
+  border: 2px solid #1c1917;
+  box-shadow: 3px 3px 0px #1c1917;
+  animation: rejoinPulse 2.6s ease-in-out infinite;
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms ease;
+}
+
+.paper-btn-rejoin:hover:not(:disabled) {
+  animation: none;
+  background-color: #cb3727;
+  transform: translate(-2px, -2px) scale(1.03);
+  box-shadow: 5px 5px 0px #1c1917;
+}
+
+.paper-btn-rejoin:active:not(:disabled) {
+  animation: none;
+  transform: translate(1.5px, 1.5px) scale(0.99);
+  box-shadow: 1px 1px 0px #1c1917;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-reaction-float {
+  .animate-reaction-float,
+  .paper-btn-rejoin {
     animation: none;
   }
   .paper-card,
   .paper-btn-primary,
   .paper-btn-secondary,
-  .paper-btn-mustard {
+  .paper-btn-mustard,
+  .paper-btn-rejoin {
     transition: none;
   }
 }
