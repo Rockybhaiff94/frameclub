@@ -3,7 +3,6 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import { and, desc, eq, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
@@ -3031,6 +3030,7 @@ export async function createApp() {
   }
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
