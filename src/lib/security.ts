@@ -1,0 +1,276 @@
+import crypto from 'node:crypto';
+
+const EPHEMERAL_ENCRYPTION_KEY = crypto.randomBytes(32);
+const EPHEMERAL_SIGNING_SECRET = crypto.randomBytes(32);
+
+function getEncryptionKey(): Buffer {
+  const raw = process.env.TOKEN_ENCRYPTION_KEY?.trim();
+  if (raw && raw.length >= 32) {
+    return crypto.createHash('sha256').update(raw).digest();
+  }
+  return EPHEMERAL_ENCRYPTION_KEY;
+}
+
+function getSigningSecret(): Buffer {
+  const raw = process.env.SESSION_SIGNING_SECRET?.trim();
+  if (raw && raw.length >= 16) {
+    return crypto.createHash('sha256').update(raw).digest();
+  }
+  return EPHEMERAL_SIGNING_SECRET;
+}
+
+/**
+ * Encrypts sensitive tokens (e.g., Google Drive / Discord OAuth access tokens)
+ * using AES-256-GCM before persisting in memory or PostgreSQL.
+ */
+export function encryptSecret(plaintext: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getEncryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+export function decryptSecret(ciphertext: string): string | null {
+  try {
+    const parts = ciphertext.split('.');
+    if (parts.length !== 3) return null;
+    const [ivB64, tagB64, dataB64] = parts;
+    const iv = Buffer.from(ivB64, 'base64url');
+    const tag = Buffer.from(tagB64, 'base64url');
+    const encrypted = Buffer.from(dataB64, 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getEncryptionKey(), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+export interface StreamTicketPayload {
+  movieId: number;
+  userId: number;
+  roomId?: number;
+  exp: number;
+}
+
+/**
+ * Issues a short-lived HMAC-SHA256 signed streaming ticket so `<video src>`
+ * can request byte-ranges without exposing OAuth tokens or user bearer secrets.
+ */
+export function createStreamTicket(
+  payload: Omit<StreamTicketPayload, 'exp'>,
+  ttlSeconds = 300
+): string {
+  const fullPayload: StreamTicketPayload = {
+    ...payload,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyStreamTicket(
+  ticket: string,
+  expectedMovieId: number,
+  nowSec = Math.floor(Date.now() / 1000)
+): StreamTicketPayload | null {
+  const parts = ticket.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(encoded)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as StreamTicketPayload;
+    if (typeof parsed.movieId !== 'number' || typeof parsed.userId !== 'number') return null;
+    if (parsed.movieId !== expectedMovieId) return null;
+    if (typeof parsed.exp !== 'number' || parsed.exp < nowSec) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export interface SessionTokenPayload {
+  uid: string;
+  userId: number;
+  provider: 'guest' | 'discord' | 'firebase';
+  exp: number;
+}
+
+export function createSessionToken(
+  payload: Omit<SessionTokenPayload, 'exp'>,
+  ttlSeconds = 60 * 60 * 24 * 7
+): string {
+  const full: SessionTokenPayload = {
+    ...payload,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(full)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`sess.${encoded}`)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifySessionToken(
+  token: string,
+  nowSec = Math.floor(Date.now() / 1000)
+): SessionTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`sess.${encoded}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionTokenPayload;
+    if (!parsed.uid || typeof parsed.userId !== 'number' || parsed.exp < nowSec) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const stored = Buffer.from(keyHex, 'hex');
+  if (derived.length !== stored.length) return false;
+  return crypto.timingSafeEqual(derived, stored);
+}
+
+/**
+ * Validates user-supplied image/thumbnail URLs to prevent XSS (`javascript:`, `data:`)
+ * and SSRF against loopback/private network addresses.
+ */
+export function isSafeMediaUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  // Allow relative local asset paths (no protocol, no traversal)
+  if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/api/')) {
+    return !trimmed.includes('..');
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface RoomAccessCheckInput {
+  visibility: 'public' | 'private';
+  accessMode: 'open' | 'approval' | 'invite_only';
+  isHost: boolean;
+  existingStatus?: 'joined' | 'pending' | 'kicked' | 'left' | null;
+  hasValidInvite: boolean;
+  hasPassword: boolean;
+  passwordValid: boolean;
+}
+
+export type RoomAccessDecision =
+  | { allowed: true; nextStatus: 'joined' }
+  | { allowed: false; nextStatus: 'pending' | 'denied'; reason: string };
+
+export function evaluateRoomAccess(input: RoomAccessCheckInput): RoomAccessDecision {
+  if (input.isHost) {
+    return { allowed: true, nextStatus: 'joined' };
+  }
+  if (input.existingStatus === 'kicked') {
+    return { allowed: false, nextStatus: 'denied', reason: 'You were removed from this room by the host.' };
+  }
+  if (input.existingStatus === 'joined') {
+    return { allowed: true, nextStatus: 'joined' };
+  }
+
+  if (input.visibility === 'private') {
+    if (input.hasValidInvite) {
+      if (input.hasPassword && !input.passwordValid) {
+        return { allowed: false, nextStatus: 'denied', reason: 'Room passcode required.' };
+      }
+      return { allowed: true, nextStatus: 'joined' };
+    }
+    if (input.hasPassword && input.passwordValid) {
+      return { allowed: true, nextStatus: 'joined' };
+    }
+    return {
+      allowed: false,
+      nextStatus: 'denied',
+      reason: 'Private room requires an invitation link or valid passcode.',
+    };
+  }
+
+  // Public room
+  if (input.hasPassword && !input.passwordValid && !input.hasValidInvite) {
+    return { allowed: false, nextStatus: 'denied', reason: 'Invalid room passcode.' };
+  }
+  if (input.accessMode === 'approval' && !input.hasValidInvite) {
+    return {
+      allowed: false,
+      nextStatus: 'pending',
+      reason: 'Join request sent. Waiting for host approval.',
+    };
+  }
+  return { allowed: true, nextStatus: 'joined' };
+}
+
+export class SlidingWindowRateLimiter {
+  private hits = new Map<string, number[]>();
+
+  constructor(private readonly maxRequests: number, private readonly windowMs: number) {}
+
+  allow(key: string, nowMs = Date.now()): boolean {
+    const cutoff = nowMs - this.windowMs;
+    const recent = (this.hits.get(key) ?? []).filter((t) => t > cutoff);
+    if (recent.length >= this.maxRequests) {
+      this.hits.set(key, recent);
+      return false;
+    }
+    recent.push(nowMs);
+    this.hits.set(key, recent);
+    return true;
+  }
+}

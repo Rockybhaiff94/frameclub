@@ -1,0 +1,684 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Loader2, Lock, Plus, X } from 'lucide-react';
+import type {
+  MovieItem,
+  NavSection,
+  UserProfile,
+  WatchRoomDetail,
+  WatchRoomSummary,
+} from './types';
+import {
+  api,
+  ApiError,
+  getAuthToken,
+  setAuthToken,
+  setDriveAccessToken,
+} from './lib/api';
+import {
+  initializeDiscordActivity,
+  type DiscordActivityContext,
+} from './lib/discord';
+import {
+  initFirebaseAuthListener,
+  signInWithGoogleDrive,
+  signOutGoogle,
+} from './lib/firebase';
+import { CreateRoomModal } from './components/CreateRoomModal';
+import { DiscoverView } from './components/DiscoverView';
+import { DriveLibraryView } from './components/DriveLibraryView';
+import { HomeView } from './components/HomeView';
+import { LiveRoomsView } from './components/LiveRoomsView';
+import { ProfileView } from './components/ProfileView';
+import { WatchPartyRoom } from './components/WatchPartyRoom';
+
+const NAV_ITEMS: { id: NavSection; label: string; mobileLabel: string }[] = [
+  { id: 'home', label: 'Home', mobileLabel: 'Home' },
+  { id: 'live', label: 'Live View', mobileLabel: 'Live' },
+  { id: 'discover', label: 'Discover', mobileLabel: 'Discover' },
+  { id: 'library', label: 'My Library', mobileLabel: 'Library' },
+  { id: 'profile', label: 'Profile', mobileLabel: 'Profile' },
+];
+
+export default function App() {
+  const [booting, setBooting] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [discord, setDiscord] = useState<DiscordActivityContext>({
+    inDiscord: false,
+    ready: false,
+    platform: 'web',
+    instanceId: null,
+    channelId: null,
+    guildId: null,
+    interactivePipSupported: true,
+    interactivePipEnabled: false,
+    layoutMode: 'focused',
+    user: null,
+    participants: [],
+    error: null,
+  });
+
+  const [nav, setNav] = useState<NavSection>('home');
+  const [movies, setMovies] = useState<MovieItem[]>([]);
+  const [liveRooms, setLiveRooms] = useState<WatchRoomSummary[]>([]);
+  const [activeRoom, setActiveRoom] = useState<WatchRoomDetail | null>(null);
+
+  // Modals & notifications
+  const [createModalMovieId, setCreateModalMovieId] = useState<number | null>(null);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [passwordPrompt, setPasswordPrompt] = useState<{
+    roomCode: string;
+    inviteToken?: string;
+    error?: string;
+  } | null>(null);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const notify = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 3800);
+  }, []);
+
+  const refreshCatalogAndRooms = useCallback(async () => {
+    try {
+      const [mRes, rRes] = await Promise.all([api.listMovies(), api.listLiveRooms()]);
+      setMovies(mRes.movies);
+      setLiveRooms(rRes.rooms);
+    } catch (err) {
+      console.error('Failed to refresh catalog/rooms:', err);
+    }
+  }, []);
+
+  const handleJoinRoom = useCallback(
+    async (roomCode: string, password?: string, inviteToken?: string) => {
+      try {
+        const res = await api.joinRoom(roomCode, { password, inviteToken });
+        if (res.status === 'pending') {
+          notify(res.message);
+          return;
+        }
+        setPasswordPrompt(null);
+        setPasswordInput('');
+        setActiveRoom(res.room);
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 403 && err.data?.requiresPassword) {
+          setPasswordPrompt({
+            roomCode,
+            inviteToken,
+            error: password ? err.message : undefined,
+          });
+          return;
+        }
+        notify(err instanceof Error ? err.message : 'Unable to join watch room.');
+      }
+    },
+    [notify]
+  );
+
+  // Boot sequence: Discord Activity SDK + Session Auth + Deep-link invite check
+  useEffect(() => {
+    let mounted = true;
+
+    const bootstrap = async () => {
+      try {
+        const discordInit = await initializeDiscordActivity({
+          onParticipantsUpdate: (participants) => {
+            setDiscord((prev) => ({ ...prev, participants }));
+          },
+          onLayoutModeUpdate: (layoutMode) => {
+            setDiscord((prev) => ({ ...prev, layoutMode }));
+          },
+        });
+
+        if (!mounted) return;
+        setDiscord(discordInit.context);
+
+        if (discordInit.sessionToken) {
+          setAuthToken(discordInit.sessionToken);
+          const me = await api.getMe();
+          if (mounted) setCurrentUser(me.user);
+        } else {
+          const guest = await api.createGuestSession();
+          setAuthToken(guest.token);
+          if (mounted) setCurrentUser(guest.user);
+        }
+
+        await refreshCatalogAndRooms();
+
+        // Support deep-linking into a watch party via ?room=WP-XXXX&invite=...
+        const params = new URLSearchParams(window.location.search);
+        const deepRoom = params.get('room');
+        const deepInvite = params.get('invite') ?? undefined;
+        if (deepRoom && mounted) {
+          await handleJoinRoom(deepRoom.toUpperCase(), undefined, deepInvite);
+        }
+      } catch (err) {
+        if (mounted) {
+          setBootError(err instanceof Error ? err.message : 'Failed to initialize Watch Party.');
+        }
+      } finally {
+        if (mounted) setBooting(false);
+      }
+    };
+
+    void bootstrap();
+
+    // Listen for Firebase Auth state (when signed in with Google)
+    const unsubscribeFirebase = initFirebaseAuthListener(async (fbUser, driveToken) => {
+      if (!fbUser) return;
+      try {
+        const idToken = await fbUser.getIdToken();
+        setAuthToken(idToken);
+        if (driveToken) setDriveAccessToken(driveToken);
+        const synced = await api.syncFirebaseAccount({
+          driveAccessToken: driveToken,
+          email: fbUser.email,
+        });
+        setCurrentUser(synced.user);
+        await refreshCatalogAndRooms();
+      } catch {
+        // Ignore background refresh error
+      }
+    });
+
+    // Listen for Discord OAuth popup callback postMessage
+    const onWindowMessage = async (event: MessageEvent) => {
+      if (!event.origin.endsWith('.run.app') && !event.origin.includes('localhost')) {
+        return;
+      }
+      if (event.data?.type === 'DISCORD_AUTH_SUCCESS' && typeof event.data.token === 'string') {
+        setAuthToken(event.data.token);
+        try {
+          const me = await api.getMe();
+          setCurrentUser(me.user);
+          notify('Discord account connected.');
+          await refreshCatalogAndRooms();
+        } catch {
+          notify('Unable to load Discord account.');
+        }
+      }
+    };
+    window.addEventListener('message', onWindowMessage);
+
+    return () => {
+      mounted = false;
+      unsubscribeFirebase();
+      window.removeEventListener('message', onWindowMessage);
+    };
+  }, [handleJoinRoom, notify, refreshCatalogAndRooms]);
+
+  // Real-time lobby WebSocket subscription for live viewer counts & active rooms
+  useEffect(() => {
+    if (!currentUser || activeRoom) return;
+    const token = getAuthToken();
+    if (!token) return;
+
+    let closed = false;
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'auth', token, subscribeLobby: true }));
+    };
+    ws.onmessage = (event) => {
+      if (closed) return;
+      try {
+        const msg = JSON.parse(event.data as string) as { type?: string; roomCode?: string };
+        if (msg.type === 'lobby:updated') {
+          void api
+            .listLiveRooms()
+            .then((res) => setLiveRooms(res.rooms))
+            .catch(() => {});
+        } else if (msg.type === 'room:approved' && msg.roomCode) {
+          notify(`Host approved your join request for ${msg.roomCode}. Entering room...`);
+          void handleJoinRoom(msg.roomCode);
+        }
+      } catch {
+        // Ignore
+      }
+    };
+
+    return () => {
+      closed = true;
+      ws.close();
+    };
+  }, [activeRoom, currentUser, handleJoinRoom, notify]);
+
+  const handleConnectGoogleDrive = async () => {
+    const result = await signInWithGoogleDrive();
+    setAuthToken(result.idToken);
+    setDriveAccessToken(result.driveAccessToken);
+    const synced = await api.syncFirebaseAccount({
+      driveAccessToken: result.driveAccessToken,
+      email: result.user.email,
+    });
+    setCurrentUser(synced.user);
+    await refreshCatalogAndRooms();
+    notify('Google Drive connected.');
+  };
+
+  const handleDisconnectGoogleDrive = async () => {
+    await api.disconnectDrive();
+    setDriveAccessToken(null);
+    await signOutGoogle();
+    const guest = await api.createGuestSession(currentUser?.displayName);
+    setAuthToken(guest.token);
+    setCurrentUser(guest.user);
+    await refreshCatalogAndRooms();
+    notify('Google Drive disconnected.');
+  };
+
+  const handleConnectDiscordPopup = async () => {
+    try {
+      const { url } = await api.getDiscordAuthUrl();
+      const popup = window.open(url, 'discord_oauth_popup', 'width=540,height=720');
+      if (!popup) {
+        notify('Please allow popups in your browser to link Discord.');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Discord OAuth is not configured yet.');
+    }
+  };
+
+  const handleToggleLike = async (movieId: number) => {
+    try {
+      const res = await api.toggleLike(movieId);
+      setMovies((prev) =>
+        prev.map((m) =>
+          m.id === movieId ? { ...m, isLiked: res.isLiked, likesCount: res.likesCount } : m
+        )
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to update like.');
+    }
+  };
+
+  const handleToggleWatchlist = async (movieId: number) => {
+    try {
+      const res = await api.toggleWatchlist(movieId);
+      setMovies((prev) =>
+        prev.map((m) => (m.id === movieId ? { ...m, inWatchlist: res.inWatchlist } : m))
+      );
+      notify(res.inWatchlist ? 'Saved to Watchlist.' : 'Removed from Watchlist.');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to update Watchlist.');
+    }
+  };
+
+  const handleShareMovie = async (movie: MovieItem) => {
+    const shareText = movie.activeRoomCode
+      ? `${window.location.origin}/?room=${movie.activeRoomCode}`
+      : `${window.location.origin}/#movie-${movie.slug}`;
+    try {
+      await navigator.clipboard.writeText(shareText);
+      notify(`Copied share link for "${movie.title}".`);
+    } catch {
+      notify(`Share "${movie.title}": ${shareText}`);
+    }
+  };
+
+  const handleOpenCreateModal = (movie?: MovieItem) => {
+    setCreateModalMovieId(movie?.id ?? movies[0]?.id ?? null);
+    setShowCreateModal(true);
+  };
+
+  const handleCreateRoom = async (payload: {
+    movieId: number;
+    name: string;
+    visibility: 'public' | 'private';
+    accessMode: 'open' | 'approval' | 'invite_only';
+    password: string;
+    allowMemberInvites: boolean;
+  }) => {
+    const res = await api.createRoom({
+      ...payload,
+      discordInstanceId: discord.instanceId,
+      discordChannelId: discord.channelId,
+    });
+    setShowCreateModal(false);
+    setActiveRoom(res.room);
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    await refreshCatalogAndRooms();
+    notify(`Watch party ${res.room.code} is live.`);
+  };
+
+  const handleSubmitPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!passwordPrompt) return;
+    await handleJoinRoom(passwordPrompt.roomCode, passwordInput.trim(), passwordPrompt.inviteToken);
+  };
+
+  if (booting) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#FAF6EE] px-6 text-center">
+        <div className="paper-panel flex flex-col items-center rounded-2xl px-8 py-7">
+          <Loader2 className="h-8 w-8 animate-spin text-[#E04332]" aria-hidden="true" />
+          <p className="mt-4 font-display text-xl font-bold tracking-tight text-[#1C1917]">
+            Watch Party
+          </p>
+          <p className="mt-1 text-xs text-[#57534E]">
+            Sketching screening rooms and syncing your Discord session...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (bootError || !currentUser) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#FAF6EE] px-6 text-center">
+        <div className="paper-panel max-w-md rounded-2xl p-8">
+          <p className="font-display text-xl font-bold text-[#1C1917]">
+            Unable to launch Watch Party
+          </p>
+          <p className="mt-2 text-sm text-[#57534E]">
+            {bootError ?? 'Session initialization failed.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="paper-btn-primary mt-5 rounded-xl px-5 py-2.5 text-sm font-bold"
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const publishedMovies = movies.filter((m) => m.publisherUserId === currentUser.id);
+
+  return (
+    <div className="min-h-screen text-[#1C1917]">
+      {/* Strict 3-Zone Top Bar Contract — Paper & Ink Edition */}
+      <header className="sticky top-0 z-40 border-b-2 border-[#1C1917] bg-[#FAF6EE]/95 backdrop-blur-sm">
+        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
+          {/* Zone 1: Single-line Hand-Inked Wordmark */}
+          <button
+            type="button"
+            onClick={() => {
+              setActiveRoom(null);
+              setNav('home');
+              window.scrollTo({ top: 0, behavior: 'instant' });
+            }}
+            className="font-display text-xl font-extrabold tracking-tight text-[#1C1917] underline decoration-[#E04332] decoration-[3px] underline-offset-4 whitespace-nowrap shrink-0"
+          >
+            Watch Party
+          </button>
+
+          {/* Zone 2: 5 Clean Single-Line Nav Links */}
+          <nav
+            aria-label="Primary navigation"
+            className="hidden items-center gap-7 md:flex"
+          >
+            {NAV_ITEMS.map((item) => {
+              const isActive = !activeRoom && nav === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveRoom(null);
+                    setNav(item.id);
+                    window.scrollTo({ top: 0, behavior: 'instant' });
+                  }}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`relative py-1 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    isActive
+                      ? 'text-[#1C1917]'
+                      : 'text-[#57534E] hover:text-[#1C1917]'
+                  }`}
+                >
+                  {item.label}
+                  {isActive && (
+                    <span className="absolute inset-x-0 -bottom-[21px] h-[3px] rounded-full bg-[#E04332]" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Zone 3: Single Primary Action */}
+          <div className="flex items-center shrink-0">
+            <button
+              type="button"
+              onClick={() => handleOpenCreateModal()}
+              className="paper-btn-primary inline-flex h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-bold whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Host Party</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Compact Mobile Navigation Row (5 items fit cleanly on 390px) */}
+        <nav
+          aria-label="Mobile navigation"
+          className="flex items-center justify-between gap-2 border-t-2 border-[#1C1917]/15 bg-[#F3ECDE] px-4 py-2 md:hidden"
+        >
+          {NAV_ITEMS.map((item) => {
+            const isActive = !activeRoom && nav === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveRoom(null);
+                  setNav(item.id);
+                  window.scrollTo({ top: 0, behavior: 'instant' });
+                }}
+                aria-label={item.label}
+                aria-current={isActive ? 'page' : undefined}
+                className={`text-xs font-bold whitespace-nowrap shrink-0 ${
+                  isActive
+                    ? 'text-[#E04332] underline decoration-2 underline-offset-4'
+                    : 'text-[#57534E]'
+                }`}
+              >
+                {item.mobileLabel}
+              </button>
+            );
+          })}
+        </nav>
+      </header>
+
+      {/* Discord SDK Failure Banner (only when launched inside Discord with misconfigured client ID) */}
+      {discord.error && (
+        <div
+          role="alert"
+          className="border-b-2 border-[#1C1917] bg-[#F4B83A]/35 px-4 py-2.5 text-center text-xs font-semibold text-[#1C1917]"
+        >
+          Discord Activity SDK: {discord.error}
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main>
+        {activeRoom ? (
+          <WatchPartyRoom
+            key={activeRoom.code}
+            initialRoom={activeRoom}
+            currentUser={currentUser}
+            discord={discord}
+            onLeave={() => {
+              setActiveRoom(null);
+              void refreshCatalogAndRooms();
+            }}
+            onRoomClosed={(reason) => {
+              setActiveRoom(null);
+              void refreshCatalogAndRooms();
+              if (reason) notify(reason);
+            }}
+            onNotify={notify}
+          />
+        ) : nav === 'home' ? (
+          <HomeView
+            movies={movies}
+            liveRooms={liveRooms}
+            onStartParty={(m) => handleOpenCreateModal(m)}
+            onJoinRoom={(code) => void handleJoinRoom(code)}
+            onToggleLike={(id) => void handleToggleLike(id)}
+            onToggleWatchlist={(id) => void handleToggleWatchlist(id)}
+            onShare={(m) => void handleShareMovie(m)}
+            onNavigateLive={() => {
+              setNav('live');
+              window.scrollTo({ top: 0, behavior: 'instant' });
+            }}
+            onNavigateDiscover={() => {
+              setNav('discover');
+              window.scrollTo({ top: 0, behavior: 'instant' });
+            }}
+          />
+        ) : nav === 'discover' ? (
+          <DiscoverView
+            key="discover-all"
+            movies={movies}
+            currentUser={currentUser}
+            initialTab="trending"
+            title="Discover Movies"
+            onStartParty={(m) => handleOpenCreateModal(m)}
+            onJoinRoom={(code) => void handleJoinRoom(code)}
+            onToggleLike={(id) => void handleToggleLike(id)}
+            onToggleWatchlist={(id) => void handleToggleWatchlist(id)}
+            onShare={(m) => void handleShareMovie(m)}
+          />
+        ) : nav === 'live' ? (
+          <LiveRoomsView
+            rooms={liveRooms}
+            onJoinRoom={(code, pass) => void handleJoinRoom(code, pass)}
+            onOpenCreateRoom={() => handleOpenCreateModal()}
+          />
+        ) : nav === 'library' ? (
+          <DriveLibraryView
+            currentUser={currentUser}
+            publishedMovies={publishedMovies}
+            onConnectGoogleDrive={handleConnectGoogleDrive}
+            onDisconnectGoogleDrive={handleDisconnectGoogleDrive}
+            onMoviePublished={refreshCatalogAndRooms}
+            onStartParty={(m) => handleOpenCreateModal(m)}
+            onNotify={notify}
+          />
+        ) : nav === 'watchlist' ? (
+          <DiscoverView
+            key="discover-watchlist"
+            movies={movies}
+            currentUser={currentUser}
+            initialTab="watchlist"
+            title="Your Watchlist"
+            onStartParty={(m) => handleOpenCreateModal(m)}
+            onJoinRoom={(code) => void handleJoinRoom(code)}
+            onToggleLike={(id) => void handleToggleLike(id)}
+            onToggleWatchlist={(id) => void handleToggleWatchlist(id)}
+            onShare={(m) => void handleShareMovie(m)}
+          />
+        ) : (
+          <ProfileView
+            currentUser={currentUser}
+            discord={discord}
+            movies={movies}
+            onProfileUpdated={(u) => setCurrentUser(u)}
+            onConnectGoogleDrive={handleConnectGoogleDrive}
+            onConnectDiscordPopup={handleConnectDiscordPopup}
+            onStartParty={(m) => handleOpenCreateModal(m)}
+            onOpenWatchlist={() => {
+              setNav('watchlist');
+              window.scrollTo({ top: 0, behavior: 'instant' });
+            }}
+            onNotify={notify}
+          />
+        )}
+      </main>
+
+      {/* Create Watch Party Modal */}
+      {showCreateModal && (
+        <CreateRoomModal
+          movies={movies}
+          initialMovieId={createModalMovieId}
+          onClose={() => setShowCreateModal(false)}
+          onCreate={handleCreateRoom}
+        />
+      )}
+
+      {/* Room Passcode Prompt Modal */}
+      {passwordPrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="passcode-dialog-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/60 p-4 backdrop-blur-xs"
+        >
+          <div className="paper-panel w-full max-w-sm rounded-2xl p-6">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Lock className="h-4 w-4 text-[#E04332]" aria-hidden="true" />
+                <h2 id="passcode-dialog-title" className="font-display text-lg font-bold text-[#1C1917]">
+                  Enter Room Passcode
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPasswordPrompt(null)}
+                aria-label="Close passcode dialog"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border-2 border-transparent text-[#57534E] hover:border-[#1C1917] hover:bg-[#F3ECDE] hover:text-[#1C1917]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-2 text-xs text-[#57534E]">
+              Room <span className="font-mono font-semibold text-[#1C1917]">{passwordPrompt.roomCode}</span>{' '}
+              requires a passcode to join.
+            </p>
+            <form onSubmit={handleSubmitPassword} className="mt-4 space-y-3">
+              <label htmlFor="modal-passcode-input" className="sr-only">
+                Room passcode
+              </label>
+              <input
+                id="modal-passcode-input"
+                type="password"
+                required
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="Room passcode"
+                className="paper-input w-full rounded-xl px-3 py-2 text-sm"
+              />
+              {passwordPrompt.error && (
+                <p role="alert" className="text-xs font-semibold text-[#E04332]">
+                  {passwordPrompt.error}
+                </p>
+              )}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPasswordPrompt(null)}
+                  className="paper-btn-secondary rounded-xl px-3.5 py-2 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="paper-btn-primary rounded-xl px-4 py-2 text-xs font-bold"
+                >
+                  Unlock &amp; Join
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="paper-panel fixed bottom-5 left-5 z-50 max-w-sm rounded-xl bg-[#FFFDF8] px-4 py-3 text-xs font-semibold text-[#1C1917]"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

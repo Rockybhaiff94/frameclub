@@ -1,0 +1,194 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Shantell Sans", "Comic Sans MS", cursive, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html {
+    background-color: #faf6ee;
+    color: #1c1917;
+    font-family: var(--font-sans);
+    color-scheme: light;
+  }
+
+  body {
+    background-color: #faf6ee;
+    /* Subtle hand-crafted dot-grid & warm cotton paper grain */
+    background-image:
+      radial-gradient(rgba(28, 25, 23, 0.085) 1px, transparent 1px),
+      linear-gradient(180deg, rgba(255, 253, 248, 0.55) 0%, rgba(244, 236, 222, 0.45) 100%);
+    background-size: 24px 24px, 100% 100%;
+    background-attachment: fixed;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+
+  button:not(:disabled),
+  a[href] {
+    cursor: pointer;
+  }
+}
+
+/* Professional paper-written cartoon card & button utilities */
+.paper-card {
+  background-color: #fffdf8;
+  border: 2px solid #1c1917;
+  box-shadow: 4px 4px 0px #1c1917;
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.paper-card-hover:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 6px 6px 0px #1c1917;
+}
+
+.paper-panel {
+  background-color: #fffdf8;
+  border: 2px solid #1c1917;
+  box-shadow: 5px 5px 0px #1c1917;
+}
+
+.paper-surface-warm {
+  background-color: #f3ecde;
+  border: 2px solid #1c1917;
+}
+
+.paper-btn-primary {
+  background-color: #e04332;
+  color: #fffdf8;
+  border: 2px solid #1c1917;
+  box-shadow: 3px 3px 0px #1c1917;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease;
+}
+
+.paper-btn-primary:hover:not(:disabled) {
+  background-color: #cb3727;
+  transform: translate(-1.5px, -1.5px);
+  box-shadow: 4.5px 4.5px 0px #1c1917;
+}
+
+.paper-btn-primary:active:not(:disabled) {
+  transform: translate(1.5px, 1.5px);
+  box-shadow: 1px 1px 0px #1c1917;
+}
+
+.paper-btn-secondary {
+  background-color: #fffdf8;
+  color: #1c1917;
+  border: 2px solid #1c1917;
+  box-shadow: 3px 3px 0px #1c1917;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease;
+}
+
+.paper-btn-secondary:hover:not(:disabled) {
+  background-color: #f4efe4;
+  transform: translate(-1.5px, -1.5px);
+  box-shadow: 4.5px 4.5px 0px #1c1917;
+}
+
+.paper-btn-secondary:active:not(:disabled) {
+  transform: translate(1.5px, 1.5px);
+  box-shadow: 1px 1px 0px #1c1917;
+}
+
+.paper-btn-mustard {
+  background-color: #f4b83a;
+  color: #1c1917;
+  border: 2px solid #1c1917;
+  box-shadow: 3px 3px 0px #1c1917;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease;
+}
+
+.paper-btn-mustard:hover:not(:disabled) {
+  background-color: #eab02d;
+  transform: translate(-1.5px, -1.5px);
+  box-shadow: 4.5px 4.5px 0px #1c1917;
+}
+
+.paper-input {
+  background-color: #fffdf8;
+  color: #1c1917;
+  border: 2px solid #1c1917;
+  box-shadow: 2px 2px 0px rgba(28, 25, 23, 0.16);
+}
+
+.paper-input:focus {
+  outline: none;
+  border-color: #e04332;
+  box-shadow: 3px 3px 0px #e04332;
+}
+
+/* Hide scrollbars cleanly on Netflix horizontal shelves */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Hand-inked cinema timeline range input */
+input[type="range"].cinema-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+}
+
+input[type="range"].cinema-range::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: #e7dfd0;
+  border: 1.5px solid #1c1917;
+}
+
+input[type="range"].cinema-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6.5px;
+  border-radius: 9999px;
+  background: #e04332;
+  border: 2px solid #1c1917;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].cinema-range:hover::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+@keyframes floatReaction {
+  0% {
+    opacity: 0;
+    transform: translateY(12px) scale(0.8);
+  }
+  20% {
+    opacity: 1;
+    transform: translateY(-8px) scale(1.1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-96px) scale(0.95);
+  }
+}
+
+.animate-reaction-float {
+  animation: floatReaction 2.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-reaction-float {
+    animation: none;
+  }
+  .paper-card,
+  .paper-btn-primary,
+  .paper-btn-secondary,
+  .paper-btn-mustard {
+    transition: none;
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Watch Party",
+  "description": "Social movie streaming Discord Embedded Activity with Google Drive integration, real-time synchronized playback, join-anytime rooms, and interactive Picture-in-Picture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

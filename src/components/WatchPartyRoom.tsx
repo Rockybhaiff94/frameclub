@@ -1,0 +1,1396 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Crown,
+  Loader2,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+  Send,
+  Settings,
+  ShieldAlert,
+  Trash2,
+  UserCheck,
+  UserMinus,
+  UserPlus,
+  Users,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type {
+  ChatMessageItem,
+  PlaybackSnapshot,
+  RoomParticipantInfo,
+  UserProfile,
+  WatchRoomDetail,
+} from '../types';
+import { api, getAuthToken } from '../lib/api';
+import { openDiscordInviteDialog, type DiscordActivityContext } from '../lib/discord';
+import {
+  ALLOWED_PLAYBACK_RATES,
+  computeExpectedPosition,
+  computeJoinPosition,
+  evaluateDriftCorrection,
+  formatTimecode,
+} from '../lib/syncEngine';
+
+interface WatchPartyRoomProps {
+  initialRoom: WatchRoomDetail;
+  currentUser: UserProfile;
+  discord: DiscordActivityContext;
+  onLeave: () => void;
+  onRoomClosed: (reason?: string) => void;
+  onNotify: (msg: string) => void;
+}
+
+interface FloatingReaction {
+  id: string;
+  emoji: string;
+  authorName: string;
+  leftPct: number;
+}
+
+const QUICK_REACTIONS = ['🔥', '👏', '😂', '😮', '❤️', '🍿'] as const;
+
+export function WatchPartyRoom({
+  initialRoom,
+  currentUser,
+  discord,
+  onLeave,
+  onRoomClosed,
+  onNotify,
+}: WatchPartyRoomProps) {
+  const [room, setRoom] = useState<WatchRoomDetail>(initialRoom);
+  const [playback, setPlayback] = useState<PlaybackSnapshot>(initialRoom.playback);
+  const [participants, setParticipants] = useState<RoomParticipantInfo[]>(initialRoom.participants);
+  const [messages, setMessages] = useState<ChatMessageItem[]>(initialRoom.messages);
+  const [reactions, setReactions] = useState<FloatingReaction[]>([]);
+  const [activeTab, setActiveTab] = useState<'chat' | 'viewers' | 'settings'>('chat');
+  const [chatInput, setChatInput] = useState('');
+  const [wsConnected, setWsConnected] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+
+  // Video player UI state
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const playerContainerRef = useRef<HTMLDivElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const clockOffsetRef = useRef<number>(0);
+  const playbackRef = useRef<PlaybackSnapshot>(initialRoom.playback);
+  const initialSyncedRef = useRef<boolean>(false);
+  const viewRecordedRef = useRef<boolean>(false);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const [displayTime, setDisplayTime] = useState<number>(() =>
+    computeExpectedPosition(initialRoom.playback, Date.now())
+  );
+  const [videoDuration, setVideoDuration] = useState<number>(initialRoom.movie.durationSec || 0);
+  const [volume, setVolume] = useState<number>(0.85);
+  const [muted, setMuted] = useState<boolean>(false);
+  const [needsUnmutePrompt, setNeedsUnmutePrompt] = useState<boolean>(false);
+  const [buffering, setBuffering] = useState<boolean>(true);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [pipPreviewMode, setPipPreviewMode] = useState<boolean>(false);
+  const [driftLabel, setDriftLabel] = useState<string>('Synced');
+
+  // Invite & host settings UI state
+  const [showInvitePanel, setShowInvitePanel] = useState<boolean>(false);
+  const [inviteToken, setInviteToken] = useState<string | null>(initialRoom.inviteToken);
+  const [copiedInvite, setCopiedInvite] = useState<boolean>(false);
+  const [settingsVisibility, setSettingsVisibility] = useState<'public' | 'private'>(
+    initialRoom.visibility
+  );
+  const [settingsAccessMode, setSettingsAccessMode] = useState<'open' | 'approval' | 'invite_only'>(
+    initialRoom.accessMode
+  );
+  const [settingsAllowInvites, setSettingsAllowInvites] = useState<boolean>(
+    initialRoom.allowMemberInvites
+  );
+  const [settingsPasscode, setSettingsPasscode] = useState<string>('');
+  const [savingSettings, setSavingSettings] = useState<boolean>(false);
+  const [confirmEndOpen, setConfirmEndOpen] = useState<boolean>(false);
+
+  const isHost = room.hostUserId === currentUser.id;
+  const isCompactPip = discord.layoutMode === 'pip' || pipPreviewMode;
+
+  useEffect(() => {
+    playbackRef.current = playback;
+  }, [playback]);
+
+  // Synchronize <video> element with authoritative playback state
+  const syncVideoElement = useCallback(
+    (state: PlaybackSnapshot, forceSeek = false) => {
+      const video = videoRef.current;
+      if (!video) return;
+
+      const nowMs = Date.now();
+      const targetSec = computeJoinPosition(state, nowMs, clockOffsetRef.current);
+
+      if (video.readyState >= 1) {
+        if (forceSeek || !initialSyncedRef.current) {
+          const clamped =
+            Number.isFinite(video.duration) && video.duration > 0
+              ? Math.min(video.duration - 0.1, Math.max(0, targetSec))
+              : Math.max(0, targetSec);
+          if (Math.abs(video.currentTime - clamped) > 0.35) {
+            video.currentTime = clamped;
+          }
+          setDisplayTime(clamped);
+          video.playbackRate = state.playbackRate;
+          initialSyncedRef.current = true;
+          setDriftLabel('Synced');
+        } else {
+          const decision = evaluateDriftCorrection(
+            video.currentTime,
+            state,
+            nowMs,
+            clockOffsetRef.current
+          );
+          if (decision.action === 'hard_seek') {
+            const clamped =
+              Number.isFinite(video.duration) && video.duration > 0
+                ? Math.min(video.duration - 0.1, Math.max(0, decision.targetSec))
+                : Math.max(0, decision.targetSec);
+            video.currentTime = clamped;
+            setDisplayTime(clamped);
+            video.playbackRate = state.playbackRate;
+            setDriftLabel('Re-synced');
+          } else if (decision.action === 'soft_rate') {
+            video.playbackRate = decision.adjustedRate;
+            setDriftLabel(`Catching up (${decision.driftSec > 0 ? '+' : ''}${decision.driftSec.toFixed(1)}s)`);
+          } else {
+            if (video.playbackRate !== state.playbackRate) {
+              video.playbackRate = state.playbackRate;
+            }
+            setDriftLabel('Synced');
+          }
+        }
+      }
+
+      if (state.isPlaying) {
+        if (video.paused) {
+          video
+            .play()
+            .then(() => {
+              setNeedsUnmutePrompt(false);
+            })
+            .catch(() => {
+              // Browser autoplay policy blocked unmuted autoplay: mute & sync seamlessly
+              video.muted = true;
+              setMuted(true);
+              setNeedsUnmutePrompt(true);
+              void video.play().catch(() => {});
+            });
+        }
+      } else {
+        if (!video.paused) {
+          video.pause();
+        }
+      }
+    },
+    []
+  );
+
+  // Connect WebSocket for authoritative room sync, chat, and presence with automatic reconnect
+  useEffect(() => {
+    let closedByCleanup = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+
+    const connect = () => {
+      if (closedByCleanup) return;
+      const token = getAuthToken();
+      if (!token) return;
+
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/ws`;
+      const socket = new WebSocket(wsUrl);
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        attempt = 0;
+        setWsConnected(true);
+        setReconnecting(false);
+        socket.send(JSON.stringify({ type: 'auth', token, subscribeLobby: true }));
+      };
+
+      socket.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data as string) as Record<string, unknown>;
+          const type = typeof data.type === 'string' ? data.type : '';
+
+          if (type === 'auth:ok') {
+            if (typeof data.serverNowMs === 'number') {
+              clockOffsetRef.current = data.serverNowMs - Date.now();
+            }
+            socket.send(JSON.stringify({ type: 'ping', clientSentAt: Date.now() }));
+            socket.send(JSON.stringify({ type: 'room:join', roomCode: initialRoom.code }));
+            return;
+          }
+
+          if (type === 'pong') {
+            const sent = typeof data.clientSentAt === 'number' ? data.clientSentAt : Date.now();
+            const serverNow = typeof data.serverNowMs === 'number' ? data.serverNowMs : Date.now();
+            const rtt = Math.max(0, Date.now() - sent);
+            clockOffsetRef.current = serverNow - (Date.now() - rtt / 2);
+            return;
+          }
+
+          if (type === 'room:sync' || type === 'playback:update' || type === 'playback:heartbeat') {
+            const pb = data.playback as PlaybackSnapshot | undefined;
+            if (pb) {
+              if (typeof pb.serverNowMs === 'number') {
+                clockOffsetRef.current = pb.serverNowMs - Date.now();
+              }
+              setPlayback(pb);
+              const force = type === 'room:sync' || (type === 'playback:update' && data.action === 'seek');
+              syncVideoElement(pb, force);
+            }
+            if (type === 'room:sync' && typeof data.hostUserId === 'number') {
+              setRoom((prev) => ({ ...prev, hostUserId: data.hostUserId as number }));
+            }
+            return;
+          }
+
+          if (type === 'room:participants') {
+            const list = data.participants as RoomParticipantInfo[] | undefined;
+            if (Array.isArray(list)) {
+              setParticipants(list);
+            }
+            return;
+          }
+
+          if (type === 'chat:message') {
+            const msg = data.message as ChatMessageItem | undefined;
+            if (msg) {
+              setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+            }
+            return;
+          }
+
+          if (type === 'chat:deleted') {
+            const id = typeof data.messageId === 'number' ? data.messageId : 0;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === id
+                  ? { ...m, deletedAt: new Date().toISOString(), content: 'Message removed by moderator' }
+                  : m
+              )
+            );
+            return;
+          }
+
+          if (type === 'chat:reaction') {
+            const emoji = typeof data.emoji === 'string' ? data.emoji : '';
+            const authorName = typeof data.authorName === 'string' ? data.authorName : '';
+            const id = typeof data.id === 'string' ? data.id : String(Date.now());
+            if (emoji) {
+              const leftPct = 15 + Math.floor(Math.random() * 70);
+              setReactions((prev) => [...prev.slice(-12), { id, emoji, authorName, leftPct }]);
+              setTimeout(() => {
+                setReactions((prev) => prev.filter((r) => r.id !== id));
+              }, 2300);
+            }
+            return;
+          }
+
+          if (type === 'room:host_changed') {
+            const newHostId = typeof data.hostUserId === 'number' ? data.hostUserId : 0;
+            if (newHostId) {
+              setRoom((prev) => ({ ...prev, hostUserId: newHostId }));
+              if (newHostId === currentUser.id) {
+                onNotify('Host privileges were transferred to you.');
+              }
+            }
+            return;
+          }
+
+          if (type === 'room:settings_updated') {
+            const patch = (data.patch ?? {}) as Partial<WatchRoomDetail>;
+            setRoom((prev) => ({ ...prev, ...patch }));
+            return;
+          }
+
+          if (type === 'room:kicked') {
+            const reason =
+              typeof data.reason === 'string'
+                ? data.reason
+                : 'You were removed from the watch party.';
+            onRoomClosed(reason);
+            return;
+          }
+
+          if (type === 'room:ended') {
+            onRoomClosed('The host ended this watch party session.');
+            return;
+          }
+
+          if (type === 'error' && typeof data.message === 'string') {
+            onNotify(data.message);
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+
+      socket.onclose = () => {
+        setWsConnected(false);
+        if (!closedByCleanup) {
+          setReconnecting(true);
+          attempt += 1;
+          const delay = Math.min(8000, 1000 * Math.pow(1.5, attempt));
+          reconnectTimer = setTimeout(connect, delay);
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      closedByCleanup = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'room:leave' }));
+      }
+      wsRef.current?.close();
+    };
+  }, [currentUser.id, initialRoom.code, onNotify, onRoomClosed, syncVideoElement]);
+
+  // Smooth UI timeline updater + drift check every 1s
+  useEffect(() => {
+    const id = setInterval(() => {
+      const video = videoRef.current;
+      const pb = playbackRef.current;
+      if (video && video.readyState >= 1) {
+        setDisplayTime(video.currentTime);
+        syncVideoElement(pb, false);
+      } else {
+        setDisplayTime(computeExpectedPosition(pb, Date.now() + clockOffsetRef.current));
+      }
+    }, 500);
+    return () => clearInterval(id);
+  }, [syncVideoElement]);
+
+  // Record unique view when playback runs + save progress periodically
+  useEffect(() => {
+    if (playback.isPlaying && !viewRecordedRef.current) {
+      viewRecordedRef.current = true;
+      void api.recordView(room.movieId, displayTime).catch(() => {});
+    }
+  }, [displayTime, playback.isPlaying, room.movieId]);
+
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages.length]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const sendPlaybackCommand = (
+    action: 'play' | 'pause' | 'seek' | 'rate',
+    extra?: { positionSec?: number; playbackRate?: number }
+  ) => {
+    if (!isHost) {
+      onNotify('Only the room host controls playback.');
+      return;
+    }
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      onNotify('Reconnecting to sync server...');
+      return;
+    }
+    ws.send(
+      JSON.stringify({
+        type: 'playback:command',
+        action,
+        ...extra,
+      })
+    );
+  };
+
+  const handleTogglePlayPause = () => {
+    const currentPos = videoRef.current?.currentTime ?? displayTime;
+    if (playback.isPlaying) {
+      sendPlaybackCommand('pause', { positionSec: currentPos });
+    } else {
+      sendPlaybackCommand('play', { positionSec: currentPos });
+    }
+  };
+
+  const handleSeek = (newPos: number) => {
+    const maxDur = videoDuration || playback.durationSec || 48;
+    const clamped = Math.min(maxDur, Math.max(0, newPos));
+    setDisplayTime(clamped);
+    sendPlaybackCommand('seek', { positionSec: clamped });
+  };
+
+  const handleSkip = (deltaSec: number) => {
+    handleSeek(displayTime + deltaSec);
+  };
+
+  const handleSpeedChange = (rate: number) => {
+    sendPlaybackCommand('rate', { playbackRate: rate });
+  };
+
+  const handleVolumeChange = (nextVol: number) => {
+    setVolume(nextVol);
+    const video = videoRef.current;
+    if (video) {
+      video.volume = nextVol;
+      video.muted = nextVol === 0;
+      setMuted(nextVol === 0);
+      if (nextVol > 0) setNeedsUnmutePrompt(false);
+    }
+  };
+
+  const handleToggleMute = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    const nextMuted = !muted;
+    video.muted = nextMuted;
+    setMuted(nextMuted);
+    if (!nextMuted) setNeedsUnmutePrompt(false);
+  };
+
+  const handleFullscreen = async () => {
+    const container = playerContainerRef.current;
+    if (!container) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await container.requestFullscreen();
+      }
+    } catch {
+      onNotify('Fullscreen is restricted in this embedded frame.');
+    }
+  };
+
+  const handleSendChat = (e: FormEvent) => {
+    e.preventDefault();
+    const content = chatInput.trim();
+    if (!content) return;
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      onNotify('Chat is reconnecting...');
+      return;
+    }
+    ws.send(JSON.stringify({ type: 'chat:send', content }));
+    setChatInput('');
+  };
+
+  const handleReaction = (emoji: string) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'chat:reaction', emoji }));
+  };
+
+  const handleDeleteMessage = (messageId: number) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'chat:delete', messageId }));
+  };
+
+  const handleInviteClick = async () => {
+    if (discord.inDiscord) {
+      const opened = await openDiscordInviteDialog();
+      if (opened) return;
+    }
+    if (!inviteToken && (isHost || room.allowMemberInvites)) {
+      try {
+        const res = await api.createRoomInvite(room.code);
+        setInviteToken(res.inviteToken);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Unable to generate invite link.');
+      }
+    }
+    setShowInvitePanel((v) => !v);
+  };
+
+  const shareUrl = useMemo(() => {
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', room.code);
+    if (inviteToken) url.searchParams.set('invite', inviteToken);
+    return url.toString();
+  }, [inviteToken, room.code]);
+
+  const handleCopyInvite = async () => {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedInvite(true);
+      onNotify('Room invite link copied to clipboard.');
+      setTimeout(() => setCopiedInvite(false), 2000);
+    } catch {
+      onNotify(`Share code: ${room.code}`);
+    }
+  };
+
+  const handleSaveSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingSettings(true);
+    try {
+      const res = await api.updateRoomSettings(room.code, {
+        visibility: settingsVisibility,
+        accessMode: settingsVisibility === 'private' ? 'invite_only' : settingsAccessMode,
+        allowMemberInvites: settingsAllowInvites,
+        ...(settingsPasscode.trim() ? { password: settingsPasscode.trim() } : {}),
+      });
+      setRoom(res.room);
+      setSettingsPasscode('');
+      onNotify('Room settings updated.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to update settings.');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleKick = async (targetUserId: number, displayName: string) => {
+    try {
+      await api.kickParticipant(room.code, targetUserId);
+      onNotify(`Removed ${displayName} from the room.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to remove participant.');
+    }
+  };
+
+  const handleApprove = async (targetUserId: number, displayName: string) => {
+    try {
+      await api.approveParticipant(room.code, targetUserId);
+      onNotify(`Approved ${displayName} to join.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to approve participant.');
+    }
+  };
+
+  const handleTransferHost = async (targetUserId: number, displayName: string) => {
+    try {
+      await api.transferHost(room.code, targetUserId);
+      onNotify(`Transferred host privileges to ${displayName}.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to transfer host.');
+    }
+  };
+
+  const handleEndSession = async () => {
+    try {
+      await api.endRoom(room.code);
+      onRoomClosed('Watch party session ended.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to end session.');
+    }
+  };
+
+  const joinedParticipants = participants.filter((p) => p.status === 'joined');
+  const pendingParticipants = participants.filter((p) => p.status === 'pending');
+  const effectiveDuration = videoDuration || room.movie.durationSec || 48;
+
+  // Compact Interactive Picture-in-Picture layout (Discord Desktop `use_interactive_pip: true` or PiP preview)
+  if (isCompactPip) {
+    return (
+      <div className="px-4 py-6">
+        <section
+          aria-label="Interactive Picture-in-Picture player"
+          className="paper-panel mx-auto flex max-w-md flex-col overflow-hidden rounded-2xl"
+        >
+          <div className="relative aspect-video w-full bg-[#1C1917]">
+            <video
+              ref={videoRef}
+              src={room.streamUrl}
+              poster={room.movie.backdropUrl}
+              playsInline
+              muted={muted}
+              onLoadedMetadata={(e) => {
+                const v = e.currentTarget;
+                if (Number.isFinite(v.duration) && v.duration > 0) setVideoDuration(v.duration);
+                setBuffering(false);
+                syncVideoElement(playbackRef.current, true);
+              }}
+              onCanPlay={() => setBuffering(false)}
+              onWaiting={() => setBuffering(true)}
+              className="h-full w-full object-contain"
+            />
+            <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#1C1917]/95 via-[#1C1917]/45 to-transparent p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="truncate font-display text-xs font-bold text-[#FFFDF8]">
+                    {room.movie.title}
+                  </p>
+                  <p className="font-mono text-[11px] tabular-nums text-[#F3ECDE]">
+                    {playback.isPlaying ? 'Playing' : 'Paused'} · {formatTimecode(displayTime)} /{' '}
+                    {formatTimecode(effectiveDuration)}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {isHost && (
+                    <button
+                      type="button"
+                      onClick={handleTogglePlayPause}
+                      aria-label={playback.isPlaying ? 'Pause movie' : 'Play movie'}
+                      className="paper-btn-primary inline-flex h-9 w-9 items-center justify-center rounded-lg"
+                    >
+                      {playback.isPlaying ? (
+                        <Pause className="h-4 w-4" />
+                      ) : (
+                        <Play className="h-4 w-4 fill-current" />
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setPipPreviewMode(false)}
+                    aria-label="Return to full Watch Party"
+                    className="paper-btn-secondary inline-flex h-9 items-center gap-1 rounded-lg px-2.5 text-xs font-bold"
+                  >
+                    <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Expand</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-auto max-w-[1440px] px-4 py-5 sm:px-6 lg:px-8">
+      {/* Room Header Bar */}
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-4 border-b-2 border-[#1C1917] pb-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <button
+            type="button"
+            onClick={onLeave}
+            aria-label="Leave watch party room"
+            className="paper-btn-secondary inline-flex h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-bold whitespace-nowrap"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            <span>Leave Room</span>
+          </button>
+
+          <div className="min-w-0">
+            <h1 className="truncate font-display text-xl font-extrabold tracking-tight text-[#1C1917] sm:text-2xl">
+              {room.name}
+            </h1>
+            <p className="truncate text-xs text-[#57534E]">
+              {room.movie.title} · Code{' '}
+              <span className="font-mono font-bold text-[#1C1917]">{room.code}</span> ·{' '}
+              {room.visibility === 'private' ? 'Private' : 'Public'} · Host:{' '}
+              {participants.find((p) => p.role === 'host')?.displayName ?? room.hostName}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {discord.interactivePipSupported ? (
+            <button
+              type="button"
+              onClick={() => setPipPreviewMode(true)}
+              aria-label="Switch to Interactive Picture-in-Picture view"
+              className="paper-btn-secondary inline-flex h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-bold whitespace-nowrap"
+            >
+              <PictureInPicture2 className="h-4 w-4" aria-hidden="true" />
+              <span>Interactive PiP</span>
+            </button>
+          ) : (
+            <span className="text-xs text-[#57534E]">
+              Mobile fallback active (Interactive PiP unavailable on mobile)
+            </span>
+          )}
+
+          {(isHost || room.allowMemberInvites) && (
+            <button
+              type="button"
+              onClick={handleInviteClick}
+              className="paper-btn-primary inline-flex h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-bold whitespace-nowrap"
+            >
+              <UserPlus className="h-4 w-4" aria-hidden="true" />
+              <span>Invite Friends</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Invite Share Drawer */}
+      {showInvitePanel && (
+        <div className="paper-card mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#F4B83A]/25 px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-bold text-[#1C1917]">
+              Shareable Room Invitation · Code {room.code}
+            </p>
+            <p className="mt-0.5 truncate font-mono text-xs text-[#57534E]">{shareUrl}</p>
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyInvite}
+            className="paper-btn-primary inline-flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold whitespace-nowrap"
+          >
+            {copiedInvite ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+            <span>{copiedInvite ? 'Copied' : 'Copy Link'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Main Theater Split: Video Player (left) + Paper Notebook Sidebar (right) */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Video Theater Column */}
+        <div className="flex flex-col gap-4 lg:col-span-8">
+          <div
+            ref={playerContainerRef}
+            className="paper-panel relative overflow-hidden rounded-2xl bg-[#1C1917]"
+          >
+            <div className="relative aspect-video w-full bg-[#1C1917]">
+              <video
+                ref={videoRef}
+                src={room.streamUrl}
+                poster={room.movie.backdropUrl}
+                playsInline
+                preload="auto"
+                muted={muted}
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget;
+                  v.volume = volume;
+                  if (Number.isFinite(v.duration) && v.duration > 0) {
+                    setVideoDuration(v.duration);
+                  }
+                  setBuffering(false);
+                  setVideoError(null);
+                  syncVideoElement(playbackRef.current, true);
+                }}
+                onCanPlay={() => setBuffering(false)}
+                onTimeUpdate={(e) => {
+                  setDisplayTime(e.currentTarget.currentTime);
+                }}
+                onWaiting={() => setBuffering(true)}
+                onError={() => {
+                  setBuffering(false);
+                  setVideoError(
+                    room.movie.sourceType === 'drive'
+                      ? 'Unable to stream this Google Drive file. Verify the publisher still has Google Drive connected.'
+                      : 'Video stream encountered an error. Click Resync to retry.'
+                  );
+                }}
+                className="h-full w-full object-contain"
+              />
+
+              {/* Floating Emoji Reactions */}
+              <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
+                {reactions.map((r) => (
+                  <div
+                    key={r.id}
+                    className="animate-reaction-float absolute bottom-16 flex flex-col items-center"
+                    style={{ left: `${r.leftPct}%` }}
+                  >
+                    <span className="text-2xl drop-shadow">{r.emoji}</span>
+                    <span className="mt-0.5 rounded bg-[#1C1917]/80 px-1.5 py-0.5 text-[10px] font-semibold text-[#FFFDF8]">
+                      {r.authorName}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {/* Buffering Overlay */}
+              {buffering && !videoError && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#1C1917]/45">
+                  <div className="flex items-center gap-2 rounded-xl border-2 border-[#1C1917] bg-[#FFFDF8] px-4 py-2 text-xs font-bold text-[#1C1917] shadow-[3px_3px_0px_#1C1917]">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#E04332]" aria-hidden="true" />
+                    <span>Synchronizing stream...</span>
+                  </div>
+                </div>
+              )}
+
+              {/* Unmute prompt when browser autoplay policy muted late-join playback */}
+              {needsUnmutePrompt && (
+                <div className="absolute right-4 top-4">
+                  <button
+                    type="button"
+                    onClick={handleToggleMute}
+                    className="paper-btn-mustard inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold"
+                  >
+                    <Volume2 className="h-4 w-4" aria-hidden="true" />
+                    <span>Click to Unmute</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Video Error Overlay */}
+              {videoError && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1C1917]/88 p-6 text-center">
+                  <ShieldAlert className="h-8 w-8 text-[#F4B83A]" aria-hidden="true" />
+                  <p className="max-w-md text-sm text-[#FFFDF8]">{videoError}</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVideoError(null);
+                      videoRef.current?.load();
+                    }}
+                    className="paper-btn-primary rounded-xl px-4 py-2 text-xs font-bold"
+                  >
+                    Retry Stream
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Paper-Inked Player Controls Bar */}
+            <div className="border-t-2 border-[#1C1917] bg-[#FFFDF8] px-4 py-3 text-[#1C1917]">
+              {/* Timeline Scrubber */}
+              <div className="mb-3 flex items-center gap-3">
+                <span className="w-12 font-mono text-xs font-semibold tabular-nums text-[#1C1917]">
+                  {formatTimecode(displayTime)}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={effectiveDuration}
+                  step={0.5}
+                  value={Math.min(effectiveDuration, displayTime)}
+                  disabled={!isHost}
+                  onChange={(e) => handleSeek(Number(e.target.value))}
+                  aria-label="Movie playback timeline"
+                  className="cinema-range flex-1 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+                />
+                <span className="w-12 text-right font-mono text-xs tabular-nums text-[#57534E]">
+                  {formatTimecode(effectiveDuration)}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                {/* Left Transport Controls */}
+                <div className="flex items-center gap-2">
+                  {isHost ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleTogglePlayPause}
+                        aria-label={
+                          playback.isPlaying ? 'Pause movie for everyone' : 'Play movie for everyone'
+                        }
+                        className="paper-btn-primary inline-flex h-10 w-10 items-center justify-center rounded-xl"
+                      >
+                        {playback.isPlaying ? (
+                          <Pause className="h-4 w-4" />
+                        ) : (
+                          <Play className="h-4 w-4 fill-current" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleSkip(-10)}
+                        aria-label="Skip back 10 seconds"
+                        className="paper-btn-secondary inline-flex h-9 items-center gap-1 rounded-xl px-2.5 text-xs font-bold"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>10s</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleSkip(10)}
+                        aria-label="Skip forward 10 seconds"
+                        className="paper-btn-secondary inline-flex h-9 items-center gap-1 rounded-xl px-2.5 text-xs font-bold"
+                      >
+                        <span>10s</span>
+                        <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => syncVideoElement(playbackRef.current, true)}
+                      aria-label="Resynchronize video with host"
+                      className="paper-btn-mustard inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-bold"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Resync to Host</span>
+                    </button>
+                  )}
+
+                  {/* Volume */}
+                  <div className="ml-1 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleToggleMute}
+                      aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-lg border-2 border-transparent text-[#1C1917] hover:border-[#1C1917] hover:bg-[#F3ECDE]"
+                    >
+                      {muted || volume === 0 ? (
+                        <VolumeX className="h-4 w-4" />
+                      ) : (
+                        <Volume2 className="h-4 w-4" />
+                      )}
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={muted ? 0 : volume}
+                      onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                      aria-label="Volume"
+                      className="cinema-range hidden w-20 sm:block"
+                    />
+                  </div>
+                </div>
+
+                {/* Right Sync & Speed Controls */}
+                <div className="flex items-center gap-3">
+                  <span className="font-mono text-xs font-medium text-[#57534E]">
+                    {reconnecting
+                      ? 'Reconnecting...'
+                      : wsConnected
+                        ? `${playback.isPlaying ? 'Playing' : 'Paused'} · ${driftLabel}`
+                        : 'Connecting...'}
+                  </span>
+
+                  {isHost ? (
+                    <label className="flex items-center gap-1.5 text-xs text-[#57534E]">
+                      <span className="sr-only">Playback speed</span>
+                      <select
+                        value={playback.playbackRate}
+                        onChange={(e) => handleSpeedChange(Number(e.target.value))}
+                        aria-label="Playback speed"
+                        className="paper-input rounded-lg px-2 py-1.5 font-mono text-xs font-semibold"
+                      >
+                        {ALLOWED_PLAYBACK_RATES.map((rate) => (
+                          <option key={rate} value={rate}>
+                            {rate}x
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : (
+                    <span className="font-mono text-xs font-semibold text-[#57534E]">
+                      {playback.playbackRate}x
+                    </span>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleFullscreen}
+                    aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg border-2 border-transparent text-[#1C1917] hover:border-[#1C1917] hover:bg-[#F3ECDE]"
+                  >
+                    <Maximize2 className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Movie Synopsis & Quick Reactions Bar */}
+          <div className="paper-card flex flex-col justify-between gap-4 rounded-2xl p-5 sm:flex-row sm:items-center">
+            <div className="min-w-0">
+              <h2 className="font-display text-lg font-bold text-[#1C1917]">{room.movie.title}</h2>
+              <p className="mt-1 line-clamp-2 text-sm text-[#57534E]">{room.movie.description}</p>
+              <p className="mt-2 text-xs text-[#57534E]">
+                Published by {room.movie.publisherName} · {room.movie.genre} ·{' '}
+                {room.movie.sourceType === 'drive'
+                  ? 'Google Drive Secure Proxy'
+                  : 'Open Cinema Stream'}
+              </p>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {QUICK_REACTIONS.map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={() => handleReaction(emoji)}
+                  aria-label={`Send ${emoji} reaction`}
+                  className="paper-btn-secondary inline-flex h-10 w-10 items-center justify-center rounded-xl text-base"
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Right Sidebar: Paper Notebook Chat / Viewers / Host Settings */}
+        <aside className="paper-panel flex h-[560px] flex-col overflow-hidden rounded-2xl lg:col-span-4 lg:h-[640px]">
+          <div
+            role="tablist"
+            aria-label="Watch party panel tabs"
+            className="grid grid-cols-3 border-b-2 border-[#1C1917] bg-[#F3ECDE]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'chat'}
+              onClick={() => setActiveTab('chat')}
+              className={`flex items-center justify-center gap-1.5 py-3 text-xs font-bold transition-colors whitespace-nowrap ${
+                activeTab === 'chat'
+                  ? 'border-b-4 border-[#E04332] bg-[#FFFDF8] text-[#1C1917]'
+                  : 'text-[#57534E] hover:text-[#1C1917]'
+              }`}
+            >
+              <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Chat</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'viewers'}
+              onClick={() => setActiveTab('viewers')}
+              className={`flex items-center justify-center gap-1.5 py-3 text-xs font-bold transition-colors whitespace-nowrap ${
+                activeTab === 'viewers'
+                  ? 'border-b-4 border-[#E04332] bg-[#FFFDF8] text-[#1C1917]'
+                  : 'text-[#57534E] hover:text-[#1C1917]'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="tabular-nums">
+                Viewers ({joinedParticipants.length}
+                {pendingParticipants.length > 0 ? `+${pendingParticipants.length}` : ''})
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'settings'}
+              onClick={() => setActiveTab('settings')}
+              className={`flex items-center justify-center gap-1.5 py-3 text-xs font-bold transition-colors whitespace-nowrap ${
+                activeTab === 'settings'
+                  ? 'border-b-4 border-[#E04332] bg-[#FFFDF8] text-[#1C1917]'
+                  : 'text-[#57534E] hover:text-[#1C1917]'
+              }`}
+            >
+              <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Room</span>
+            </button>
+          </div>
+
+          {/* CHAT TAB */}
+          {activeTab === 'chat' && (
+            <>
+              <div ref={chatScrollRef} className="flex-1 space-y-3 overflow-y-auto bg-[#FFFDF8] p-4">
+                {messages.length === 0 ? (
+                  <p className="py-10 text-center text-xs text-[#57534E]">
+                    No messages yet. Say hello to everyone in the theater.
+                  </p>
+                ) : (
+                  messages.map((msg) => {
+                    const canDelete =
+                      !msg.deletedAt &&
+                      msg.messageType !== 'system' &&
+                      (isHost || msg.userId === currentUser.id);
+                    return (
+                      <div key={msg.id} className="group flex items-start gap-2.5">
+                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border-2 border-[#1C1917] bg-[#F4B83A] font-display text-xs font-bold text-[#1C1917]">
+                          {msg.authorName.slice(0, 1).toUpperCase()}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span
+                              className={`truncate text-xs font-bold ${
+                                msg.messageType === 'system' ? 'text-[#E04332]' : 'text-[#1C1917]'
+                              }`}
+                            >
+                              {msg.authorName}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <time className="font-mono text-[10px] tabular-nums text-[#57534E]">
+                                {new Date(msg.createdAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </time>
+                              {canDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteMessage(msg.id)}
+                                  aria-label={`Delete message from ${msg.authorName}`}
+                                  className="text-[#57534E] opacity-0 transition-opacity hover:text-[#E04332] group-hover:opacity-100 focus-visible:opacity-100"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <p
+                            className={`mt-0.5 break-words text-sm ${
+                              msg.deletedAt
+                                ? 'italic text-[#78716C]'
+                                : msg.messageType === 'system'
+                                  ? 'text-xs text-[#57534E]'
+                                  : 'text-[#1C1917]'
+                            }`}
+                          >
+                            {msg.content}
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              <form
+                onSubmit={handleSendChat}
+                className="flex items-center gap-2 border-t-2 border-[#1C1917] bg-[#F3ECDE] p-3"
+              >
+                <label htmlFor="room-chat-input" className="sr-only">
+                  Chat message
+                </label>
+                <input
+                  id="room-chat-input"
+                  type="text"
+                  maxLength={500}
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder="Write a note to the room..."
+                  className="paper-input flex-1 rounded-xl px-3 py-2 text-sm placeholder:text-[#78716C]"
+                />
+                <button
+                  type="submit"
+                  aria-label="Send chat message"
+                  className="paper-btn-primary inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                >
+                  <Send className="h-4 w-4" />
+                </button>
+              </form>
+            </>
+          )}
+
+          {/* VIEWERS TAB */}
+          {activeTab === 'viewers' && (
+            <div className="flex-1 space-y-5 overflow-y-auto bg-[#FFFDF8] p-4">
+              {isHost && pendingParticipants.length > 0 && (
+                <div>
+                  <h3 className="mb-2 text-xs font-bold text-[#E04332]">
+                    Pending Join Requests ({pendingParticipants.length})
+                  </h3>
+                  <ul className="space-y-2">
+                    {pendingParticipants.map((p) => (
+                      <li
+                        key={p.userId}
+                        className="flex items-center justify-between gap-2 rounded-xl border-2 border-[#1C1917] bg-[#F4B83A]/20 px-3 py-2"
+                      >
+                        <span className="truncate text-sm font-bold text-[#1C1917]">
+                          {p.displayName}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleApprove(p.userId, p.displayName)}
+                            aria-label={`Approve ${p.displayName}`}
+                            className="paper-btn-primary inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-bold"
+                          >
+                            <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Approve</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleKick(p.userId, p.displayName)}
+                            aria-label={`Decline ${p.displayName}`}
+                            className="paper-btn-secondary inline-flex h-8 items-center rounded-lg px-2 text-xs font-bold text-[#B91C1C]"
+                          >
+                            Deny
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <div>
+                <h3 className="mb-2 text-xs font-bold text-[#57534E]">
+                  In Theater ({joinedParticipants.length})
+                </h3>
+                <ul className="space-y-2">
+                  {joinedParticipants.map((p) => (
+                    <li
+                      key={p.userId}
+                      className="flex items-center justify-between gap-2 rounded-xl border-2 border-[#1C1917]/20 bg-[#FAF6EE] px-3 py-2.5"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border-2 border-[#1C1917] bg-[#F4B83A] font-display text-xs font-bold text-[#1C1917]">
+                          {p.displayName.slice(0, 1).toUpperCase()}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-bold text-[#1C1917]">
+                            {p.displayName}
+                            {p.userId === currentUser.id ? ' (You)' : ''}
+                          </p>
+                          <p className="text-xs text-[#57534E]">
+                            {p.role === 'host' ? 'Host' : 'Viewer'} ·{' '}
+                            {p.online ? 'Connected' : 'Away'}
+                          </p>
+                        </div>
+                      </div>
+
+                      {isHost && p.userId !== currentUser.id && (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleTransferHost(p.userId, p.displayName)}
+                            aria-label={`Make ${p.displayName} host`}
+                            title="Transfer host privileges"
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border-2 border-transparent text-[#57534E] hover:border-[#1C1917] hover:bg-[#F4B83A] hover:text-[#1C1917]"
+                          >
+                            <Crown className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleKick(p.userId, p.displayName)}
+                            aria-label={`Remove ${p.displayName} from room`}
+                            title="Remove participant"
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border-2 border-transparent text-[#57534E] hover:border-[#1C1917] hover:bg-[#E04332] hover:text-[#FFFDF8]"
+                          >
+                            <UserMinus className="h-4 w-4" />
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          )}
+
+          {/* ROOM SETTINGS TAB */}
+          {activeTab === 'settings' && (
+            <div className="flex-1 overflow-y-auto bg-[#FFFDF8] p-4">
+              {isHost ? (
+                <form onSubmit={handleSaveSettings} className="space-y-4">
+                  <div>
+                    <label htmlFor="settings-visibility" className="block text-xs font-bold text-[#1C1917]">
+                      Room Visibility
+                    </label>
+                    <select
+                      id="settings-visibility"
+                      value={settingsVisibility}
+                      onChange={(e) => setSettingsVisibility(e.target.value as 'public' | 'private')}
+                      className="paper-input mt-1.5 w-full rounded-xl px-3 py-2 text-sm"
+                    >
+                      <option value="public">Public — Listed in Live View</option>
+                      <option value="private">Private — Invite link or passcode only</option>
+                    </select>
+                  </div>
+
+                  {settingsVisibility === 'public' && (
+                    <div>
+                      <label htmlFor="settings-access" className="block text-xs font-bold text-[#1C1917]">
+                        Join Policy
+                      </label>
+                      <select
+                        id="settings-access"
+                        value={settingsAccessMode}
+                        onChange={(e) =>
+                          setSettingsAccessMode(e.target.value as 'open' | 'approval')
+                        }
+                        className="paper-input mt-1.5 w-full rounded-xl px-3 py-2 text-sm"
+                      >
+                        <option value="open">Open Access</option>
+                        <option value="approval">Require Host Approval</option>
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <label htmlFor="settings-passcode" className="block text-xs font-bold text-[#1C1917]">
+                      Update Room Passcode (optional)
+                    </label>
+                    <input
+                      id="settings-passcode"
+                      type="password"
+                      value={settingsPasscode}
+                      onChange={(e) => setSettingsPasscode(e.target.value)}
+                      placeholder="Enter new passcode"
+                      className="paper-input mt-1.5 w-full rounded-xl px-3 py-2 text-sm placeholder:text-[#78716C]"
+                    />
+                  </div>
+
+                  <label className="flex items-center gap-2 text-xs font-medium text-[#1C1917]">
+                    <input
+                      type="checkbox"
+                      checked={settingsAllowInvites}
+                      onChange={(e) => setSettingsAllowInvites(e.target.checked)}
+                      className="h-4 w-4 accent-[#E04332]"
+                    />
+                    <span>Allow viewers to share invite links</span>
+                  </label>
+
+                  <button
+                    type="submit"
+                    disabled={savingSettings}
+                    className="paper-btn-mustard w-full rounded-xl px-4 py-2.5 text-xs font-bold disabled:opacity-50"
+                  >
+                    {savingSettings ? 'Saving...' : 'Save Room Settings'}
+                  </button>
+
+                  <div className="border-t-2 border-dashed border-[#1C1917]/20 pt-4">
+                    {!confirmEndOpen ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmEndOpen(true)}
+                        className="paper-btn-secondary w-full rounded-xl px-4 py-2.5 text-xs font-bold text-[#B91C1C]"
+                      >
+                        End Watch Party for Everyone
+                      </button>
+                    ) : (
+                      <div className="space-y-2 rounded-xl border-2 border-[#E04332] bg-[#E04332]/10 p-3">
+                        <p className="text-xs font-semibold text-[#991B1B]">
+                          End this session and disconnect all participants?
+                        </p>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={handleEndSession}
+                            className="paper-btn-primary flex-1 rounded-lg py-1.5 text-xs font-bold"
+                          >
+                            Confirm End
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmEndOpen(false)}
+                            className="paper-btn-secondary flex-1 rounded-lg py-1.5 text-xs font-semibold"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </form>
+              ) : (
+                <div className="space-y-3 text-sm text-[#57534E]">
+                  <p className="font-display font-bold text-[#1C1917]">Synchronized Viewer Mode</p>
+                  <p>
+                    Playback timeline, play/pause, and speed are managed by the room host so
+                    everyone watches the exact same moment together.
+                  </p>
+                  <p className="font-mono text-xs text-[#57534E]">
+                    Room Code: {room.code} · Visibility: {room.visibility}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+        </aside>
+      </div>
+    </div>
+  );
+}
