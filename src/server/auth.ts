@@ -129,8 +129,16 @@ export async function resolveBearerUser(rawToken: string): Promise<AuthedRequest
   // 1. Check Watch Party HMAC session token (Discord Activity / Guest Web Activity)
   const session = verifySessionToken(rawToken);
   if (session) {
-    if (isUsingFallbackStore()) {
-      const u = fallbackStore.getUserById(session.userId);
+    const hydrateFallback = () => {
+      let u = fallbackStore.getUserById(session.userId);
+      if (!u && session.uid) {
+        u = fallbackStore.upsertUser({
+          uid: session.uid,
+          username: session.username || 'viewer',
+          displayName: session.displayName || 'Viewer',
+          avatarUrl: session.avatarUrl ?? null,
+        });
+      }
       if (!u) return null;
       return {
         id: u.id,
@@ -141,10 +149,14 @@ export async function resolveBearerUser(rawToken: string): Promise<AuthedRequest
         avatarUrl: u.avatarUrl,
         provider: session.provider,
       };
+    };
+
+    if (isUsingFallbackStore()) {
+      return hydrateFallback();
     }
     try {
       const [u] = await db.select().from(users).where(eq(users.id, session.userId)).limit(1);
-      if (!u) return null;
+      if (!u) return hydrateFallback();
       return {
         id: u.id,
         uid: u.uid,
@@ -157,19 +169,9 @@ export async function resolveBearerUser(rawToken: string): Promise<AuthedRequest
     } catch (error) {
       if (isDbConnectionError(error)) {
         markDbFallbackActive();
-        const u = fallbackStore.getUserById(session.userId);
-        if (!u) return null;
-        return {
-          id: u.id,
-          uid: u.uid,
-          username: u.username,
-          displayName: u.displayName,
-          email: u.email,
-          avatarUrl: u.avatarUrl,
-          provider: session.provider,
-        };
+        return hydrateFallback();
       }
-      return null;
+      return hydrateFallback();
     }
   }
 

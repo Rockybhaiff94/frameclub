@@ -1,14 +1,18 @@
 import type {
+  ChatMessageItem,
   DriveVideoItem,
   GoogleDriveAccountSummary,
   MovieCommentItem,
   MovieDetailsResponse,
   MovieItem,
+  PlaybackSnapshot,
+  RoomParticipantInfo,
   UserProfile,
   WatchHistoryEntry,
   WatchRoomDetail,
   WatchRoomSummary,
 } from '../types';
+import { resolveProxiedPath } from './discord';
 
 // Keep auth & Google Drive OAuth tokens strictly in JS memory (never localStorage)
 let authToken: string | null = null;
@@ -58,7 +62,7 @@ async function apiFetch<T>(
     headers.set('x-drive-access-token', driveAccessToken);
   }
 
-  const resp = await fetch(path, {
+  const resp = await fetch(resolveProxiedPath(path), {
     ...options,
     headers,
   });
@@ -380,5 +384,66 @@ export const api = {
 
   listWatchHistory() {
     return apiFetch<{ history: WatchHistoryEntry[] }>('/api/history');
+  },
+
+  syncRoom(code: string) {
+    return apiFetch<{
+      roomCode: string;
+      status: 'active' | 'ended';
+      hostUserId: number;
+      visibility: 'public' | 'private';
+      accessMode: 'open' | 'approval' | 'invite_only';
+      allowMemberInvites: boolean;
+      playback: PlaybackSnapshot;
+      participants: RoomParticipantInfo[];
+      messages: ChatMessageItem[];
+      reactions: { id: string; emoji: string; authorName: string; ts: number }[];
+    }>(`/api/rooms/${encodeURIComponent(code)}/sync`);
+  },
+
+  sendPlaybackCommand(
+    code: string,
+    payload: {
+      action: 'play' | 'pause' | 'seek' | 'rate';
+      positionSec?: number;
+      playbackRate?: number;
+    }
+  ) {
+    return apiFetch<{ playback: PlaybackSnapshot }>(
+      `/api/rooms/${encodeURIComponent(code)}/playback`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  sendRoomChat(code: string, content: string) {
+    return apiFetch<{ message: ChatMessageItem }>(
+      `/api/rooms/${encodeURIComponent(code)}/chat`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ content }),
+      }
+    );
+  },
+
+  deleteRoomChat(code: string, messageId: number) {
+    return apiFetch<{ ok: boolean }>(
+      `/api/rooms/${encodeURIComponent(code)}/chat/${messageId}`,
+      {
+        method: 'DELETE',
+      }
+    );
+  },
+
+  sendRoomReaction(code: string, emoji: string) {
+    return apiFetch<{ ok: boolean; id: string; emoji: string; authorName: string }>(
+      `/api/rooms/${encodeURIComponent(code)}/reactions`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ emoji }),
+      }
+    );
   },
 };

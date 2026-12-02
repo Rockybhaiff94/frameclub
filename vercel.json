@@ -1,8 +1,47 @@
 {
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "public/media/**"
+    }
+  },
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Content-Security-Policy",
+          "value": "frame-ancestors 'self' https://discord.com https://*.discord.com https://*.discordsays.com https://aistudio.google.com https://*.aistudio.google.com https://*.scf.usercontent.goog"
+        },
+        {
+          "key": "Cross-Origin-Resource-Policy",
+          "value": "cross-origin"
+        }
+      ]
+    },
+    {
+      "source": "/api/(.*)",
+      "headers": [
+        { "key": "Access-Control-Allow-Origin", "value": "*" },
+        { "key": "Access-Control-Allow-Methods", "value": "GET,POST,PATCH,DELETE,OPTIONS" },
+        {
+          "key": "Access-Control-Allow-Headers",
+          "value": "Content-Type,Authorization,Range,x-drive-access-token"
+        },
+        {
+          "key": "Access-Control-Expose-Headers",
+          "value": "Content-Range,Accept-Ranges,Content-Length"
+        }
+      ]
+    }
+  ],
   "rewrites": [
+    { "source": "/.proxy/api/(.*)", "destination": "/api/index" },
+    { "source": "/.proxy/auth/(.*)", "destination": "/api/index" },
     { "source": "/api/(.*)", "destination": "/api/index" },
+    { "source": "/auth/(.*)", "destination": "/api/index" },
+    { "source": "/.proxy/(.*)", "destination": "/$1" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }

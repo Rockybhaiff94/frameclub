@@ -88,6 +88,74 @@ export class WatchPartyWsHub {
         });
       }
     }, 4000);
+    this.heartbeatInterval.unref?.();
+  }
+
+  public async applyHttpPlaybackCommand(
+    roomCode: string,
+    userId: number,
+    displayName: string,
+    action: 'play' | 'pause' | 'seek' | 'rate',
+    extra?: { positionSec?: number; playbackRate?: number }
+  ): Promise<PlaybackSnapshot | null> {
+    const rt = await this.ensureRoomRuntime(roomCode);
+    if (!rt) return null;
+    if (rt.hostUserId !== userId) return null;
+
+    const nowMs = Date.now();
+    if (action === 'play') {
+      rt.playback = applyHostPlaybackAction(rt.playback, { type: 'play', positionSec: extra?.positionSec }, nowMs);
+    } else if (action === 'pause') {
+      rt.playback = applyHostPlaybackAction(rt.playback, { type: 'pause', positionSec: extra?.positionSec }, nowMs);
+    } else if (action === 'seek' && extra?.positionSec !== undefined) {
+      rt.playback = applyHostPlaybackAction(rt.playback, { type: 'seek', positionSec: extra.positionSec }, nowMs);
+    } else if (action === 'rate' && extra?.playbackRate !== undefined) {
+      rt.playback = applyHostPlaybackAction(rt.playback, { type: 'rate', playbackRate: extra.playbackRate }, nowMs);
+    } else {
+      return null;
+    }
+
+    await this.persistPlaybackState(rt, userId);
+
+    const snapshot: PlaybackSnapshot = {
+      ...rt.playback,
+      serverNowMs: nowMs,
+    };
+    this.broadcastToRoom(roomCode, {
+      type: 'playback:update',
+      roomCode,
+      action,
+      triggeredBy: displayName,
+      playback: snapshot,
+    });
+    this.broadcastLobbyRefresh();
+    return snapshot;
+  }
+
+  public notifyChatMessage(roomCode: string, message: ChatMessageItem): void {
+    this.broadcastToRoom(roomCode, {
+      type: 'chat:message',
+      roomCode,
+      message,
+    });
+  }
+
+  public notifyChatDeleted(roomCode: string, messageId: number): void {
+    this.broadcastToRoom(roomCode, {
+      type: 'chat:deleted',
+      roomCode,
+      messageId,
+    });
+  }
+
+  public notifyReaction(roomCode: string, emoji: string, authorName: string, id: string): void {
+    this.broadcastToRoom(roomCode, {
+      type: 'chat:reaction',
+      roomCode,
+      emoji,
+      authorName,
+      id,
+    });
   }
 
   public getOnlineCount(roomCode: string): number {

@@ -31,21 +31,42 @@ export interface DiscordActivityContext {
 
 let activeSdk: DiscordSDK | null = null;
 
+export function getDiscordProxyPrefix(): string {
+  if (typeof window === 'undefined') return '';
+  return window.location.pathname.startsWith('/.proxy') ? '/.proxy' : '';
+}
+
+export function resolveProxiedPath(path: string): string {
+  if (!path.startsWith('/')) return path;
+  const prefix = getDiscordProxyPrefix();
+  if (!prefix || path.startsWith(`${prefix}/`) || path === prefix) return path;
+  return `${prefix}${path}`;
+}
+
 export function detectDiscordEnvironment(): {
   inDiscord: boolean;
   platform: 'desktop' | 'mobile' | 'web';
   instanceId: string | null;
   channelId: string | null;
+  hostnameClientId: string | null;
 } {
   if (typeof window === 'undefined') {
-    return { inDiscord: false, platform: 'web', instanceId: null, channelId: null };
+    return {
+      inDiscord: false,
+      platform: 'web',
+      instanceId: null,
+      channelId: null,
+      hostnameClientId: null,
+    };
   }
   const params = new URLSearchParams(window.location.search);
   const frameId = params.get('frame_id');
   const instanceId = params.get('instance_id');
   const channelId = params.get('channel_id');
   const rawPlatform = params.get('platform');
-  const inDiscord = Boolean(frameId && instanceId);
+  const hostMatch = window.location.hostname.match(/^(\d+)\.discordsays\.com$/);
+  const hostnameClientId = hostMatch ? hostMatch[1] : null;
+  const inDiscord = Boolean(frameId && (instanceId || hostnameClientId));
   const platform: 'desktop' | 'mobile' | 'web' =
     rawPlatform === 'mobile'
       ? 'mobile'
@@ -55,12 +76,31 @@ export function detectDiscordEnvironment(): {
           ? 'mobile'
           : 'web';
 
-  return { inDiscord, platform, instanceId, channelId };
+  return { inDiscord, platform, instanceId, channelId, hostnameClientId };
 }
 
 export function buildDiscordAvatarUrl(userId: string, avatarHash?: string | null): string | null {
   if (!avatarHash) return null;
   return `https://cdn.discordapp.com/avatars/${userId}/${avatarHash}.png?size=128`;
+}
+
+async function resolveDiscordClientId(hostnameClientId: string | null): Promise<string | undefined> {
+  const buildClientId = (import.meta.env.VITE_DISCORD_CLIENT_ID as string | undefined)?.trim();
+  if (buildClientId) return buildClientId;
+
+  try {
+    const resp = await fetch(resolveProxiedPath('/api/discord/config'));
+    if (resp.ok) {
+      const data = (await resp.json()) as { clientId?: string | null };
+      if (typeof data.clientId === 'string' && data.clientId.trim()) {
+        return data.clientId.trim();
+      }
+    }
+  } catch {
+    // Fall back to hostname-derived client ID if config request fails
+  }
+
+  return hostnameClientId ?? undefined;
 }
 
 export async function initializeDiscordActivity(handlers: {
@@ -71,7 +111,6 @@ export async function initializeDiscordActivity(handlers: {
   sessionToken?: string;
 }> {
   const env = detectDiscordEnvironment();
-  const clientId = import.meta.env.VITE_DISCORD_CLIENT_ID as string | undefined;
 
   if (!env.inDiscord) {
     return {
@@ -92,6 +131,7 @@ export async function initializeDiscordActivity(handlers: {
     };
   }
 
+  const clientId = await resolveDiscordClientId(env.hostnameClientId);
   if (!clientId) {
     return {
       context: {
@@ -134,17 +174,20 @@ export async function initializeDiscordActivity(handlers: {
       response_type: 'code',
       state: '',
       prompt: 'none',
-      scope: ['identify', 'guilds'],
+      scope: ['identify'],
     });
 
-    const tokenRes = await fetch('/api/discord/token', {
+    const tokenRes = await fetch(resolveProxiedPath('/api/discord/token'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code }),
     });
 
     if (!tokenRes.ok) {
-      throw new Error('Failed to authenticate Discord Activity session with backend.');
+      const errData = (await tokenRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(
+        errData.error || 'Failed to authenticate Discord Activity session with backend.'
+      );
     }
 
     const tokenData = (await tokenRes.json()) as {

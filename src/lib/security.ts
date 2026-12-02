@@ -8,6 +8,14 @@ function getEncryptionKey(): Buffer {
   if (raw && raw.length >= 32) {
     return crypto.createHash('sha256').update(raw).digest();
   }
+  if (process.env.VERCEL) {
+    const seed =
+      process.env.SESSION_SIGNING_SECRET?.trim() ||
+      process.env.DISCORD_CLIENT_SECRET?.trim() ||
+      process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() ||
+      'watchparty-vercel-encryption-fallback';
+    return crypto.createHash('sha256').update(`enc:${seed}`).digest();
+  }
   return EPHEMERAL_ENCRYPTION_KEY;
 }
 
@@ -15,6 +23,13 @@ function getSigningSecret(): Buffer {
   const raw = process.env.SESSION_SIGNING_SECRET?.trim();
   if (raw && raw.length >= 16) {
     return crypto.createHash('sha256').update(raw).digest();
+  }
+  if (process.env.VERCEL) {
+    const seed =
+      process.env.DISCORD_CLIENT_SECRET?.trim() ||
+      process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() ||
+      'watchparty-vercel-signing-fallback';
+    return crypto.createHash('sha256').update(`sig:${seed}`).digest();
   }
   return EPHEMERAL_SIGNING_SECRET;
 }
@@ -108,6 +123,9 @@ export interface SessionTokenPayload {
   uid: string;
   userId: number;
   provider: 'guest' | 'discord' | 'firebase';
+  username?: string;
+  displayName?: string;
+  avatarUrl?: string | null;
   exp: number;
 }
 

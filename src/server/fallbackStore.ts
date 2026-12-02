@@ -242,6 +242,9 @@ interface MemNotification {
 let fallbackActiveUntilMs = 0;
 
 export function isUsingFallbackStore(): boolean {
+  if (!process.env.SQL_HOST && !process.env.DATABASE_URL) {
+    return true;
+  }
   return Date.now() < fallbackActiveUntilMs;
 }
 

@@ -33,7 +33,11 @@ import type {
   WatchRoomDetail,
 } from '../types';
 import { api, getAuthToken } from '../lib/api';
-import { openDiscordInviteDialog, type DiscordActivityContext } from '../lib/discord';
+import {
+  openDiscordInviteDialog,
+  resolveProxiedPath,
+  type DiscordActivityContext,
+} from '../lib/discord';
 import {
   ALLOWED_PLAYBACK_RATES,
   computeExpectedPosition,
@@ -87,6 +91,7 @@ export function WatchPartyRoom({
   const initialSyncedRef = useRef<boolean>(false);
   const viewRecordedRef = useRef<boolean>(false);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const seenHttpReactionsRef = useRef<Set<string>>(new Set());
 
   const [displayTime, setDisplayTime] = useState<number>(() =>
     computeExpectedPosition(initialRoom.playback, Date.now())
@@ -199,11 +204,60 @@ export function WatchPartyRoom({
     []
   );
 
-  // Connect WebSocket for authoritative room sync, chat, and presence with automatic reconnect
+  // Connect WebSocket for authoritative room sync, chat, and presence,
+  // with automatic HTTP polling fallback when running on serverless hosts (e.g. Vercel).
   useEffect(() => {
     let closedByCleanup = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let httpPollTimer: ReturnType<typeof setInterval> | null = null;
     let attempt = 0;
+    let everOpened = false;
+
+    const pushReaction = (id: string, emoji: string, authorName: string) => {
+      if (!emoji || seenHttpReactionsRef.current.has(id)) return;
+      seenHttpReactionsRef.current.add(id);
+      const leftPct = 15 + Math.floor(Math.random() * 70);
+      setReactions((prev) => [...prev.slice(-12), { id, emoji, authorName, leftPct }]);
+      setTimeout(() => {
+        setReactions((prev) => prev.filter((r) => r.id !== id));
+      }, 2300);
+    };
+
+    const startHttpPolling = () => {
+      if (httpPollTimer || closedByCleanup) return;
+      const poll = async () => {
+        if (closedByCleanup) return;
+        try {
+          const snap = await api.syncRoom(initialRoom.code);
+          if (closedByCleanup) return;
+          setWsConnected(true);
+          setReconnecting(false);
+          if (typeof snap.playback.serverNowMs === 'number') {
+            clockOffsetRef.current = snap.playback.serverNowMs - Date.now();
+          }
+          setPlayback(snap.playback);
+          syncVideoElement(snap.playback, false);
+          setParticipants(snap.participants);
+          setMessages(snap.messages);
+          setRoom((prev) => ({
+            ...prev,
+            hostUserId: snap.hostUserId,
+            visibility: snap.visibility,
+            accessMode: snap.accessMode,
+            allowMemberInvites: snap.allowMemberInvites,
+          }));
+          for (const r of snap.reactions) {
+            pushReaction(r.id, r.emoji, r.authorName);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.toLowerCase().includes('ended')) {
+            onRoomClosed('This watch party session has ended.');
+          }
+        }
+      };
+      void poll();
+      httpPollTimer = setInterval(() => void poll(), 2000);
+    };
 
     const connect = () => {
       if (closedByCleanup) return;
@@ -211,12 +265,17 @@ export function WatchPartyRoom({
       if (!token) return;
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws`;
+      const wsUrl = `${protocol}//${window.location.host}${resolveProxiedPath('/ws')}`;
       const socket = new WebSocket(wsUrl);
       wsRef.current = socket;
 
       socket.onopen = () => {
+        everOpened = true;
         attempt = 0;
+        if (httpPollTimer) {
+          clearInterval(httpPollTimer);
+          httpPollTimer = null;
+        }
         setWsConnected(true);
         setReconnecting(false);
         socket.send(JSON.stringify({ type: 'auth', token, subscribeLobby: true }));
@@ -292,13 +351,7 @@ export function WatchPartyRoom({
             const emoji = typeof data.emoji === 'string' ? data.emoji : '';
             const authorName = typeof data.authorName === 'string' ? data.authorName : '';
             const id = typeof data.id === 'string' ? data.id : String(Date.now());
-            if (emoji) {
-              const leftPct = 15 + Math.floor(Math.random() * 70);
-              setReactions((prev) => [...prev.slice(-12), { id, emoji, authorName, leftPct }]);
-              setTimeout(() => {
-                setReactions((prev) => prev.filter((r) => r.id !== id));
-              }, 2300);
-            }
+            pushReaction(id, emoji, authorName);
             return;
           }
 
@@ -342,13 +395,17 @@ export function WatchPartyRoom({
       };
 
       socket.onclose = () => {
-        setWsConnected(false);
-        if (!closedByCleanup) {
-          setReconnecting(true);
-          attempt += 1;
-          const delay = Math.min(8000, 1000 * Math.pow(1.5, attempt));
-          reconnectTimer = setTimeout(connect, delay);
+        if (closedByCleanup) return;
+        attempt += 1;
+        if (!everOpened && attempt >= 2) {
+          // Serverless host (e.g. Vercel) without WebSocket upgrade: switch to HTTP polling
+          startHttpPolling();
+          return;
         }
+        setWsConnected(false);
+        setReconnecting(true);
+        const delay = Math.min(8000, 1000 * Math.pow(1.5, attempt));
+        reconnectTimer = setTimeout(connect, delay);
       };
     };
 
@@ -357,6 +414,7 @@ export function WatchPartyRoom({
     return () => {
       closedByCleanup = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (httpPollTimer) clearInterval(httpPollTimer);
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ type: 'room:leave' }));
       }
@@ -411,17 +469,25 @@ export function WatchPartyRoom({
       return;
     }
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      onNotify('Reconnecting to sync server...');
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: 'playback:command',
+          action,
+          ...extra,
+        })
+      );
       return;
     }
-    ws.send(
-      JSON.stringify({
-        type: 'playback:command',
-        action,
-        ...extra,
+    void api
+      .sendPlaybackCommand(room.code, { action, ...extra })
+      .then((res) => {
+        setPlayback(res.playback);
+        syncVideoElement(res.playback, action === 'seek');
       })
-    );
+      .catch((err) => {
+        onNotify(err instanceof Error ? err.message : 'Unable to update playback.');
+      });
   };
 
   const handleTogglePlayPause = () => {
@@ -487,24 +553,66 @@ export function WatchPartyRoom({
     const content = chatInput.trim();
     if (!content) return;
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      onNotify('Chat is reconnecting...');
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'chat:send', content }));
+      setChatInput('');
       return;
     }
-    ws.send(JSON.stringify({ type: 'chat:send', content }));
     setChatInput('');
+    void api
+      .sendRoomChat(room.code, content)
+      .then((res) => {
+        setMessages((prev) =>
+          prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]
+        );
+      })
+      .catch((err) => {
+        onNotify(err instanceof Error ? err.message : 'Unable to send chat message.');
+      });
   };
 
   const handleReaction = (emoji: string) => {
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: 'chat:reaction', emoji }));
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'chat:reaction', emoji }));
+      return;
+    }
+    void api
+      .sendRoomReaction(room.code, emoji)
+      .then((res) => {
+        if (!seenHttpReactionsRef.current.has(res.id)) {
+          seenHttpReactionsRef.current.add(res.id);
+          const leftPct = 15 + Math.floor(Math.random() * 70);
+          setReactions((prev) => [
+            ...prev.slice(-12),
+            { id: res.id, emoji: res.emoji, authorName: res.authorName, leftPct },
+          ]);
+          setTimeout(() => {
+            setReactions((prev) => prev.filter((r) => r.id !== res.id));
+          }, 2300);
+        }
+      })
+      .catch(() => {});
   };
 
   const handleDeleteMessage = (messageId: number) => {
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: 'chat:delete', messageId }));
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'chat:delete', messageId }));
+      return;
+    }
+    void api
+      .deleteRoomChat(room.code, messageId)
+      .then(() => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? { ...m, deletedAt: new Date().toISOString(), content: 'Message removed by moderator' }
+              : m
+          )
+        );
+      })
+      .catch(() => {});
   };
 
   const handleInviteClick = async () => {
@@ -525,6 +633,18 @@ export function WatchPartyRoom({
 
   const shareUrl = useMemo(() => {
     const url = new URL(window.location.href);
+    for (const key of [
+      'frame_id',
+      'instance_id',
+      'channel_id',
+      'guild_id',
+      'platform',
+      'location_id',
+      'custom_id',
+      'referrer_id',
+    ]) {
+      url.searchParams.delete(key);
+    }
     url.searchParams.set('room', room.code);
     if (inviteToken) url.searchParams.set('invite', inviteToken);
     return url.toString();
@@ -612,8 +732,8 @@ export function WatchPartyRoom({
           <div className="relative aspect-video w-full bg-[#1C1917]">
             <video
               ref={videoRef}
-              src={room.streamUrl}
-              poster={room.movie.backdropUrl}
+              src={resolveProxiedPath(room.streamUrl)}
+              poster={resolveProxiedPath(room.movie.backdropUrl)}
               playsInline
               muted={muted}
               onLoadedMetadata={(e) => {
@@ -759,8 +879,8 @@ export function WatchPartyRoom({
             <div className="relative aspect-video w-full bg-[#1C1917]">
               <video
                 ref={videoRef}
-                src={room.streamUrl}
-                poster={room.movie.backdropUrl}
+                src={resolveProxiedPath(room.streamUrl)}
+                poster={resolveProxiedPath(room.movie.backdropUrl)}
                 playsInline
                 preload="auto"
                 muted={muted}

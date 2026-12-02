@@ -96,10 +96,41 @@ export async function createApp() {
 
   app.use(express.json({ limit: '512kb' }));
 
-  // Basic security headers compatible with Discord Activity & AI Studio iframes
-  app.use((_req, res, next) => {
+  // Strip Discord Activity `/.proxy` prefix transparently if forwarded intact
+  app.use((req, _res, next) => {
+    if (req.url === '/.proxy') {
+      req.url = '/';
+    } else if (req.url.startsWith('/.proxy/')) {
+      req.url = req.url.slice('/.proxy'.length);
+    }
+    next();
+  });
+
+  // Security, iframe framing, and CORS headers compatible with Discord Activity & AI Studio iframes
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader(
+      'Content-Security-Policy',
+      "frame-ancestors 'self' https://discord.com https://*.discord.com https://*.discordsays.com https://aistudio.google.com https://*.aistudio.google.com https://*.scf.usercontent.goog"
+    );
+    if (req.path.startsWith('/api') || req.path.startsWith('/auth')) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type,Authorization,Range,x-drive-access-token'
+      );
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Range,Accept-Ranges,Content-Length'
+      );
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
     next();
   });
 
@@ -115,6 +146,17 @@ export async function createApp() {
 
   const httpServer = http.createServer(app);
   const wsHub = new WatchPartyWsHub(httpServer);
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      storage: isUsingFallbackStore() ? 'memory' : 'postgres',
+      discordConfigured: Boolean(
+        (process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID) &&
+          process.env.DISCORD_CLIENT_SECRET
+      ),
+    });
+  });
 
   // ---------------------------------------------------------------------------
   // 1. AUTHENTICATION & USER PROFILE ROUTES
@@ -144,6 +186,9 @@ export async function createApp() {
         uid: user.uid,
         userId: user.id,
         provider: 'guest',
+        username: user.username,
+        displayName: user.displayName,
+        avatarUrl: user.avatarUrl,
       });
       const profile = await buildUserProfile(user.id, 'guest');
       res.json({ token, user: profile });
@@ -270,11 +315,17 @@ export async function createApp() {
   // 2. DISCORD EMBEDDED ACTIVITY & OAUTH2 ROUTES
   // ---------------------------------------------------------------------------
 
+  // Public runtime Discord Activity client ID (safe to expose; secret stays server-side)
+  app.get('/api/discord/config', (_req, res) => {
+    const clientId = (process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID || '').trim() || null;
+    res.json({ clientId });
+  });
+
   // Token exchange endpoint for Discord Embedded App SDK (client secret stays strictly server-side)
   app.post('/api/discord/token', async (req, res) => {
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
-    const clientId = process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID;
-    const clientSecret = process.env.DISCORD_CLIENT_SECRET;
+    const clientId = (process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID || '').trim();
+    const clientSecret = (process.env.DISCORD_CLIENT_SECRET || '').trim();
 
     if (!code) {
       res.status(400).json({ error: 'Missing Discord authorization code.' });
@@ -288,6 +339,7 @@ export async function createApp() {
     }
 
     try {
+      await ensureSeedData();
       const tokenResp = await fetch('https://discord.com/api/oauth2/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -300,6 +352,8 @@ export async function createApp() {
       });
 
       if (!tokenResp.ok) {
+        const errBody = await tokenResp.text().catch(() => '');
+        console.error('Discord token exchange failed:', tokenResp.status, errBody.slice(0, 200));
         res.status(401).json({ error: 'Discord authorization code exchange failed.' });
         return;
       }
@@ -309,7 +363,7 @@ export async function createApp() {
         expires_in?: number;
       };
 
-      // Retrieve Discord user identity to create/link PostgreSQL account
+      // Retrieve Discord user identity to create/link account
       const userResp = await fetch('https://discord.com/api/users/@me', {
         headers: { Authorization: `Bearer ${tokenData.access_token}` },
       });
@@ -336,34 +390,64 @@ export async function createApp() {
           avatarUrl,
         });
 
-        await db
-          .insert(discordAccounts)
-          .values({
+        const encryptedToken = encryptSecret(tokenData.access_token);
+        const expiresInSec = tokenData.expires_in ?? 3600;
+        const persistDiscordFallback = () => {
+          fallbackStore.upsertDiscordAccount({
             userId: record.id,
             discordUserId: dUser.id,
             username: dUser.username,
             globalName: dUser.global_name ?? null,
             avatarHash: dUser.avatar ?? null,
-            encryptedAccessToken: encryptSecret(tokenData.access_token),
-            tokenExpiresAt: new Date(Date.now() + (tokenData.expires_in ?? 3600) * 1000),
-            updatedAt: new Date(),
-          })
-          .onConflictDoUpdate({
-            target: discordAccounts.userId,
-            set: {
-              username: dUser.username,
-              globalName: dUser.global_name ?? null,
-              avatarHash: dUser.avatar ?? null,
-              encryptedAccessToken: encryptSecret(tokenData.access_token),
-              tokenExpiresAt: new Date(Date.now() + (tokenData.expires_in ?? 3600) * 1000),
-              updatedAt: new Date(),
-            },
+            encryptedAccessToken: encryptedToken,
+            expiresInSec,
           });
+        };
+
+        if (isUsingFallbackStore()) {
+          persistDiscordFallback();
+        } else {
+          try {
+            await db
+              .insert(discordAccounts)
+              .values({
+                userId: record.id,
+                discordUserId: dUser.id,
+                username: dUser.username,
+                globalName: dUser.global_name ?? null,
+                avatarHash: dUser.avatar ?? null,
+                encryptedAccessToken: encryptedToken,
+                tokenExpiresAt: new Date(Date.now() + expiresInSec * 1000),
+                updatedAt: new Date(),
+              })
+              .onConflictDoUpdate({
+                target: discordAccounts.userId,
+                set: {
+                  username: dUser.username,
+                  globalName: dUser.global_name ?? null,
+                  avatarHash: dUser.avatar ?? null,
+                  encryptedAccessToken: encryptedToken,
+                  tokenExpiresAt: new Date(Date.now() + expiresInSec * 1000),
+                  updatedAt: new Date(),
+                },
+              });
+          } catch (dbErr) {
+            if (isDbConnectionError(dbErr)) {
+              markDbFallbackActive();
+              persistDiscordFallback();
+            } else {
+              throw dbErr;
+            }
+          }
+        }
 
         sessionToken = createSessionToken({
           uid: record.uid,
           userId: record.id,
           provider: 'discord',
+          username: record.username,
+          displayName: record.displayName,
+          avatarUrl: record.avatarUrl,
         });
       }
 
@@ -377,10 +461,20 @@ export async function createApp() {
     }
   });
 
+  const resolveAppOrigin = (req: express.Request): string => {
+    const envUrl = process.env.APP_URL?.trim();
+    if (envUrl && envUrl !== 'MY_APP_URL') {
+      return envUrl.replace(/\/$/, '');
+    }
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim();
+    return `${proto}://${host}`.replace(/\/$/, '');
+  };
+
   // Optional web popup Discord OAuth URL (iframe-safe postMessage flow)
-  app.get('/api/discord/auth-url', (_req, res) => {
-    const clientId = process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID;
-    const appUrl = (process.env.APP_URL || 'http://localhost:3000').replace(/\/$/, '');
+  app.get('/api/discord/auth-url', (req, res) => {
+    const clientId = (process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID || '').trim();
+    const appUrl = resolveAppOrigin(req);
     if (!clientId) {
       res.status(503).json({
         error: 'DISCORD_CLIENT_ID is not configured yet. Configure it in Secrets to link Discord outside the Activity iframe.',
@@ -399,9 +493,9 @@ export async function createApp() {
 
   app.get(['/auth/discord/callback', '/auth/discord/callback/'], async (req, res) => {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
-    const clientId = process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID;
-    const clientSecret = process.env.DISCORD_CLIENT_SECRET;
-    const appUrl = (process.env.APP_URL || 'http://localhost:3000').replace(/\/$/, '');
+    const clientId = (process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID || '').trim();
+    const clientSecret = (process.env.DISCORD_CLIENT_SECRET || '').trim();
+    const appUrl = resolveAppOrigin(req);
 
     if (!code || !clientId || !clientSecret) {
       res.status(400).send('Discord OAuth configuration incomplete.');
@@ -409,6 +503,7 @@ export async function createApp() {
     }
 
     try {
+      await ensureSeedData();
       const tokenResp = await fetch('https://discord.com/api/oauth2/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -444,33 +539,63 @@ export async function createApp() {
         avatarUrl,
       });
 
-      await db
-        .insert(discordAccounts)
-        .values({
+      const encryptedToken = encryptSecret(tokenData.access_token);
+      const expiresInSec = tokenData.expires_in ?? 3600;
+      const persistDiscordFallback = () => {
+        fallbackStore.upsertDiscordAccount({
           userId: record.id,
           discordUserId: dUser.id,
           username: dUser.username,
           globalName: dUser.global_name ?? null,
           avatarHash: dUser.avatar ?? null,
-          encryptedAccessToken: encryptSecret(tokenData.access_token),
-          tokenExpiresAt: new Date(Date.now() + (tokenData.expires_in ?? 3600) * 1000),
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: discordAccounts.userId,
-          set: {
-            username: dUser.username,
-            globalName: dUser.global_name ?? null,
-            avatarHash: dUser.avatar ?? null,
-            encryptedAccessToken: encryptSecret(tokenData.access_token),
-            updatedAt: new Date(),
-          },
+          encryptedAccessToken: encryptedToken,
+          expiresInSec,
         });
+      };
+
+      if (isUsingFallbackStore()) {
+        persistDiscordFallback();
+      } else {
+        try {
+          await db
+            .insert(discordAccounts)
+            .values({
+              userId: record.id,
+              discordUserId: dUser.id,
+              username: dUser.username,
+              globalName: dUser.global_name ?? null,
+              avatarHash: dUser.avatar ?? null,
+              encryptedAccessToken: encryptedToken,
+              tokenExpiresAt: new Date(Date.now() + expiresInSec * 1000),
+              updatedAt: new Date(),
+            })
+            .onConflictDoUpdate({
+              target: discordAccounts.userId,
+              set: {
+                username: dUser.username,
+                globalName: dUser.global_name ?? null,
+                avatarHash: dUser.avatar ?? null,
+                encryptedAccessToken: encryptedToken,
+                updatedAt: new Date(),
+              },
+            });
+        } catch (dbErr) {
+          if (isDbConnectionError(dbErr)) {
+            markDbFallbackActive();
+            persistDiscordFallback();
+          } else {
+            throw dbErr;
+          }
+        }
+      }
 
       const sessionToken = createSessionToken({
         uid: record.uid,
         userId: record.id,
         provider: 'discord',
+        username: record.username,
+        displayName: record.displayName,
+        avatarUrl: record.avatarUrl,
       });
 
       res.send(`<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:sans-serif;padding:24px;">
@@ -1935,7 +2060,7 @@ export async function createApp() {
         return;
       }
 
-      if (isUsingFallbackStore()) {
+      const serveFallbackStream = () => {
         const movie = fallbackStore.movies.get(movieId);
         if (!movie || movie.revokedAt) {
           res.status(404).json({ error: 'Movie not found or access revoked.' });
@@ -1943,81 +2068,94 @@ export async function createApp() {
         }
         const localPath = path.resolve(process.cwd(), 'public', 'media', 'cinema_reel.mp4');
         streamLocalMediaFile(req, res, localPath, { movieId: movie.id, roomId: verified.roomId });
+      };
+
+      if (isUsingFallbackStore()) {
+        serveFallbackStream();
         return;
       }
 
-      const [movie] = await db.select().from(movies).where(eq(movies.id, movieId)).limit(1);
-      if (!movie || movie.revokedAt) {
-        res.status(404).json({ error: 'Movie not found or access revoked.' });
-        return;
-      }
-
-      // Re-verify private access at stream time
-      if (movie.visibility === 'private' && movie.publisherUserId !== verified.userId) {
-        if (!verified.roomId) {
-          res.status(403).json({ error: 'Access denied for private movie.' });
+      try {
+        const [movie] = await db.select().from(movies).where(eq(movies.id, movieId)).limit(1);
+        if (!movie || movie.revokedAt) {
+          res.status(404).json({ error: 'Movie not found or access revoked.' });
           return;
         }
-        const [part] = await db
-          .select()
-          .from(roomParticipants)
-          .where(
-            and(
-              eq(roomParticipants.roomId, verified.roomId),
-              eq(roomParticipants.userId, verified.userId),
-              eq(roomParticipants.status, 'joined')
+
+        // Re-verify private access at stream time
+        if (movie.visibility === 'private' && movie.publisherUserId !== verified.userId) {
+          if (!verified.roomId) {
+            res.status(403).json({ error: 'Access denied for private movie.' });
+            return;
+          }
+          const [part] = await db
+            .select()
+            .from(roomParticipants)
+            .where(
+              and(
+                eq(roomParticipants.roomId, verified.roomId),
+                eq(roomParticipants.userId, verified.userId),
+                eq(roomParticipants.status, 'joined')
+              )
             )
-          )
-          .limit(1);
-        if (!part) {
-          res.status(403).json({ error: 'Room membership revoked.' });
-          return;
-        }
-      }
-
-      if (movie.sourceType === 'drive' && movie.driveFileRecordId) {
-        const [dFile] = await db
-          .select()
-          .from(driveFiles)
-          .where(eq(driveFiles.id, movie.driveFileRecordId))
-          .limit(1);
-
-        if (!dFile || !dFile.sharingAuthorized || !dFile.canDownload) {
-          res.status(403).json({ error: 'This Google Drive file is not authorized for streaming.' });
-          return;
+            .limit(1);
+          if (!part) {
+            res.status(403).json({ error: 'Room membership revoked.' });
+            return;
+          }
         }
 
-        const [ownerGoogle] = await db
-          .select()
-          .from(googleAccounts)
-          .where(
-            dFile.googleAccountId
-              ? eq(googleAccounts.id, dFile.googleAccountId)
-              : eq(googleAccounts.userId, dFile.ownerUserId)
-          )
-          .limit(1);
+        if (movie.sourceType === 'drive' && movie.driveFileRecordId) {
+          const [dFile] = await db
+            .select()
+            .from(driveFiles)
+            .where(eq(driveFiles.id, movie.driveFileRecordId))
+            .limit(1);
 
-        const decryptedToken = ownerGoogle?.encryptedAccessToken
-          ? decryptSecret(ownerGoogle.encryptedAccessToken)
-          : null;
+          if (!dFile || !dFile.sharingAuthorized || !dFile.canDownload) {
+            res.status(403).json({ error: 'This Google Drive file is not authorized for streaming.' });
+            return;
+          }
 
-        if (!decryptedToken) {
-          res.status(403).json({
-            error: 'Publisher Google Drive session is offline. Reconnect Google Drive to stream.',
+          const [ownerGoogle] = await db
+            .select()
+            .from(googleAccounts)
+            .where(
+              dFile.googleAccountId
+                ? eq(googleAccounts.id, dFile.googleAccountId)
+                : eq(googleAccounts.userId, dFile.ownerUserId)
+            )
+            .limit(1);
+
+          const decryptedToken = ownerGoogle?.encryptedAccessToken
+            ? decryptSecret(ownerGoogle.encryptedAccessToken)
+            : null;
+
+          if (!decryptedToken) {
+            res.status(403).json({
+              error: 'Publisher Google Drive session is offline. Reconnect Google Drive to stream.',
+            });
+            return;
+          }
+
+          await proxyGoogleDriveStream(req, res, decryptedToken, dFile.driveFileId, dFile.mimeType, {
+            movieId: movie.id,
+            roomId: verified.roomId,
           });
           return;
         }
 
-        await proxyGoogleDriveStream(req, res, decryptedToken, dFile.driveFileId, dFile.mimeType, {
-          movieId: movie.id,
-          roomId: verified.roomId,
-        });
-        return;
+        // Open Cinema showcase MP4 with HTTP 206 Partial Content byte-range seeking
+        const localPath = path.resolve(process.cwd(), 'public', 'media', 'cinema_reel.mp4');
+        streamLocalMediaFile(req, res, localPath, { movieId: movie.id, roomId: verified.roomId });
+      } catch (dbErr) {
+        if (isDbConnectionError(dbErr)) {
+          markDbFallbackActive();
+          serveFallbackStream();
+          return;
+        }
+        throw dbErr;
       }
-
-      // Open Cinema showcase MP4 with HTTP 206 Partial Content byte-range seeking
-      const localPath = path.resolve(process.cwd(), 'public', 'media', 'cinema_reel.mp4');
-      streamLocalMediaFile(req, res, localPath, { movieId: movie.id, roomId: verified.roomId });
     } catch (error) {
       console.error('Stream proxy error:', error);
       if (!res.headersSent) {
@@ -2468,31 +2606,71 @@ export async function createApp() {
     try {
       const code = String(req.params.code).trim().toUpperCase();
       const userId = req.authUser!.id;
-      const [room] = await db
-        .select()
-        .from(watchRooms)
-        .where(and(eq(watchRooms.code, code), eq(watchRooms.status, 'active')))
-        .limit(1);
+      const createFallbackInvite = () => {
+        const room = fallbackStore.rooms.get(code);
+        if (!room || room.status !== 'active') {
+          res.status(404).json({ error: 'Room not found.' });
+          return;
+        }
+        if (room.hostUserId !== userId && !room.allowMemberInvites) {
+          res.status(403).json({ error: 'Only the host can generate invite links for this room.' });
+          return;
+        }
+        const token = crypto.randomBytes(12).toString('base64url');
+        const list = fallbackStore.invites.get(room.id) ?? [];
+        list.push({
+          id: list.length + 1,
+          roomId: room.id,
+          createdByUserId: userId,
+          token,
+          maxUses: 25,
+          usesCount: 0,
+          expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+          createdAt: new Date(),
+        });
+        fallbackStore.invites.set(room.id, list);
+        res.json({ inviteToken: token, roomCode: room.code });
+      };
 
-      if (!room) {
-        res.status(404).json({ error: 'Room not found.' });
+      if (isUsingFallbackStore()) {
+        createFallbackInvite();
         return;
       }
-      if (room.hostUserId !== userId && !room.allowMemberInvites) {
-        res.status(403).json({ error: 'Only the host can generate invite links for this room.' });
-        return;
+
+      try {
+        const [room] = await db
+          .select()
+          .from(watchRooms)
+          .where(and(eq(watchRooms.code, code), eq(watchRooms.status, 'active')))
+          .limit(1);
+
+        if (!room) {
+          res.status(404).json({ error: 'Room not found.' });
+          return;
+        }
+        if (room.hostUserId !== userId && !room.allowMemberInvites) {
+          res.status(403).json({ error: 'Only the host can generate invite links for this room.' });
+          return;
+        }
+
+        const token = crypto.randomBytes(12).toString('base64url');
+        await db.insert(roomInvitations).values({
+          roomId: room.id,
+          createdByUserId: userId,
+          token,
+          maxUses: 25,
+          expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        });
+
+        res.json({ inviteToken: token, roomCode: room.code });
+      } catch (err) {
+        if (isDbConnectionError(err)) {
+          markDbFallbackActive();
+          createFallbackInvite();
+          return;
+        }
+        throw err;
       }
-
-      const token = crypto.randomBytes(12).toString('base64url');
-      await db.insert(roomInvitations).values({
-        roomId: room.id,
-        createdByUserId: userId,
-        token,
-        maxUses: 25,
-        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-      });
-
-      res.json({ inviteToken: token, roomCode: room.code });
     } catch (error) {
       console.error('Create invite failed:', error);
       res.status(500).json({ error: 'Failed to create room invitation.' });
@@ -2503,53 +2681,104 @@ export async function createApp() {
     try {
       const code = String(req.params.code).trim().toUpperCase();
       const userId = req.authUser!.id;
-      const [room] = await db
-        .select()
-        .from(watchRooms)
-        .where(and(eq(watchRooms.code, code), eq(watchRooms.status, 'active')))
-        .limit(1);
+      const updateFallbackSettings = async () => {
+        const room = fallbackStore.rooms.get(code);
+        if (!room || room.status !== 'active') {
+          res.status(404).json({ error: 'Room not found.' });
+          return;
+        }
+        if (room.hostUserId !== userId) {
+          res.status(403).json({ error: 'Only the host can change room settings.' });
+          return;
+        }
+        if (req.body?.visibility === 'public' || req.body?.visibility === 'private') {
+          room.visibility = req.body.visibility;
+        }
+        if (
+          req.body?.accessMode === 'open' ||
+          req.body?.accessMode === 'approval' ||
+          req.body?.accessMode === 'invite_only'
+        ) {
+          room.accessMode = req.body.accessMode;
+        }
+        if (typeof req.body?.allowMemberInvites === 'boolean') {
+          room.allowMemberInvites = req.body.allowMemberInvites;
+        }
+        if (typeof req.body?.password === 'string') {
+          const trimmed = req.body.password.trim();
+          room.passwordHash = trimmed ? hashPassword(trimmed) : null;
+        }
+        await wsHub.notifyRoomSettingsUpdated(room.code, {
+          visibility: room.visibility,
+          accessMode: room.accessMode,
+          allowMemberInvites: room.allowMemberInvites,
+          hasPassword: Boolean(room.passwordHash),
+        });
+        const detail = fallbackStore.buildRoomDetail(room.code, userId, wsHub);
+        res.json({ room: detail });
+      };
 
-      if (!room) {
-        res.status(404).json({ error: 'Room not found.' });
+      if (isUsingFallbackStore()) {
+        await updateFallbackSettings();
         return;
       }
-      if (room.hostUserId !== userId) {
-        res.status(403).json({ error: 'Only the host can change room settings.' });
-        return;
-      }
 
-      const updates: Partial<typeof watchRooms.$inferInsert> = {};
-      if (req.body?.visibility === 'public' || req.body?.visibility === 'private') {
-        updates.visibility = req.body.visibility;
-      }
-      if (
-        req.body?.accessMode === 'open' ||
-        req.body?.accessMode === 'approval' ||
-        req.body?.accessMode === 'invite_only'
-      ) {
-        updates.accessMode = req.body.accessMode;
-      }
-      if (typeof req.body?.allowMemberInvites === 'boolean') {
-        updates.allowMemberInvites = req.body.allowMemberInvites;
-      }
-      if (typeof req.body?.password === 'string') {
-        const trimmed = req.body.password.trim();
-        updates.passwordHash = trimmed ? hashPassword(trimmed) : null;
-      }
+      try {
+        const [room] = await db
+          .select()
+          .from(watchRooms)
+          .where(and(eq(watchRooms.code, code), eq(watchRooms.status, 'active')))
+          .limit(1);
 
-      await db.update(watchRooms).set(updates).where(eq(watchRooms.id, room.id));
-      await wsHub.notifyRoomSettingsUpdated(room.code, {
-        visibility: updates.visibility ?? room.visibility,
-        accessMode: updates.accessMode ?? room.accessMode,
-        allowMemberInvites: updates.allowMemberInvites ?? room.allowMemberInvites,
-        hasPassword:
-          updates.passwordHash !== undefined
-            ? Boolean(updates.passwordHash)
-            : Boolean(room.passwordHash),
-      });
+        if (!room) {
+          res.status(404).json({ error: 'Room not found.' });
+          return;
+        }
+        if (room.hostUserId !== userId) {
+          res.status(403).json({ error: 'Only the host can change room settings.' });
+          return;
+        }
 
-      const detail = await buildRoomDetail(room.code, userId, wsHub);
-      res.json({ room: detail });
+        const updates: Partial<typeof watchRooms.$inferInsert> = {};
+        if (req.body?.visibility === 'public' || req.body?.visibility === 'private') {
+          updates.visibility = req.body.visibility;
+        }
+        if (
+          req.body?.accessMode === 'open' ||
+          req.body?.accessMode === 'approval' ||
+          req.body?.accessMode === 'invite_only'
+        ) {
+          updates.accessMode = req.body.accessMode;
+        }
+        if (typeof req.body?.allowMemberInvites === 'boolean') {
+          updates.allowMemberInvites = req.body.allowMemberInvites;
+        }
+        if (typeof req.body?.password === 'string') {
+          const trimmed = req.body.password.trim();
+          updates.passwordHash = trimmed ? hashPassword(trimmed) : null;
+        }
+
+        await db.update(watchRooms).set(updates).where(eq(watchRooms.id, room.id));
+        await wsHub.notifyRoomSettingsUpdated(room.code, {
+          visibility: updates.visibility ?? room.visibility,
+          accessMode: updates.accessMode ?? room.accessMode,
+          allowMemberInvites: updates.allowMemberInvites ?? room.allowMemberInvites,
+          hasPassword:
+            updates.passwordHash !== undefined
+              ? Boolean(updates.passwordHash)
+              : Boolean(room.passwordHash),
+        });
+
+        const detail = await buildRoomDetail(room.code, userId, wsHub);
+        res.json({ room: detail });
+      } catch (err) {
+        if (isDbConnectionError(err)) {
+          markDbFallbackActive();
+          await updateFallbackSettings();
+          return;
+        }
+        throw err;
+      }
     } catch (error) {
       console.error('Update room settings failed:', error);
       res.status(500).json({ error: 'Failed to update room settings.' });
@@ -2561,39 +2790,79 @@ export async function createApp() {
       const code = String(req.params.code).trim().toUpperCase();
       const targetUserId = Number.parseInt(String(req.params.targetUserId), 10);
       const userId = req.authUser!.id;
-
-      const [room] = await db
-        .select()
-        .from(watchRooms)
-        .where(and(eq(watchRooms.code, code), eq(watchRooms.status, 'active')))
-        .limit(1);
-
-      if (!room) {
-        res.status(404).json({ error: 'Room not found.' });
-        return;
-      }
-      if (room.hostUserId !== userId) {
-        res.status(403).json({ error: 'Only the room host can remove participants.' });
-        return;
-      }
-      if (targetUserId === userId) {
-        res.status(400).json({ error: 'Host cannot kick themselves.' });
-        return;
-      }
-
-      await db
-        .update(roomParticipants)
-        .set({ status: 'kicked', lastSeenAt: new Date() })
-        .where(
-          and(eq(roomParticipants.roomId, room.id), eq(roomParticipants.userId, targetUserId))
+      const kickFallback = async () => {
+        const room = fallbackStore.rooms.get(code);
+        if (!room || room.status !== 'active') {
+          res.status(404).json({ error: 'Room not found.' });
+          return;
+        }
+        if (room.hostUserId !== userId) {
+          res.status(403).json({ error: 'Only the room host can remove participants.' });
+          return;
+        }
+        if (targetUserId === userId) {
+          res.status(400).json({ error: 'Host cannot kick themselves.' });
+          return;
+        }
+        const part = fallbackStore.participants.get(room.id)?.get(targetUserId);
+        if (part) {
+          part.status = 'kicked';
+          part.lastSeenAt = new Date();
+        }
+        await wsHub.notifyParticipantRemoved(
+          room.code,
+          targetUserId,
+          'You have been removed from the watch party by the host.'
         );
+        res.json({ ok: true });
+      };
 
-      await wsHub.notifyParticipantRemoved(
-        room.code,
-        targetUserId,
-        'You have been removed from the watch party by the host.'
-      );
-      res.json({ ok: true });
+      if (isUsingFallbackStore()) {
+        await kickFallback();
+        return;
+      }
+
+      try {
+        const [room] = await db
+          .select()
+          .from(watchRooms)
+          .where(and(eq(watchRooms.code, code), eq(watchRooms.status, 'active')))
+          .limit(1);
+
+        if (!room) {
+          res.status(404).json({ error: 'Room not found.' });
+          return;
+        }
+        if (room.hostUserId !== userId) {
+          res.status(403).json({ error: 'Only the room host can remove participants.' });
+          return;
+        }
+        if (targetUserId === userId) {
+          res.status(400).json({ error: 'Host cannot kick themselves.' });
+          return;
+        }
+
+        await db
+          .update(roomParticipants)
+          .set({ status: 'kicked', lastSeenAt: new Date() })
+          .where(
+            and(eq(roomParticipants.roomId, room.id), eq(roomParticipants.userId, targetUserId))
+          );
+
+        await wsHub.notifyParticipantRemoved(
+          room.code,
+          targetUserId,
+          'You have been removed from the watch party by the host.'
+        );
+        res.json({ ok: true });
+      } catch (err) {
+        if (isDbConnectionError(err)) {
+          markDbFallbackActive();
+          await kickFallback();
+          return;
+        }
+        throw err;
+      }
     } catch (error) {
       console.error('Kick participant failed:', error);
       res.status(500).json({ error: 'Failed to remove participant.' });
@@ -2605,27 +2874,55 @@ export async function createApp() {
       const code = String(req.params.code).trim().toUpperCase();
       const targetUserId = Number.parseInt(String(req.params.targetUserId), 10);
       const userId = req.authUser!.id;
+      const approveFallback = async () => {
+        const room = fallbackStore.rooms.get(code);
+        if (!room || room.status !== 'active' || room.hostUserId !== userId) {
+          res.status(403).json({ error: 'Only the room host can approve join requests.' });
+          return;
+        }
+        const part = fallbackStore.participants.get(room.id)?.get(targetUserId);
+        if (part) {
+          part.status = 'joined';
+          part.lastSeenAt = new Date();
+        }
+        await wsHub.notifyJoinApproved(room.code, targetUserId);
+        res.json({ ok: true });
+      };
 
-      const [room] = await db
-        .select()
-        .from(watchRooms)
-        .where(and(eq(watchRooms.code, code), eq(watchRooms.status, 'active')))
-        .limit(1);
-
-      if (!room || room.hostUserId !== userId) {
-        res.status(403).json({ error: 'Only the room host can approve join requests.' });
+      if (isUsingFallbackStore()) {
+        await approveFallback();
         return;
       }
 
-      await db
-        .update(roomParticipants)
-        .set({ status: 'joined', lastSeenAt: new Date() })
-        .where(
-          and(eq(roomParticipants.roomId, room.id), eq(roomParticipants.userId, targetUserId))
-        );
+      try {
+        const [room] = await db
+          .select()
+          .from(watchRooms)
+          .where(and(eq(watchRooms.code, code), eq(watchRooms.status, 'active')))
+          .limit(1);
 
-      await wsHub.notifyJoinApproved(room.code, targetUserId);
-      res.json({ ok: true });
+        if (!room || room.hostUserId !== userId) {
+          res.status(403).json({ error: 'Only the room host can approve join requests.' });
+          return;
+        }
+
+        await db
+          .update(roomParticipants)
+          .set({ status: 'joined', lastSeenAt: new Date() })
+          .where(
+            and(eq(roomParticipants.roomId, room.id), eq(roomParticipants.userId, targetUserId))
+          );
+
+        await wsHub.notifyJoinApproved(room.code, targetUserId);
+        res.json({ ok: true });
+      } catch (err) {
+        if (isDbConnectionError(err)) {
+          markDbFallbackActive();
+          await approveFallback();
+          return;
+        }
+        throw err;
+      }
     } catch (error) {
       console.error('Approve participant failed:', error);
       res.status(500).json({ error: 'Failed to approve participant.' });
@@ -2637,55 +2934,309 @@ export async function createApp() {
       const code = String(req.params.code).trim().toUpperCase();
       const targetUserId = Number.parseInt(String(req.body?.targetUserId), 10);
       const userId = req.authUser!.id;
+      const transferFallback = async () => {
+        const room = fallbackStore.rooms.get(code);
+        if (!room || room.status !== 'active' || room.hostUserId !== userId) {
+          res.status(403).json({ error: 'Only the current host can transfer host privileges.' });
+          return;
+        }
+        const partMap = fallbackStore.participants.get(room.id);
+        const targetPart = partMap?.get(targetUserId);
+        if (!targetPart || targetPart.status !== 'joined') {
+          res.status(404).json({ error: 'Target participant is not in this room.' });
+          return;
+        }
+        room.hostUserId = targetUserId;
+        for (const p of partMap?.values() ?? []) {
+          p.role = p.userId === targetUserId ? 'host' : 'participant';
+        }
+        await wsHub.notifyHostChanged(room.code, targetUserId);
+        res.json({ ok: true, hostUserId: targetUserId });
+      };
 
-      const [room] = await db
-        .select()
-        .from(watchRooms)
-        .where(and(eq(watchRooms.code, code), eq(watchRooms.status, 'active')))
-        .limit(1);
-
-      if (!room || room.hostUserId !== userId) {
-        res.status(403).json({ error: 'Only the current host can transfer host privileges.' });
+      if (isUsingFallbackStore()) {
+        await transferFallback();
         return;
       }
 
-      const [targetPart] = await db
-        .select()
-        .from(roomParticipants)
-        .where(
-          and(
-            eq(roomParticipants.roomId, room.id),
-            eq(roomParticipants.userId, targetUserId),
-            eq(roomParticipants.status, 'joined')
+      try {
+        const [room] = await db
+          .select()
+          .from(watchRooms)
+          .where(and(eq(watchRooms.code, code), eq(watchRooms.status, 'active')))
+          .limit(1);
+
+        if (!room || room.hostUserId !== userId) {
+          res.status(403).json({ error: 'Only the current host can transfer host privileges.' });
+          return;
+        }
+
+        const [targetPart] = await db
+          .select()
+          .from(roomParticipants)
+          .where(
+            and(
+              eq(roomParticipants.roomId, room.id),
+              eq(roomParticipants.userId, targetUserId),
+              eq(roomParticipants.status, 'joined')
+            )
           )
-        )
-        .limit(1);
+          .limit(1);
 
-      if (!targetPart) {
-        res.status(404).json({ error: 'Target participant is not in this room.' });
-        return;
+        if (!targetPart) {
+          res.status(404).json({ error: 'Target participant is not in this room.' });
+          return;
+        }
+
+        await db
+          .update(watchRooms)
+          .set({ hostUserId: targetUserId })
+          .where(eq(watchRooms.id, room.id));
+        await db
+          .update(roomParticipants)
+          .set({ role: 'participant' })
+          .where(eq(roomParticipants.roomId, room.id));
+        await db
+          .update(roomParticipants)
+          .set({ role: 'host' })
+          .where(
+            and(eq(roomParticipants.roomId, room.id), eq(roomParticipants.userId, targetUserId))
+          );
+
+        await wsHub.notifyHostChanged(room.code, targetUserId);
+        res.json({ ok: true, hostUserId: targetUserId });
+      } catch (err) {
+        if (isDbConnectionError(err)) {
+          markDbFallbackActive();
+          await transferFallback();
+          return;
+        }
+        throw err;
       }
-
-      await db
-        .update(watchRooms)
-        .set({ hostUserId: targetUserId })
-        .where(eq(watchRooms.id, room.id));
-      await db
-        .update(roomParticipants)
-        .set({ role: 'participant' })
-        .where(eq(roomParticipants.roomId, room.id));
-      await db
-        .update(roomParticipants)
-        .set({ role: 'host' })
-        .where(
-          and(eq(roomParticipants.roomId, room.id), eq(roomParticipants.userId, targetUserId))
-        );
-
-      await wsHub.notifyHostChanged(room.code, targetUserId);
-      res.json({ ok: true, hostUserId: targetUserId });
     } catch (error) {
       console.error('Transfer host failed:', error);
       res.status(500).json({ error: 'Failed to transfer host privileges.' });
+    }
+  });
+
+  // HTTP sync & multiplayer fallback routes (used automatically when WebSockets are unavailable, e.g. Vercel serverless)
+  const recentHttpReactions = new Map<string, { id: string; emoji: string; authorName: string; ts: number }[]>();
+
+  app.get('/api/rooms/:code/sync', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const code = String(req.params.code).trim().toUpperCase();
+      const userId = req.authUser!.id;
+      const detail = await buildRoomDetail(code, userId, wsHub);
+      if (!detail) {
+        res.status(404).json({ error: 'Watch room unavailable or ended.' });
+        return;
+      }
+      const cutoff = Date.now() - 3500;
+      const reactions = (recentHttpReactions.get(code) ?? []).filter((r) => r.ts >= cutoff);
+      recentHttpReactions.set(code, reactions);
+      res.json({
+        roomCode: detail.code,
+        status: detail.status,
+        hostUserId: detail.hostUserId,
+        visibility: detail.visibility,
+        accessMode: detail.accessMode,
+        allowMemberInvites: detail.allowMemberInvites,
+        playback: detail.playback,
+        participants: detail.participants,
+        messages: detail.messages,
+        reactions,
+      });
+    } catch (error) {
+      console.error('GET /api/rooms/:code/sync failed:', error);
+      res.status(500).json({ error: 'Failed to synchronize room state.' });
+    }
+  });
+
+  app.post('/api/rooms/:code/playback', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const code = String(req.params.code).trim().toUpperCase();
+      const user = req.authUser!;
+      const action = typeof req.body?.action === 'string' ? req.body.action : '';
+      if (action !== 'play' && action !== 'pause' && action !== 'seek' && action !== 'rate') {
+        res.status(400).json({ error: 'Invalid playback action.' });
+        return;
+      }
+      const positionSec = typeof req.body?.positionSec === 'number' ? req.body.positionSec : undefined;
+      const playbackRate = typeof req.body?.playbackRate === 'number' ? req.body.playbackRate : undefined;
+      const snapshot = await wsHub.applyHttpPlaybackCommand(
+        code,
+        user.id,
+        user.displayName,
+        action,
+        { positionSec, playbackRate }
+      );
+      if (!snapshot) {
+        res.status(403).json({ error: 'Only the room host can control synchronized playback.' });
+        return;
+      }
+      res.json({ playback: snapshot });
+    } catch (error) {
+      console.error('POST /api/rooms/:code/playback failed:', error);
+      res.status(500).json({ error: 'Failed to update playback state.' });
+    }
+  });
+
+  app.post('/api/rooms/:code/chat', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const code = String(req.params.code).trim().toUpperCase();
+      const user = req.authUser!;
+      const rawContent = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+      if (!rawContent || rawContent.length > 500) {
+        res.status(400).json({ error: 'Message must be between 1 and 500 characters.' });
+        return;
+      }
+
+      const detail = await buildRoomDetail(code, user.id, wsHub);
+      if (!detail || detail.myStatus !== 'joined') {
+        res.status(403).json({ error: 'Join the room before sending chat messages.' });
+        return;
+      }
+
+      if (isUsingFallbackStore()) {
+        const saved = fallbackStore.addChatMessage({
+          roomId: detail.id,
+          userId: user.id,
+          authorName: user.displayName,
+          authorAvatar: user.avatarUrl,
+          content: rawContent,
+          messageType: 'text',
+        });
+        wsHub.notifyChatMessage(code, saved);
+        res.status(201).json({ message: saved });
+        return;
+      }
+
+      try {
+        const [inserted] = await db
+          .insert(chatMessages)
+          .values({
+            roomId: detail.id,
+            userId: user.id,
+            authorName: user.displayName,
+            authorAvatar: user.avatarUrl,
+            content: rawContent,
+            messageType: 'text',
+          })
+          .returning();
+
+        const msgItem = {
+          id: inserted.id,
+          roomId: inserted.roomId,
+          userId: inserted.userId,
+          authorName: inserted.authorName,
+          authorAvatar: inserted.authorAvatar,
+          content: inserted.content,
+          messageType: 'text' as const,
+          deletedAt: null,
+          createdAt: inserted.createdAt.toISOString(),
+        };
+        wsHub.notifyChatMessage(code, msgItem);
+        res.status(201).json({ message: msgItem });
+      } catch (dbErr) {
+        if (isDbConnectionError(dbErr)) {
+          markDbFallbackActive();
+          const saved = fallbackStore.addChatMessage({
+            roomId: detail.id,
+            userId: user.id,
+            authorName: user.displayName,
+            authorAvatar: user.avatarUrl,
+            content: rawContent,
+            messageType: 'text',
+          });
+          wsHub.notifyChatMessage(code, saved);
+          res.status(201).json({ message: saved });
+          return;
+        }
+        throw dbErr;
+      }
+    } catch (error) {
+      console.error('POST /api/rooms/:code/chat failed:', error);
+      res.status(500).json({ error: 'Failed to send chat message.' });
+    }
+  });
+
+  app.delete('/api/rooms/:code/chat/:messageId', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const code = String(req.params.code).trim().toUpperCase();
+      const messageId = Number.parseInt(String(req.params.messageId), 10);
+      const userId = req.authUser!.id;
+      const detail = await buildRoomDetail(code, userId, wsHub);
+      if (!detail || !Number.isFinite(messageId)) {
+        res.status(404).json({ error: 'Room or message not found.' });
+        return;
+      }
+
+      if (isUsingFallbackStore()) {
+        const ok = fallbackStore.deleteChatMessage(detail.id, messageId, userId, detail.hostUserId);
+        if (!ok) {
+          res.status(403).json({ error: 'Unable to delete this message.' });
+          return;
+        }
+        wsHub.notifyChatDeleted(code, messageId);
+        res.json({ ok: true });
+        return;
+      }
+
+      try {
+        const [existing] = await db
+          .select()
+          .from(chatMessages)
+          .where(and(eq(chatMessages.id, messageId), eq(chatMessages.roomId, detail.id)))
+          .limit(1);
+        if (!existing || (userId !== detail.hostUserId && userId !== existing.userId)) {
+          res.status(403).json({ error: 'Unable to delete this message.' });
+          return;
+        }
+        await db
+          .update(chatMessages)
+          .set({ deletedAt: new Date(), deletedByUserId: userId })
+          .where(eq(chatMessages.id, messageId));
+        wsHub.notifyChatDeleted(code, messageId);
+        res.json({ ok: true });
+      } catch (dbErr) {
+        if (isDbConnectionError(dbErr)) {
+          markDbFallbackActive();
+          const ok = fallbackStore.deleteChatMessage(detail.id, messageId, userId, detail.hostUserId);
+          if (!ok) {
+            res.status(403).json({ error: 'Unable to delete this message.' });
+            return;
+          }
+          wsHub.notifyChatDeleted(code, messageId);
+          res.json({ ok: true });
+          return;
+        }
+        throw dbErr;
+      }
+    } catch (error) {
+      console.error('DELETE /api/rooms/:code/chat/:messageId failed:', error);
+      res.status(500).json({ error: 'Failed to delete chat message.' });
+    }
+  });
+
+  app.post('/api/rooms/:code/reactions', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const code = String(req.params.code).trim().toUpperCase();
+      const user = req.authUser!;
+      const allowed = ['🔥', '👏', '😂', '😮', '❤️', '🍿'];
+      const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji : '';
+      if (!allowed.includes(emoji)) {
+        res.status(400).json({ error: 'Unsupported reaction emoji.' });
+        return;
+      }
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const list = recentHttpReactions.get(code) ?? [];
+      list.push({ id, emoji, authorName: user.displayName, ts: Date.now() });
+      recentHttpReactions.set(code, list.slice(-20));
+      wsHub.notifyReaction(code, emoji, user.displayName, id);
+      res.status(201).json({ ok: true, id, emoji, authorName: user.displayName });
+    } catch (error) {
+      console.error('POST /api/rooms/:code/reactions failed:', error);
+      res.status(500).json({ error: 'Failed to send reaction.' });
     }
   });
 
@@ -3009,13 +3560,23 @@ export async function createApp() {
         res.json({ notifications: list });
         return;
       }
-      const list = await db
-        .select()
-        .from(notifications)
-        .where(eq(notifications.userId, req.authUser!.id))
-        .orderBy(desc(notifications.createdAt))
-        .limit(20);
-      res.json({ notifications: list });
+      try {
+        const list = await db
+          .select()
+          .from(notifications)
+          .where(eq(notifications.userId, req.authUser!.id))
+          .orderBy(desc(notifications.createdAt))
+          .limit(20);
+        res.json({ notifications: list });
+      } catch (dbErr) {
+        if (isDbConnectionError(dbErr)) {
+          markDbFallbackActive();
+          const list = fallbackStore.notifications.get(req.authUser!.id) ?? [];
+          res.json({ notifications: list });
+          return;
+        }
+        throw dbErr;
+      }
     } catch (error) {
       console.error('Fetch notifications failed:', error);
       res.status(500).json({ error: 'Failed to load notifications.' });

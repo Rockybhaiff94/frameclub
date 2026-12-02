@@ -16,6 +16,7 @@ import {
 } from './lib/api';
 import {
   initializeDiscordActivity,
+  resolveProxiedPath,
   type DiscordActivityContext,
 } from './lib/discord';
 import {
@@ -94,7 +95,12 @@ export default function App() {
   const handleJoinRoom = useCallback(
     async (roomCode: string, password?: string, inviteToken?: string) => {
       try {
-        const res = await api.joinRoom(roomCode, { password, inviteToken });
+        const res = await api.joinRoom(roomCode, {
+          password,
+          inviteToken,
+          discordInstanceId: discord.instanceId,
+          discordUserId: discord.user?.id ?? null,
+        });
         if (res.status === 'pending') {
           notify(res.message);
           return;
@@ -115,7 +121,7 @@ export default function App() {
         notify(err instanceof Error ? err.message : 'Unable to join watch room.');
       }
     },
-    [notify]
+    [discord.instanceId, discord.user?.id, notify]
   );
 
   // Boot sequence: Discord Activity SDK + Session Auth + Deep-link invite check
@@ -186,7 +192,11 @@ export default function App() {
 
     // Listen for Discord OAuth popup callback postMessage
     const onWindowMessage = async (event: MessageEvent) => {
-      if (!event.origin.endsWith('.run.app') && !event.origin.includes('localhost')) {
+      if (
+        event.origin !== window.location.origin &&
+        !event.origin.endsWith('.run.app') &&
+        !event.origin.includes('localhost')
+      ) {
         return;
       }
       if (event.data?.type === 'DISCORD_AUTH_SUCCESS' && typeof event.data.token === 'string') {
@@ -210,17 +220,20 @@ export default function App() {
     };
   }, [handleJoinRoom, notify, refreshCatalogAndRooms]);
 
-  // Real-time lobby WebSocket subscription for live viewer counts & active rooms
+  // Real-time lobby WebSocket subscription (with polling fallback on serverless hosts)
   useEffect(() => {
     if (!currentUser || activeRoom) return;
     const token = getAuthToken();
     if (!token) return;
 
     let closed = false;
+    let opened = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+    const ws = new WebSocket(`${protocol}//${window.location.host}${resolveProxiedPath('/ws')}`);
 
     ws.onopen = () => {
+      opened = true;
       ws.send(JSON.stringify({ type: 'auth', token, subscribeLobby: true }));
     };
     ws.onmessage = (event) => {
@@ -240,9 +253,20 @@ export default function App() {
         // Ignore
       }
     };
+    ws.onclose = () => {
+      if (!closed && !opened && !pollTimer) {
+        pollTimer = setInterval(() => {
+          void api
+            .listLiveRooms()
+            .then((res) => setLiveRooms(res.rooms))
+            .catch(() => {});
+        }, 10_000);
+      }
+    };
 
     return () => {
       closed = true;
+      if (pollTimer) clearInterval(pollTimer);
       ws.close();
     };
   }, [activeRoom, currentUser, handleJoinRoom, notify]);
