@@ -335,7 +335,7 @@ export async function createApp() {
       if (driveAccessToken && email) {
         const encrypted = encryptSecret(driveAccessToken);
         if (isSupabaseUsersConfigured()) {
-          void sbUpsertGoogleAccount({
+          await sbUpsertGoogleAccount({
             uid: user.uid,
             username: user.username,
             displayName: user.displayName,
@@ -1670,7 +1670,7 @@ export async function createApp() {
 
       const encrypted = encryptSecret(driveAccessToken);
       if (isSupabaseUsersConfigured()) {
-        void sbUpsertGoogleAccount({
+        await sbUpsertGoogleAccount({
           uid: user.uid,
           username: user.username,
           displayName: user.displayName,
@@ -1853,6 +1853,25 @@ export async function createApp() {
         if (resolved) {
           driveAccessToken = resolved.accessToken;
           resolvedAccountId = resolved.accountId;
+        }
+      } else {
+        const existingPersisted = await resolveValidDriveAccessToken(userId, resolvedAccountId);
+        if (!existingPersisted || existingPersisted.accessToken !== driveAccessToken) {
+          const email = req.authUser!.email || `${req.authUser!.uid}@drive.frameclub.app`;
+          const encrypted = encryptSecret(driveAccessToken);
+          fallbackStore.upsertGoogleAccount(userId, email, req.authUser!.uid, encrypted);
+          if (isSupabaseUsersConfigured()) {
+            await sbUpsertGoogleAccount({
+              uid: req.authUser!.uid,
+              username: req.authUser!.username,
+              displayName: req.authUser!.displayName,
+              email: req.authUser!.email,
+              avatarUrl: req.authUser!.avatarUrl,
+              driveEmail: email,
+              googleSub: req.authUser!.uid,
+              encryptedAccessToken: encrypted,
+            });
+          }
         }
       }
 
@@ -2092,6 +2111,25 @@ export async function createApp() {
         if (resolved) {
           driveAccessToken = resolved.accessToken;
           resolvedAccountId = resolved.accountId;
+        }
+      } else {
+        const existingPersisted = await resolveValidDriveAccessToken(user.id, resolvedAccountId);
+        if (!existingPersisted || existingPersisted.accessToken !== driveAccessToken) {
+          const email = user.email || `${user.uid}@drive.frameclub.app`;
+          const encrypted = encryptSecret(driveAccessToken);
+          fallbackStore.upsertGoogleAccount(user.id, email, user.uid, encrypted);
+          if (isSupabaseUsersConfigured()) {
+            await sbUpsertGoogleAccount({
+              uid: user.uid,
+              username: user.username,
+              displayName: user.displayName,
+              email: user.email,
+              avatarUrl: user.avatarUrl,
+              driveEmail: email,
+              googleSub: user.uid,
+              encryptedAccessToken: encrypted,
+            });
+          }
         }
       }
       if (!driveAccessToken) {
@@ -3755,6 +3793,32 @@ export async function createApp() {
         streamLocalMediaFile(req, res, localPath, { movieId: id, roomId: verified.roomId });
       };
 
+      const resolvePublicDriveTokenFallback = async (
+        driveFileId: string
+      ): Promise<{
+        ownerId: number;
+        resolved: NonNullable<Awaited<ReturnType<typeof resolveValidDriveAccessToken>>>;
+      } | null> => {
+        if (!isSupabaseUsersConfigured()) return null;
+        const rows = await sbListActivePublishedMovies();
+        const match = rows.find(
+          (r) =>
+            r.drive_file_id === driveFileId &&
+            r.visibility === 'public' &&
+            !r.revoked_at &&
+            r.publisher_uid
+        );
+        if (!match) return null;
+        if (!fallbackStore.usersByUid.get(match.publisher_uid)) {
+          await hydrateUserFromSupabase(match.publisher_uid);
+        }
+        const pubUser = fallbackStore.usersByUid.get(match.publisher_uid);
+        if (!pubUser) return null;
+        const tok = await resolveValidDriveAccessToken(pubUser.id, match.google_account_id ?? null);
+        if (!tok) return null;
+        return { ownerId: pubUser.id, resolved: tok };
+      };
+
       const streamDriveTarget = async (
         ownerUserId: number,
         ownerUid: string | undefined,
@@ -3771,8 +3835,15 @@ export async function createApp() {
         const resolvedUser =
           fallbackStore.getUserById(ownerUserId) ??
           (ownerUid ? fallbackStore.usersByUid.get(ownerUid) : undefined);
-        const effectiveUserId = resolvedUser?.id ?? ownerUserId;
-        const resolved = await resolveValidDriveAccessToken(effectiveUserId, googleAccountId);
+        let effectiveUserId = resolvedUser?.id ?? ownerUserId;
+        let resolved = await resolveValidDriveAccessToken(effectiveUserId, googleAccountId);
+        if (!resolved) {
+          const pubFallback = await resolvePublicDriveTokenFallback(driveFileId);
+          if (pubFallback) {
+            effectiveUserId = pubFallback.ownerId;
+            resolved = pubFallback.resolved;
+          }
+        }
         if (!resolved) {
           res.status(403).json({
             error: 'Publisher Google Drive session is offline. Reconnect Google Drive to stream.',
@@ -4025,6 +4096,31 @@ export async function createApp() {
         typeof req.body?.discordInstanceId === 'string' ? req.body.discordInstanceId.trim() : null;
       const discordChannelId =
         typeof req.body?.discordChannelId === 'string' ? req.body.discordChannelId.trim() : null;
+
+      const headerRoomDriveToken =
+        typeof req.headers['x-drive-access-token'] === 'string'
+          ? req.headers['x-drive-access-token'].trim()
+          : '';
+      if (headerRoomDriveToken) {
+        const existingPersisted = await resolveValidDriveAccessToken(user.id, null);
+        if (!existingPersisted || existingPersisted.accessToken !== headerRoomDriveToken) {
+          const email = user.email || `${user.uid}@drive.frameclub.app`;
+          const encrypted = encryptSecret(headerRoomDriveToken);
+          fallbackStore.upsertGoogleAccount(user.id, email, user.uid, encrypted);
+          if (isSupabaseUsersConfigured()) {
+            await sbUpsertGoogleAccount({
+              uid: user.uid,
+              username: user.username,
+              displayName: user.displayName,
+              email: user.email,
+              avatarUrl: user.avatarUrl,
+              driveEmail: email,
+              googleSub: user.uid,
+              encryptedAccessToken: encrypted,
+            });
+          }
+        }
+      }
 
       if (!Number.isFinite(movieId)) {
         res.status(400).json({ error: 'Please select a movie for the watch party.' });

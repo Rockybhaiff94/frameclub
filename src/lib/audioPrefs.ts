@@ -36,11 +36,11 @@ export function loadUserAudioPrefs(uid: string): UserAudioPrefs {
       const muted = typeof parsed.muted === 'boolean' ? parsed.muted : false;
       return { volume, muted };
     }
-    // Migrate legacy keys if present
+    // Migrate legacy explicit preferences (ignore old hardcoded 0.85 default)
     const legacyVol = window.localStorage.getItem(`fc_user_volume:${uid}`);
     const legacyMuted = window.localStorage.getItem(`fc_user_muted:${uid}`);
-    if (legacyVol !== null || legacyMuted !== null) {
-      const volNum = legacyVol !== null ? Number.parseFloat(legacyVol) : 1;
+    if ((legacyVol !== null && legacyVol !== '0.85') || legacyMuted === '1') {
+      const volNum = legacyVol !== null && legacyVol !== '0.85' ? Number.parseFloat(legacyVol) : 1;
       return {
         volume: Number.isFinite(volNum) ? clampVolume(volNum) : 1,
         muted: legacyMuted === '1',
