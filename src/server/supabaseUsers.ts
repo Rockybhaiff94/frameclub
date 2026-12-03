@@ -100,7 +100,10 @@ export async function sbRequestDetailed<T>(
       } catch {
         // non-json error body
       }
-      if (!(init.suppressNotFoundLog && (resp.status === 404 || errText.includes('PGRST205')))) {
+      const suppressExpected =
+        init.suppressNotFoundLog &&
+        (resp.status === 404 || errText.includes('PGRST205') || errText.includes('PGRST204'));
+      if (!suppressExpected) {
         console.error(`Supabase REST ${resp.status} (${pathWithQuery}): ${errText.slice(0, 260)}`);
       }
       return {

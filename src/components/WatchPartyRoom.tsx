@@ -33,6 +33,7 @@ import type {
   ChatMessageItem,
   DiscordCustomEmoji,
   PlaybackSnapshot,
+  ProbedAudioTrack,
   RoomParticipantInfo,
   UserProfile,
   WatchRoomDetail,
@@ -158,6 +159,8 @@ export function WatchPartyRoom({
   const [nativeAudioTracks, setNativeAudioTracks] = useState<
     { index: number; label: string; language: string; enabled: boolean }[]
   >([]);
+  const [probedAudioTracks, setProbedAudioTracks] = useState<ProbedAudioTrack[]>([]);
+  const [selectedAudioTrackIdx, setSelectedAudioTrackIdx] = useState<number>(0);
   const [selectedLanguage, setSelectedLanguage] = useState<string>(
     initialRoom.selectedLanguage || initialRoom.movie.audioTracks?.[0] || 'Original Stereo'
   );
@@ -676,6 +679,46 @@ export function WatchPartyRoom({
     setEmojiPrefs(loadUserEmojiPrefs(currentUser.uid));
   }, [currentUser.uid]);
 
+  // Probe real movie streams (container, audio codecs, Hindi/English tracks) with backend caching
+  useEffect(() => {
+    let active = true;
+    const rawUrl = room.streamUrl || '';
+    const qIdx = rawUrl.indexOf('ticket=');
+    const ticket =
+      qIdx >= 0 ? decodeURIComponent(rawUrl.slice(qIdx + 7).split('&')[0] || '') : undefined;
+    void api
+      .getMovieMediaInfo(room.movieId, ticket)
+      .then((info) => {
+        if (!active || !info.audioTracks?.length) return;
+        setProbedAudioTracks(info.audioTracks);
+        if (info.needsAudioTranscode && !audioCompatModeRef.current) {
+          setAudioCompatMode(true);
+        }
+        const preferredIdx = initialRoom.selectedLanguage
+          ? info.audioTracks.findIndex(
+              (t) =>
+                t.label.toLowerCase().includes(initialRoom.selectedLanguage!.toLowerCase()) ||
+                (t.language && initialRoom.selectedLanguage!.toLowerCase().startsWith(t.language.toLowerCase()))
+            )
+          : 0;
+        const resolvedIdx = preferredIdx >= 0 ? preferredIdx : 0;
+        setSelectedAudioTrackIdx(resolvedIdx);
+        setSelectedLanguage(info.audioTracks[resolvedIdx].label);
+        setNativeAudioTracks(
+          info.audioTracks.map((t) => ({
+            index: t.index,
+            label: t.label,
+            language: t.language || '',
+            enabled: t.index === resolvedIdx,
+          }))
+        );
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [room.movieId, room.streamUrl, initialRoom.selectedLanguage]);
+
   useEffect(() => {
     let active = true;
     setLoadingServerEmojis(true);
@@ -1084,6 +1127,11 @@ export function WatchPartyRoom({
     await confirmLeaveNow();
   };
 
+  const probedAudioTracksRef = useRef<ProbedAudioTrack[]>([]);
+  useEffect(() => {
+    probedAudioTracksRef.current = probedAudioTracks;
+  }, [probedAudioTracks]);
+
   const inspectNativeAudioTracks = (v: HTMLVideoElement) => {
     const audioList = (
       v as HTMLVideoElement & {
@@ -1094,7 +1142,9 @@ export function WatchPartyRoom({
       }
     ).audioTracks;
     if (!audioList || audioList.length === 0) {
-      setNativeAudioTracks([]);
+      if (probedAudioTracksRef.current.length === 0) {
+        setNativeAudioTracks([]);
+      }
       return;
     }
     const items: { index: number; label: string; language: string; enabled: boolean }[] = [];
@@ -1117,15 +1167,55 @@ export function WatchPartyRoom({
     setNativeAudioTracks(items);
   };
 
-  const handleSelectAudioTrack = (label: string, nativeIdx?: number) => {
+  const handleSelectAudioTrack = (label: string, trackIdx?: number) => {
     const video = videoRef.current as
       | (HTMLVideoElement & {
           audioTracks?: { length: number; [index: number]: { enabled: boolean } };
         })
       | null;
-    if (video?.audioTracks && typeof nativeIdx === 'number' && video.audioTracks.length > nativeIdx) {
+
+    if (probedAudioTracks.length > 0) {
+      const matched =
+        typeof trackIdx === 'number'
+          ? probedAudioTracks[trackIdx]
+          : probedAudioTracks.find(
+              (t) =>
+                t.label === label ||
+                (t.language && label.toLowerCase().includes(t.language.toLowerCase()))
+            );
+      const nextIdx = matched ? matched.index : typeof trackIdx === 'number' ? trackIdx : 0;
+      const resumeAt = Math.max(
+        0,
+        Math.floor(
+          (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
+            (video?.currentTime ?? displayTime)
+        )
+      );
+      setSelectedAudioTrackIdx(nextIdx);
+      setSelectedLanguage(matched?.label ?? label);
+      setNativeAudioTracks(
+        probedAudioTracks.map((t) => ({
+          index: t.index,
+          label: t.label,
+          language: t.language || '',
+          enabled: t.index === nextIdx,
+        }))
+      );
+      if (audioCompatModeRef.current || probedAudioTracks.length > 1) {
+        initialSyncedRef.current = false;
+        setCompatStartSec(resumeAt);
+        setAudioCompatMode(true);
+        setBuffering(true);
+      }
+      setShowLanguageMenu(false);
+      void api.setRoomLanguage(room.code, matched?.label ?? label).catch(() => {});
+      onNotify(`Audio track switched to ${matched?.label ?? label}.`);
+      return;
+    }
+
+    if (video?.audioTracks && typeof trackIdx === 'number' && video.audioTracks.length > trackIdx) {
       for (let i = 0; i < video.audioTracks.length; i++) {
-        video.audioTracks[i].enabled = i === nativeIdx;
+        video.audioTracks[i].enabled = i === trackIdx;
       }
       inspectNativeAudioTracks(video);
       try {
@@ -1179,10 +1269,20 @@ export function WatchPartyRoom({
 
   const baseStreamPath = resolveProxiedPath(room.streamUrl);
   const effectiveStreamUrl = useMemo(() => {
-    if (!audioCompatMode) return baseStreamPath;
-    const sep = baseStreamPath.includes('?') ? '&' : '?';
-    return `${baseStreamPath}${sep}audioCompat=aac&start=${Math.max(0, Math.floor(compatStartSec))}`;
-  }, [baseStreamPath, audioCompatMode, compatStartSec]);
+    const needsCompat = audioCompatMode || selectedAudioTrackIdx > 0;
+    if (!needsCompat) return baseStreamPath;
+    // On Website production (*.vercel.app), stream transcoded MP4 directly from the persistent
+    // Render media backend so multi-hour 1080p streams never hit Vercel's 4.5MB / timeout limits.
+    const isVercelWebsite =
+      typeof window !== 'undefined' &&
+      !discord.inDiscord &&
+      window.location.hostname.endsWith('.vercel.app');
+    const streamTarget = isVercelWebsite
+      ? `https://frameclub-backend.onrender.com${room.streamUrl}`
+      : baseStreamPath;
+    const sep = streamTarget.includes('?') ? '&' : '?';
+    return `${streamTarget}${sep}audioCompat=aac&audioTrack=${selectedAudioTrackIdx}&start=${Math.max(0, Math.floor(compatStartSec))}`;
+  }, [baseStreamPath, room.streamUrl, discord.inDiscord, audioCompatMode, selectedAudioTrackIdx, compatStartSec]);
 
   const sharedVideoNode = (
     <video

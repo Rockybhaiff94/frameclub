@@ -197,4 +197,27 @@ export interface DiscordCustomEmoji {
   url: string;
 }
 
+export interface ProbedAudioTrack {
+  index: number;
+  streamIndex: number;
+  codec: string;
+  sampleRate: number;
+  channels: number;
+  channelLayout: string;
+  language: string | null;
+  title: string | null;
+  label: string;
+  browserSupported: boolean;
+}
+
+export interface MovieMediaInfo {
+  movieId: number;
+  container: string;
+  videoCodec: string | null;
+  width: number | null;
+  height: number | null;
+  audioTracks: ProbedAudioTrack[];
+  needsAudioTranscode: boolean;
+}
+
 export type NavSection = 'home' | 'discover' | 'live' | 'library' | 'watchlist' | 'profile';

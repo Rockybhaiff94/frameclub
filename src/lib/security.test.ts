@@ -25,7 +25,7 @@ import {
   verifyStreamTicket,
 } from './security';
 import { buildDriveSetupComponentsV2, IS_COMPONENTS_V2 } from '../server/discordBot';
-import { capByteRangeHeader } from '../server/driveProxy';
+import { capByteRangeHeader, parseFfmpegProbeOutput } from '../server/driveProxy';
 import { fallbackStore } from '../server/fallbackStore';
 import { runWeeklyCleanup } from '../server/cleanupJob';
 import {
@@ -960,4 +960,34 @@ test('audioPrefs clampVolume and getVolumeIconTier cover 0%, low, medium, and hi
   assert.equal(getVolumeIconTier(0.25, false), 'low');
   assert.equal(getVolumeIconTier(0.5, false), 'medium');
   assert.equal(getVolumeIconTier(1, false), 'high');
+});
+
+test('parseFfmpegProbeOutput extracts MKV HIN EAC-3 5.1 and ENG AAC Stereo streams cleanly', () => {
+  const sampleStderr = `
+Input #0, matroska,webm, from 'https://www.googleapis.com/drive/v3/files/1hV39?alt=media':
+  Duration: 01:57:57.46, start: 0.000000, bitrate: 3713 kb/s
+  Stream #0:0: Video: h264 (High), yuv420p(progressive), 1920x808, 24 fps
+  Stream #0:1(hin): Audio: eac3, 48000 Hz, 5.1(side), fltp, 224 kb/s (default)
+    Metadata:
+      title           : Hindi [DDP 5.1 224Kbps]
+  Stream #0:2(eng): Audio: aac (LC), 48000 Hz, stereo, fltp
+    Metadata:
+      title           : English [AAC 2.0]
+`;
+  const parsed = parseFfmpegProbeOutput(sampleStderr);
+  assert.equal(parsed.container, 'matroska,webm');
+  assert.equal(parsed.videoCodec, 'h264');
+  assert.equal(parsed.width, 1920);
+  assert.equal(parsed.height, 808);
+  assert.equal(parsed.audioTracks.length, 2);
+  assert.equal(parsed.audioTracks[0].language, 'hin');
+  assert.equal(parsed.audioTracks[0].codec, 'eac3');
+  assert.equal(parsed.audioTracks[0].channels, 6);
+  assert.equal(parsed.audioTracks[0].browserSupported, false);
+  assert.match(parsed.audioTracks[0].label, /Hindi/i);
+  assert.equal(parsed.audioTracks[1].language, 'eng');
+  assert.equal(parsed.audioTracks[1].codec, 'aac');
+  assert.equal(parsed.audioTracks[1].channels, 2);
+  assert.equal(parsed.audioTracks[1].browserSupported, true);
+  assert.match(parsed.audioTracks[1].label, /English/i);
 });

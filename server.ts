@@ -117,13 +117,16 @@ import {
   cancelStreamsForMovie,
   cancelStreamsForRoom,
   fetchGoogleDriveFileMeta,
+  getCachedMediaProbe,
   listGoogleDriveVideos,
+  probeMediaStreams,
   proxyGoogleDriveStream,
   proxyRemoteImage,
   proxyRemoteVideoStream,
   resolveFfmpegBinary,
   streamLocalMediaFile,
   streamTranscodedAacStream,
+  type TranscodeSource,
 } from './src/server/driveProxy.ts';
 import {
   buildRoomDetail,
@@ -3545,6 +3548,126 @@ export async function createApp() {
     }
   });
 
+  // Inspect real audio/video streams (container, codecs, and selectable language tracks) with caching
+  app.get('/api/movies/:id/media-info', optionalAuth, async (req: AuthedRequest, res) => {
+    try {
+      const movieId = Number.parseInt(String(req.params.id), 10);
+      const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
+      const verified = ticket ? verifyStreamTicket(ticket, movieId) : null;
+      if (!Number.isFinite(movieId) || (!verified && !req.authUser)) {
+        res.status(401).json({ error: 'Authentication or stream ticket required.' });
+        return;
+      }
+
+      if (!resolveFfmpegBinary()) {
+        const backendOrigin = (
+          process.env.BACKEND_PUBLIC_URL || 'https://frameclub-backend.onrender.com'
+        ).replace(/\/+$/, '');
+        if (backendOrigin && req.headers['x-fc-transcode-hop'] !== '1') {
+          try {
+            const upstream = await fetch(
+              `${backendOrigin}/api/movies/${movieId}/media-info${ticket ? `?ticket=${encodeURIComponent(ticket)}` : ''}`,
+              {
+                headers: {
+                  'x-fc-transcode-hop': '1',
+                  ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {}),
+                },
+              }
+            );
+            if (upstream.ok) {
+              const json = await upstream.json();
+              res.json(json);
+              return;
+            }
+          } catch {
+            // Fall through to metadata fallback below
+          }
+        }
+      }
+
+      let probeSource: TranscodeSource | null = null;
+      let cacheKey = `movie:${movieId}`;
+
+      const memMovie = fallbackStore.movies.get(movieId);
+      if (memMovie?.sourceType === 'drive' && memMovie.driveFileRecordId) {
+        const dFile = fallbackStore.driveFiles.get(memMovie.driveFileRecordId);
+        if (dFile) {
+          const resolved = await resolveValidDriveAccessToken(dFile.ownerUserId, dFile.googleAccountId);
+          if (resolved) {
+            probeSource = { type: 'drive', driveFileId: dFile.driveFileId, accessToken: resolved.accessToken };
+            cacheKey = `drive:${dFile.driveFileId}`;
+          }
+        }
+      } else if (!memMovie && verified?.driveFileId && verified?.ownerUid) {
+        if (!fallbackStore.usersByUid.get(verified.ownerUid)) {
+          await hydrateUserFromSupabase(verified.ownerUid);
+        }
+        const owner = fallbackStore.usersByUid.get(verified.ownerUid);
+        if (owner) {
+          const resolved = await resolveValidDriveAccessToken(owner.id, null);
+          if (resolved) {
+            probeSource = { type: 'drive', driveFileId: verified.driveFileId, accessToken: resolved.accessToken };
+            cacheKey = `drive:${verified.driveFileId}`;
+          }
+        }
+      } else if (memMovie) {
+        const remote =
+          fallbackStore.customStreamUrls.get(memMovie.id) ?? OPEN_CINEMA_STREAM_MAP.get(memMovie.slug);
+        if (remote) {
+          probeSource = { type: 'remote', url: remote.url };
+          cacheKey = `remote:${remote.url}`;
+        }
+      }
+
+      if (!probeSource && !isUsingFallbackStore()) {
+        const [dbMovie] = await db.select().from(movies).where(eq(movies.id, movieId)).limit(1);
+        if (dbMovie?.sourceType === 'drive' && dbMovie.driveFileRecordId) {
+          const [dFile] = await db
+            .select()
+            .from(driveFiles)
+            .where(eq(driveFiles.id, dbMovie.driveFileRecordId))
+            .limit(1);
+          if (dFile) {
+            const resolved = await resolveValidDriveAccessToken(dFile.ownerUserId, dFile.googleAccountId);
+            if (resolved) {
+              probeSource = { type: 'drive', driveFileId: dFile.driveFileId, accessToken: resolved.accessToken };
+              cacheKey = `drive:${dFile.driveFileId}`;
+            }
+          }
+        }
+      }
+
+      const summary = probeSource ? await probeMediaStreams(probeSource, cacheKey) : null;
+      if (!summary) {
+        res.json({
+          movieId,
+          container: 'unknown',
+          videoCodec: null,
+          width: null,
+          height: null,
+          audioTracks: [],
+          needsAudioTranscode: false,
+        });
+        return;
+      }
+
+      res.json({
+        movieId,
+        container: summary.container,
+        videoCodec: summary.videoCodec,
+        width: summary.width,
+        height: summary.height,
+        audioTracks: summary.audioTracks,
+        needsAudioTranscode:
+          summary.audioTracks.some((t) => !t.browserSupported) ||
+          /matroska|avi/i.test(summary.container),
+      });
+    } catch (error) {
+      console.error('Media info probe failed:', error);
+      res.status(500).json({ error: 'Unable to inspect movie streams.' });
+    }
+  });
+
   // Secure HTTP Range video stream endpoint (Google Drive proxy OR Open Cinema / direct video stream)
   app.get('/api/movies/:id/stream', async (req, res) => {
     try {
@@ -3561,7 +3684,8 @@ export async function createApp() {
         return;
       }
 
-      const wantAudioCompat = req.query.audioCompat === 'aac';
+      const audioTrackIdx = Math.max(0, Number.parseInt(String(req.query.audioTrack ?? '0'), 10) || 0);
+      const wantAudioCompat = req.query.audioCompat === 'aac' || audioTrackIdx > 0;
       const compatStartSec = Math.max(0, Number.parseFloat(String(req.query.start ?? '0')) || 0);
 
       const proxyToTranscodeBackendIfNeeded = async (): Promise<boolean> => {
@@ -3571,7 +3695,7 @@ export async function createApp() {
         ).replace(/\/+$/, '');
         if (!backendOrigin || req.headers['x-fc-transcode-hop'] === '1') return false;
         try {
-          const targetUrl = `${backendOrigin}/api/movies/${movieId}/stream?ticket=${encodeURIComponent(ticket)}&audioCompat=aac&start=${compatStartSec}`;
+          const targetUrl = `${backendOrigin}/api/movies/${movieId}/stream?ticket=${encodeURIComponent(ticket)}&audioCompat=aac&audioTrack=${audioTrackIdx}&start=${compatStartSec}`;
           const upstream = await fetch(targetUrl, {
             headers: { 'x-fc-transcode-hop': '1' },
           });
@@ -3602,7 +3726,7 @@ export async function createApp() {
               res,
               { type: 'remote', url: remote.url },
               compatStartSec,
-              { movieId: id, roomId: verified.roomId }
+              { movieId: id, roomId: verified.roomId, audioTrackIndex: audioTrackIdx }
             )
           ) {
             return;
@@ -3614,7 +3738,7 @@ export async function createApp() {
               res,
               { type: 'local', filePath: localPath },
               compatStartSec,
-              { movieId: id, roomId: verified.roomId }
+              { movieId: id, roomId: verified.roomId, audioTrackIndex: audioTrackIdx }
             )
           ) {
             return;
@@ -3655,17 +3779,33 @@ export async function createApp() {
           });
           return;
         }
-        if (
-          wantAudioCompat &&
-          streamTranscodedAacStream(
-            req,
-            res,
-            { type: 'drive', driveFileId, accessToken: resolved.accessToken },
-            compatStartSec,
-            { movieId, roomId: verified.roomId }
-          )
-        ) {
-          return;
+        if (wantAudioCompat) {
+          const cachedProbe =
+            getCachedMediaProbe(`drive:${driveFileId}`) ??
+            (await probeMediaStreams(
+              { type: 'drive', driveFileId, accessToken: resolved.accessToken },
+              `drive:${driveFileId}`
+            ));
+          const chosenTrack = cachedProbe?.audioTracks[audioTrackIdx];
+          const copyAudioIfCompatible = Boolean(
+            chosenTrack && chosenTrack.codec === 'aac' && chosenTrack.channels <= 2
+          );
+          if (
+            streamTranscodedAacStream(
+              req,
+              res,
+              { type: 'drive', driveFileId, accessToken: resolved.accessToken },
+              compatStartSec,
+              {
+                movieId,
+                roomId: verified.roomId,
+                audioTrackIndex: audioTrackIdx,
+                copyAudioIfCompatible,
+              }
+            )
+          ) {
+            return;
+          }
         }
         await proxyGoogleDriveStream(req, res, resolved.accessToken, driveFileId, mimeType, {
           movieId,
@@ -3801,7 +3941,11 @@ export async function createApp() {
                 res,
                 { type: 'drive', driveFileId: dFile.driveFileId, accessToken: fallbackToken },
                 compatStartSec,
-                { movieId: movie.id, roomId: verified.roomId }
+                {
+                  movieId: movie.id,
+                  roomId: verified.roomId,
+                  audioTrackIndex: audioTrackIdx,
+                }
               ))
           ) {
             return;

@@ -542,11 +542,15 @@ export function streamLocalMediaFile(
   attachTracking(stream);
 }
 
-const moduleRequire = createRequire(import.meta.url);
+const moduleRequire =
+  typeof import.meta !== 'undefined' && typeof import.meta.url === 'string'
+    ? createRequire(import.meta.url)
+    : null;
 
 export function resolveFfmpegBinary(): string | null {
   const envPath = process.env.FFMPEG_PATH?.trim();
   if (envPath && fs.existsSync(envPath)) return envPath;
+  if (!moduleRequire) return null;
   try {
     const staticPath = moduleRequire('ffmpeg-static') as string | null;
     if (typeof staticPath === 'string' && staticPath && fs.existsSync(staticPath)) {
@@ -563,16 +567,277 @@ export type TranscodeSource =
   | { type: 'remote'; url: string }
   | { type: 'local'; filePath: string };
 
+export interface ProbedAudioTrackInfo {
+  index: number;
+  streamIndex: number;
+  codec: string;
+  sampleRate: number;
+  channels: number;
+  channelLayout: string;
+  language: string | null;
+  title: string | null;
+  label: string;
+  browserSupported: boolean;
+}
+
+export interface MediaProbeSummary {
+  container: string;
+  videoCodec: string | null;
+  width: number | null;
+  height: number | null;
+  audioTracks: ProbedAudioTrackInfo[];
+  probedAt: number;
+}
+
+const BROWSER_NATIVE_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
+
+const ISO639_LABELS: Record<string, string> = {
+  hin: 'Hindi',
+  hi: 'Hindi',
+  eng: 'English',
+  en: 'English',
+  jpn: 'Japanese',
+  ja: 'Japanese',
+  spa: 'Spanish',
+  es: 'Spanish',
+  fra: 'French',
+  fre: 'French',
+  fr: 'French',
+  kor: 'Korean',
+  ko: 'Korean',
+  tam: 'Tamil',
+  ta: 'Tamil',
+  tel: 'Telugu',
+  te: 'Telugu',
+};
+
+export function formatProbedAudioLabel(
+  audioIdx: number,
+  codec: string,
+  channels: number,
+  language: string | null,
+  title: string | null
+): string {
+  const langName = language ? ISO639_LABELS[language.toLowerCase()] || language.toUpperCase() : null;
+  const cleanTitle = title?.trim() || null;
+  const baseName =
+    langName && cleanTitle && !cleanTitle.toLowerCase().startsWith(langName.toLowerCase())
+      ? `${langName} — ${cleanTitle}`
+      : cleanTitle || langName || `Audio Track ${audioIdx + 1}`;
+  const chTag = channels >= 6 ? '5.1' : channels === 2 ? 'Stereo' : channels === 1 ? 'Mono' : `${channels}ch`;
+  return `${baseName} (${codec.toUpperCase()} ${chTag})`;
+}
+
 /**
- * Remuxes video (`-c:v copy`) and transcodes incompatible audio (e.g. AC-3 / E-AC-3 / DTS / FLAC)
+ * Parses FFmpeg stderr stream discovery output (`Input #0, ...`) into structured
+ * video and multi-language audio metadata (including track indices and titles).
+ */
+export function parseFfmpegProbeOutput(output: string): MediaProbeSummary {
+  const containerMatch = /Input #0,\s*([^,\r\n]+(?:,[^,\r\n]+)?)\s*,\s*from/i.exec(output);
+  const container = containerMatch ? containerMatch[1].trim() : 'unknown';
+
+  let videoCodec: string | null = null;
+  let width: number | null = null;
+  let height: number | null = null;
+  const audioTracks: ProbedAudioTrackInfo[] = [];
+
+  const lines = output.split(/\r?\n/);
+  let currentAudio: ProbedAudioTrackInfo | null = null;
+  let inAudioMetadata = false;
+
+  for (const rawLine of lines) {
+    const streamMatch = /^\s*Stream #0:(\d+)(?:\(([^)]+)\))?(?:\[[^\]]+\])?:\s*(Video|Audio):\s*(.+)$/i.exec(
+      rawLine
+    );
+    if (streamMatch) {
+      inAudioMetadata = false;
+      currentAudio = null;
+      const streamIndex = Number.parseInt(streamMatch[1], 10);
+      const langRaw = streamMatch[2]?.trim() || null;
+      const language = langRaw && langRaw.toLowerCase() !== 'und' ? langRaw.toLowerCase() : null;
+      const kind = streamMatch[3].toLowerCase();
+      const desc = streamMatch[4];
+
+      if (kind === 'video' && !videoCodec) {
+        const vCodecMatch = /^([a-zA-Z0-9_]+)/.exec(desc.trim());
+        videoCodec = vCodecMatch ? vCodecMatch[1].toLowerCase() : null;
+        const dimMatch = /\b(\d{3,5})x(\d{3,5})\b/.exec(desc);
+        if (dimMatch) {
+          width = Number.parseInt(dimMatch[1], 10);
+          height = Number.parseInt(dimMatch[2], 10);
+        }
+      } else if (kind === 'audio') {
+        const parts = desc.split(',').map((p) => p.trim());
+        const codecMatch = /^([a-zA-Z0-9_]+)/.exec(parts[0] || '');
+        const codec = codecMatch ? codecMatch[1].toLowerCase() : 'unknown';
+        const srMatch = /(\d+)\s*Hz/i.exec(desc);
+        const sampleRate = srMatch ? Number.parseInt(srMatch[1], 10) : 48000;
+        const chPart = parts[2] || '';
+        const channels = /\b(5\.1|6 channels)\b/i.test(chPart)
+          ? 6
+          : /\b7\.1\b/i.test(chPart)
+            ? 8
+            : /\bmono\b/i.test(chPart)
+              ? 1
+              : /\bstereo\b/i.test(chPart)
+                ? 2
+                : 2;
+        const channelLayout = chPart || (channels === 6 ? '5.1' : channels === 1 ? 'mono' : 'stereo');
+        const idx = audioTracks.length;
+        const track: ProbedAudioTrackInfo = {
+          index: idx,
+          streamIndex,
+          codec,
+          sampleRate,
+          channels,
+          channelLayout,
+          language,
+          title: null,
+          label: formatProbedAudioLabel(idx, codec, channels, language, null),
+          browserSupported: BROWSER_NATIVE_AUDIO_CODECS.has(codec) && channels <= 2,
+        };
+        audioTracks.push(track);
+        currentAudio = track;
+      }
+      continue;
+    }
+
+    if (currentAudio) {
+      if (/^\s*Metadata:/i.test(rawLine)) {
+        inAudioMetadata = true;
+        continue;
+      }
+      if (inAudioMetadata) {
+        const metaMatch = /^\s+([a-zA-Z0-9_-]+)\s*:\s*(.+)$/.exec(rawLine);
+        if (metaMatch) {
+          const key = metaMatch[1].toLowerCase();
+          const val = metaMatch[2].trim();
+          if (key === 'title' && val) {
+            currentAudio.title = val;
+            currentAudio.label = formatProbedAudioLabel(
+              currentAudio.index,
+              currentAudio.codec,
+              currentAudio.channels,
+              currentAudio.language,
+              val
+            );
+          } else if (key === 'language' && val && val.toLowerCase() !== 'und' && !currentAudio.language) {
+            currentAudio.language = val.toLowerCase();
+            currentAudio.label = formatProbedAudioLabel(
+              currentAudio.index,
+              currentAudio.codec,
+              currentAudio.channels,
+              currentAudio.language,
+              currentAudio.title
+            );
+          }
+        } else {
+          inAudioMetadata = false;
+        }
+      }
+    }
+  }
+
+  return {
+    container,
+    videoCodec,
+    width,
+    height,
+    audioTracks,
+    probedAt: Date.now(),
+  };
+}
+
+const mediaProbeCache = new Map<string, MediaProbeSummary>();
+
+export function getCachedMediaProbe(cacheKey: string): MediaProbeSummary | null {
+  const cached = mediaProbeCache.get(cacheKey);
+  if (!cached) return null;
+  if (Date.now() - cached.probedAt > 15 * 60 * 1000) {
+    mediaProbeCache.delete(cacheKey);
+    return null;
+  }
+  return cached;
+}
+
+export async function probeMediaStreams(
+  source: TranscodeSource,
+  cacheKey: string
+): Promise<MediaProbeSummary | null> {
+  const existing = getCachedMediaProbe(cacheKey);
+  if (existing) return existing;
+
+  const ffmpegBin = resolveFfmpegBinary();
+  if (!ffmpegBin) return null;
+
+  const args: string[] = ['-hide_banner'];
+  if (source.type === 'drive') {
+    args.push('-headers', `Authorization: Bearer ${source.accessToken}\r\n`);
+  }
+  const inputTarget =
+    source.type === 'drive'
+      ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(source.driveFileId)}?alt=media&supportsAllDrives=true`
+      : source.type === 'remote'
+        ? source.url
+        : source.filePath;
+  args.push('-i', inputTarget);
+
+  const probeText = await new Promise<string>((resolve) => {
+    const proc = spawn(ffmpegBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      resolve(stderr);
+    }, 15_000);
+
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      if (stderr.includes('At least one output file must be specified') || stderr.length > 32_768) {
+        clearTimeout(timer);
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // Ignore
+        }
+        resolve(stderr);
+      }
+    });
+    proc.on('close', () => {
+      clearTimeout(timer);
+      resolve(stderr);
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      resolve(stderr);
+    });
+  });
+
+  if (!probeText || !/Input #0,/i.test(probeText)) return null;
+  const summary = parseFfmpegProbeOutput(probeText);
+  mediaProbeCache.set(cacheKey, summary);
+  return summary;
+}
+
+/**
+ * Remuxes video (`-c:v copy`) and converts incompatible audio (e.g. AC-3 / E-AC-3 / DTS / FLAC)
  * into browser-compatible stereo AAC inside fragmented MP4 (`video/mp4`) for Website & Discord Activity.
+ * Preserves selectable multi-language audio tracks via `audioTrackIndex`.
  */
 export function streamTranscodedAacStream(
   req: Request,
   res: Response,
   source: TranscodeSource,
   startSec = 0,
-  context?: { movieId: number; roomId?: number }
+  context?: {
+    movieId: number;
+    roomId?: number;
+    audioTrackIndex?: number;
+    copyAudioIfCompatible?: boolean;
+  }
 ): boolean {
   const ffmpegBin = resolveFfmpegBinary();
   if (!ffmpegBin) return false;
@@ -582,7 +847,8 @@ export function streamTranscodedAacStream(
     return true;
   }
 
-  const args: string[] = ['-hide_banner', '-loglevel', 'error'];
+  const audioTrackIdx = Math.max(0, Math.floor(context?.audioTrackIndex ?? 0));
+  const args: string[] = ['-hide_banner', '-loglevel', 'warning'];
   if (source.type === 'drive') {
     args.push('-headers', `Authorization: Bearer ${source.accessToken}\r\n`);
   }
@@ -603,15 +869,12 @@ export function streamTranscodedAacStream(
     '-map',
     '0:v:0',
     '-map',
-    '0:a:0?',
+    `0:a:${audioTrackIdx}?`,
     '-c:v',
     'copy',
-    '-c:a',
-    'aac',
-    '-ac',
-    '2',
-    '-b:a',
-    '192k',
+    ...(context?.copyAudioIfCompatible
+      ? ['-c:a', 'copy']
+      : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']),
     '-movflags',
     'frag_keyframe+empty_moov+default_base_moof',
     '-f',
@@ -631,6 +894,19 @@ export function streamTranscodedAacStream(
 
   const proc = spawn(ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   const streamId = `ff-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  let errSnippet = '';
+  proc.stderr.on('data', (chunk) => {
+    if (errSnippet.length < 400) {
+      errSnippet += chunk.toString();
+    }
+  });
+  proc.on('close', (code) => {
+    if (code && code !== 0 && !res.writableEnded && errSnippet.trim()) {
+      console.error(
+        `FFmpeg transcode warning/error (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} code=${code}): ${errSnippet.trim().slice(0, 240)}`
+      );
+    }
+  });
 
   const cleanup = () => {
     activeStreams.delete(streamId);

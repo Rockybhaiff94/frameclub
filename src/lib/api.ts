@@ -6,6 +6,7 @@ import type {
   MovieCommentItem,
   MovieDetailsResponse,
   MovieItem,
+  MovieMediaInfo,
   PlaybackSnapshot,
   RoomParticipantInfo,
   UserProfile,
@@ -574,5 +575,10 @@ export const api = {
     return apiFetch<{ emojis: DiscordCustomEmoji[]; source: string; guildId: string | null }>(
       `/api/discord/emojis${query}`
     );
+  },
+
+  getMovieMediaInfo(movieId: number, ticket?: string) {
+    const qs = ticket ? `?ticket=${encodeURIComponent(ticket)}` : '';
+    return apiFetch<MovieMediaInfo>(`/api/movies/${movieId}/media-info${qs}`);
   },
 };
