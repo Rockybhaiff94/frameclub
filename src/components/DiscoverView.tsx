@@ -113,15 +113,14 @@ export function DiscoverView({
   }, [currentUser.id, genreFilter, movies, query, tab]);
 
   return (
-    <div className="mx-auto max-w-[1440px] space-y-6 px-4 py-8 sm:px-6 lg:px-8">
-      <div className="flex flex-col justify-between gap-4 border-b-2 border-[#1C1917] pb-6 md:flex-row md:items-end">
+    <div className="mx-auto max-w-[1280px] space-y-5 px-3 py-5 sm:px-5 lg:px-6">
+      <div className="flex flex-col justify-between gap-3 border-b-2 border-[#1C1917] pb-5 md:flex-row md:items-end">
         <div>
-          <h1 className="font-display text-3xl font-extrabold tracking-tight text-[#1C1917] sm:text-4xl">
+          <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#1C1917] sm:text-3xl">
             {title}
           </h1>
-          <p className="mt-1.5 text-sm text-[#57534E]">
-            Explore community-published cinema and authorized Google Drive films ready for synced
-            watch parties.
+          <p className="mt-1 text-xs text-[#57534E] sm:text-sm">
+            Explore open cinema, user-shared streams, and Google Drive films ready for synced watch parties.
           </p>
         </div>
 

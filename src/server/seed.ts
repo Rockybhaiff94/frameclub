@@ -1,13 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import {
-  chatMessages,
-  movies,
-  playbackStates,
-  roomParticipants,
-  users,
-  watchRooms,
-} from '../db/schema.ts';
+import { movies, users } from '../db/schema.ts';
 import {
   isDbConnectionError,
   isUsingFallbackStore,
@@ -17,98 +10,123 @@ import {
 let seeded = false;
 let seedingPromise: Promise<void> | null = null;
 
-export const SEED_MOVIES = [
+function proxyImg(url: string): string {
+  return `/api/media/image?url=${encodeURIComponent(url)}`;
+}
+
+export interface SeedMovieDef {
+  slug: string;
+  title: string;
+  description: string;
+  genre: string;
+  releaseYear: number;
+  durationSec: number;
+  posterUrl: string;
+  backdropUrl: string;
+  streamUrl: string;
+  mimeType: string;
+  viewsCount: number;
+  likesCount: number;
+  isFeatured: boolean;
+  publisherName: string;
+}
+
+export const SEED_MOVIES: SeedMovieDef[] = [
   {
-    slug: 'harbor-after-rain',
-    title: 'Harbor After Rain',
+    slug: 'big-buck-bunny',
+    title: 'Big Buck Bunny',
     description:
-      'On the final ferry crossing across Tokyo Bay, a nocturnal sound recordist and a shipboard cartographer trace a forgotten maritime frequency through rain-drenched piers.',
-    genre: 'Neo-Noir',
-    releaseYear: 2026,
-    durationSec: 48,
-    posterUrl: '/src/assets/images/paper_harbor_rain_1795884510085.jpg',
-    backdropUrl: '/src/assets/images/paper_harbor_rain_1795884510085.jpg',
-    viewsCount: 1842,
-    likesCount: 418,
+      'A gentle giant rabbit living in an idyllic forest meadow deals with three mischievous rodents in the Blender Foundation open-source animated comedy.',
+    genre: 'Animation',
+    releaseYear: 2008,
+    durationSec: 596,
+    posterUrl: proxyImg('https://peach.blender.org/wp-content/uploads/title_anouncement.jpg?x11217'),
+    backdropUrl: proxyImg('https://peach.blender.org/wp-content/uploads/title_anouncement.jpg?x11217'),
+    streamUrl:
+      'https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4',
+    mimeType: 'video/mp4',
+    viewsCount: 0,
+    likesCount: 0,
     isFeatured: true,
-    publisherName: 'Kurokawa Cinema Collective',
+    publisherName: 'Blender Foundation',
   },
   {
-    slug: 'orbital-drift',
-    title: 'Orbital Drift',
+    slug: 'sintel',
+    title: 'Sintel',
     description:
-      'Stationed alone aboard an aging Lagrange observatory, an atmospheric physicist receives a delayed optical transmission from an amber moon that shifts her mission forever.',
+      'A lonely young woman travels across harsh wastelands in search of a baby dragon she once befriended in Blender Studio’s fantasy short film.',
+    genre: 'Fantasy',
+    releaseYear: 2010,
+    durationSec: 888,
+    posterUrl: proxyImg('https://archive.org/download/Sintel/Poster.jpg'),
+    backdropUrl: proxyImg('https://archive.org/download/Sintel/Poster.jpg'),
+    streamUrl: 'https://archive.org/download/Sintel/sintel-2048-stereo_512kb.mp4',
+    mimeType: 'video/mp4',
+    viewsCount: 0,
+    likesCount: 0,
+    isFeatured: true,
+    publisherName: 'Blender Foundation',
+  },
+  {
+    slug: 'elephants-dream',
+    title: 'Elephants Dream',
+    description:
+      'Two companions, Proog and Emo, navigate an ever-shifting surreal mechanical labyrinth in the world’s first open-source animated short.',
     genre: 'Sci-Fi',
-    releaseYear: 2026,
-    durationSec: 48,
-    posterUrl: '/src/assets/images/paper_orbital_drift_1795884510951.jpg',
-    backdropUrl: '/src/assets/images/paper_orbital_drift_1795884510951.jpg',
-    viewsCount: 2410,
-    likesCount: 612,
+    releaseYear: 2006,
+    durationSec: 654,
+    posterUrl: proxyImg(
+      'https://upload.wikimedia.org/wikipedia/commons/thumb/9/90/Elephants_Dream_s1_proog.jpg/1280px-Elephants_Dream_s1_proog.jpg'
+    ),
+    backdropUrl: proxyImg(
+      'https://upload.wikimedia.org/wikipedia/commons/thumb/9/90/Elephants_Dream_s1_proog.jpg/1280px-Elephants_Dream_s1_proog.jpg'
+    ),
+    streamUrl: 'https://archive.org/download/ElephantsDream/ed_1024_512kb.mp4',
+    mimeType: 'video/mp4',
+    viewsCount: 0,
+    likesCount: 0,
     isFeatured: false,
-    publisherName: 'Meridian Film Lab',
+    publisherName: 'Orange Open Movie Project',
   },
   {
-    slug: 'sleeper-car-nine',
-    title: 'Sleeper Car Nine',
+    slug: 'tears-of-steel',
+    title: 'Tears of Steel',
     description:
-      'Snowed in along an Alpine mountain pass, three strangers sharing an overnight locomotive compartment uncover a decades-old manuscript tucked beneath a brass lamp.',
-    genre: 'Mystery',
-    releaseYear: 2025,
-    durationSec: 48,
-    posterUrl: '/src/assets/images/paper_sleeper_car_1795884512624.jpg',
-    backdropUrl: '/src/assets/images/paper_sleeper_car_1795884512624.jpg',
-    viewsCount: 1520,
-    likesCount: 389,
+      'In a futuristic Amsterdam overrun by robots, a small band of scientists and soldiers race to rewrite a pivotal moment in human history.',
+    genre: 'Sci-Fi',
+    releaseYear: 2012,
+    durationSec: 734,
+    posterUrl: proxyImg('https://archive.org/services/img/TearsOfSteel'),
+    backdropUrl: proxyImg('https://archive.org/services/img/TearsOfSteel'),
+    streamUrl: 'https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov',
+    mimeType: 'video/quicktime',
+    viewsCount: 0,
+    likesCount: 0,
     isFeatured: false,
-    publisherName: 'Atelier Nord',
+    publisherName: 'Blender Foundation',
   },
   {
-    slug: 'velvet-echo',
-    title: 'Velvet Echo',
+    slug: 'popeye-for-president',
+    title: 'Popeye for President',
     description:
-      'Filmed in a single nocturnal take inside a subterranean jazz cellar, a retiring tenor saxophonist records one final improvisation with the ensemble that raised him.',
-    genre: 'Music',
-    releaseYear: 2025,
-    durationSec: 48,
-    posterUrl: '/src/assets/images/paper_velvet_echo_1795884514807.jpg',
-    backdropUrl: '/src/assets/images/paper_velvet_echo_1795884514807.jpg',
-    viewsCount: 1194,
-    likesCount: 475,
+      'Popeye and Bluto campaign head-to-head for the presidency while trying to win Olive Oyl’s deciding vote in this 1956 public-domain classic.',
+    genre: 'Classic',
+    releaseYear: 1956,
+    durationSec: 370,
+    posterUrl: proxyImg('https://archive.org/services/img/Popeye_forPresident'),
+    backdropUrl: proxyImg('https://archive.org/services/img/Popeye_forPresident'),
+    streamUrl: 'https://archive.org/download/Popeye_forPresident/Popeye_forPresident_512kb.mp4',
+    mimeType: 'video/mp4',
+    viewsCount: 0,
+    likesCount: 0,
     isFeatured: false,
-    publisherName: 'Blue Note Archive',
-  },
-  {
-    slug: 'salt-horizon',
-    title: 'Salt Horizon',
-    description:
-      'A seafaring documentary following a six-person timber research schooner charting winter swells and bioluminescent currents across the North Atlantic shelf.',
-    genre: 'Documentary',
-    releaseYear: 2026,
-    durationSec: 48,
-    posterUrl: '/src/assets/images/paper_salt_horizon_1795884514800.jpg',
-    backdropUrl: '/src/assets/images/paper_salt_horizon_1795884514800.jpg',
-    viewsCount: 980,
-    likesCount: 264,
-    isFeatured: false,
-    publisherName: 'Faroe Field Works',
-  },
-  {
-    slug: 'the-glass-conservatory',
-    title: 'The Glass Conservatory',
-    description:
-      'After twilight closes a brutalist botanical archive, a visiting archivist discovers that the sodium-lit canopy conceals a secret acoustic chamber built in 1974.',
-    genre: 'Thriller',
-    releaseYear: 2026,
-    durationSec: 48,
-    posterUrl: '/src/assets/images/paper_glass_conservatory_1795884516177.jpg',
-    backdropUrl: '/src/assets/images/paper_glass_conservatory_1795884516177.jpg',
-    viewsCount: 1365,
-    likesCount: 341,
-    isFeatured: false,
-    publisherName: 'Monolith Pictures',
+    publisherName: 'Public Domain Archive',
   },
 ];
+
+export const OPEN_CINEMA_STREAM_MAP = new Map<string, { url: string; mimeType: string }>(
+  SEED_MOVIES.map((m) => [m.slug, { url: m.streamUrl, mimeType: m.mimeType }])
+);
 
 export async function ensureSeedData(): Promise<void> {
   if (seeded || isUsingFallbackStore()) return;
@@ -118,74 +136,6 @@ export async function ensureSeedData(): Promise<void> {
     try {
       const existing = await db.select({ id: movies.id }).from(movies).limit(1);
       if (existing.length > 0) {
-        // Keep seeded Open Cinema films synced to the latest paper-illustrated artwork
-        for (const item of SEED_MOVIES) {
-          await db
-            .update(movies)
-            .set({ posterUrl: item.posterUrl, backdropUrl: item.backdropUrl })
-            .where(eq(movies.slug, item.slug));
-        }
-
-        // Ensure third live public screening (WP-VELVET) exists for richer Live View
-        const [velvetRoom] = await db
-          .select({ id: watchRooms.id })
-          .from(watchRooms)
-          .where(eq(watchRooms.code, 'WP-VELVET'))
-          .limit(1);
-
-        if (!velvetRoom) {
-          const [curatorRow] = await db
-            .select()
-            .from(users)
-            .where(eq(users.uid, 'system:open-cinema-curator'))
-            .limit(1);
-          const [velvetMovie] = await db
-            .select()
-            .from(movies)
-            .where(eq(movies.slug, 'velvet-echo'))
-            .limit(1);
-          if (curatorRow && velvetMovie) {
-            const [room3] = await db
-              .insert(watchRooms)
-              .values({
-                code: 'WP-VELVET',
-                name: 'Midnight Jazz Cellar Live',
-                movieId: velvetMovie.id,
-                hostUserId: curatorRow.id,
-                visibility: 'public',
-                accessMode: 'open',
-                status: 'active',
-                allowMemberInvites: true,
-              })
-              .onConflictDoNothing({ target: watchRooms.code })
-              .returning();
-            if (room3) {
-              await db
-                .insert(roomParticipants)
-                .values({
-                  roomId: room3.id,
-                  userId: curatorRow.id,
-                  displayName: curatorRow.displayName,
-                  role: 'host',
-                  status: 'joined',
-                })
-                .onConflictDoNothing();
-              await db
-                .insert(playbackStates)
-                .values({
-                  roomId: room3.id,
-                  movieId: velvetMovie.id,
-                  isPlaying: true,
-                  positionSec: 11.0,
-                  playbackRate: 1.0,
-                  lastSyncAt: new Date(),
-                  updatedByUserId: curatorRow.id,
-                })
-                .onConflictDoNothing();
-            }
-          }
-        }
-
         seeded = true;
         return;
       }
@@ -194,20 +144,19 @@ export async function ensureSeedData(): Promise<void> {
         .insert(users)
         .values({
           uid: 'system:open-cinema-curator',
-          username: 'watchparty_curator',
-          displayName: 'Cinema Host',
-          email: 'curator@watchparty.local',
+          username: 'open_cinema',
+          displayName: 'Open Cinema',
+          email: null,
           role: 'curator',
         })
         .onConflictDoUpdate({
           target: users.uid,
-          set: { displayName: 'Cinema Host' },
+          set: { displayName: 'Open Cinema' },
         })
         .returning();
 
-      const insertedMovies = [];
       for (const item of SEED_MOVIES) {
-        const [m] = await db
+        await db
           .insert(movies)
           .values({
             slug: item.slug,
@@ -223,114 +172,11 @@ export async function ensureSeedData(): Promise<void> {
             publisherName: item.publisherName,
             visibility: 'public',
             sharingConsentConfirmed: true,
-            viewsCount: item.viewsCount,
-            likesCount: item.likesCount,
+            viewsCount: 0,
+            likesCount: 0,
             isFeatured: item.isFeatured,
           })
-          .onConflictDoNothing({ target: movies.slug })
-          .returning();
-        if (m) insertedMovies.push(m);
-      }
-
-      const firstMovie =
-        insertedMovies[0] ??
-        (await db.select().from(movies).where(eq(movies.slug, 'harbor-after-rain')).limit(1))[0];
-      const secondMovie =
-        insertedMovies[1] ??
-        (await db.select().from(movies).where(eq(movies.slug, 'orbital-drift')).limit(1))[0];
-
-      if (firstMovie) {
-        const [room1] = await db
-          .insert(watchRooms)
-          .values({
-            code: 'WP-HARBOR',
-            name: 'Late Night Harbor Screening',
-            movieId: firstMovie.id,
-            hostUserId: curator.id,
-            visibility: 'public',
-            accessMode: 'open',
-            status: 'active',
-            allowMemberInvites: true,
-          })
-          .onConflictDoNothing({ target: watchRooms.code })
-          .returning();
-
-        if (room1) {
-          await db
-            .insert(roomParticipants)
-            .values({
-              roomId: room1.id,
-              userId: curator.id,
-              displayName: curator.displayName,
-              role: 'host',
-              status: 'joined',
-            })
-            .onConflictDoNothing();
-
-          await db
-            .insert(playbackStates)
-            .values({
-              roomId: room1.id,
-              movieId: firstMovie.id,
-              isPlaying: true,
-              positionSec: 16.5,
-              playbackRate: 1.0,
-              lastSyncAt: new Date(),
-              updatedByUserId: curator.id,
-            })
-            .onConflictDoNothing();
-
-          await db.insert(chatMessages).values({
-            roomId: room1.id,
-            userId: curator.id,
-            authorName: curator.displayName,
-            content: 'Welcome to the Harbor After Rain screening — jump in anytime, playback syncs automatically.',
-            messageType: 'system',
-          });
-        }
-      }
-
-      if (secondMovie) {
-        const [room2] = await db
-          .insert(watchRooms)
-          .values({
-            code: 'WP-ORBIT',
-            name: 'Orbital Drift 70mm Watch Party',
-            movieId: secondMovie.id,
-            hostUserId: curator.id,
-            visibility: 'public',
-            accessMode: 'open',
-            status: 'active',
-            allowMemberInvites: true,
-          })
-          .onConflictDoNothing({ target: watchRooms.code })
-          .returning();
-
-        if (room2) {
-          await db
-            .insert(roomParticipants)
-            .values({
-              roomId: room2.id,
-              userId: curator.id,
-              displayName: curator.displayName,
-              role: 'host',
-              status: 'joined',
-            })
-            .onConflictDoNothing();
-
-          await db
-            .insert(playbackStates)
-            .values({
-              roomId: room2.id,
-              movieId: secondMovie.id,
-              isPlaying: false,
-              positionSec: 22.0,
-              playbackRate: 1.0,
-              lastSyncAt: new Date(),
-              updatedByUserId: curator.id,
-            })
-            .onConflictDoNothing();
-        }
+          .onConflictDoNothing({ target: movies.slug });
       }
 
       seeded = true;

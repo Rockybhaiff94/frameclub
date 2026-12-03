@@ -28,15 +28,14 @@ export function LiveRoomsView({
   };
 
   return (
-    <div className="mx-auto max-w-[1440px] space-y-8 px-4 py-8 sm:px-6 lg:px-8">
-      <div className="flex flex-col justify-between gap-4 border-b-2 border-[#1C1917] pb-6 lg:flex-row lg:items-end">
+    <div className="mx-auto max-w-[1280px] space-y-6 px-3 py-5 sm:px-5 lg:px-6">
+      <div className="flex flex-col justify-between gap-4 border-b-2 border-[#1C1917] pb-5 lg:flex-row lg:items-end">
         <div>
-          <h1 className="font-display text-3xl font-extrabold tracking-tight text-[#1C1917] sm:text-4xl">
-            Live View — All Live Movies
+          <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#1C1917] sm:text-3xl">
+            Live View — Active Rooms
           </h1>
-          <p className="mt-1.5 text-sm text-[#57534E]">
-            Every active public screening is listed here in real time. Join any room mid-movie to
-            sync immediately to the live timestamp.
+          <p className="mt-1 text-xs text-[#57534E] sm:text-sm">
+            Active public watch parties appear here in real time. Join any room to sync playback.
           </p>
         </div>
 

@@ -125,135 +125,131 @@ export function HomeView({
   };
 
   return (
-    <div className="mx-auto max-w-[1440px] space-y-12 px-4 pt-5 pb-16 sm:px-6 lg:px-8">
-      {/* 1. Netflix-Style Multi-Slide Hero Carousel (No generic top banner) */}
+    <div className="mx-auto max-w-[1280px] space-y-8 px-3 pt-4 pb-10 sm:px-5 lg:px-6">
+      {/* 1. Epic Games-Style Hero Banner + Right-Side Selector List (Sized for Discord Iframe) */}
       {activeSlide && (
         <section
           aria-roledescription="carousel"
-          aria-label="Featured highest-rated movies and most popular live watch parties"
+          aria-label="Featured movies and active watch parties"
           onMouseEnter={() => setCarouselPaused(true)}
           onMouseLeave={() => setCarouselPaused(false)}
           onFocusCapture={() => setCarouselPaused(true)}
           onBlurCapture={() => setCarouselPaused(false)}
-          className="relative"
+          className="grid grid-cols-1 gap-3 md:grid-cols-12"
         >
-          {/* Main Illustrated Paper Stage */}
-          <div className="paper-panel relative overflow-hidden rounded-2xl bg-[#1C1917]">
-            <div className="relative min-h-[450px] w-full sm:min-h-[500px] lg:min-h-[540px]">
-              {/* Stacked Crossfading & Sliding Images */}
+          {/* Left: Compact Main Featured Banner */}
+          <div className="paper-panel relative overflow-hidden rounded-2xl bg-[#1C1917] md:col-span-8 lg:col-span-9">
+            <div className="relative h-[270px] w-full sm:h-[310px] lg:h-[350px]">
+              {/* Crossfading Banner Images — fixed size, no zoom enlargement */}
               {slides.map((slide, idx) => {
                 const isCurrent = idx === safeIdx;
                 return (
                   <div
                     key={slide.id}
                     aria-hidden={!isCurrent}
-                    className={`absolute inset-0 transition-all duration-500 ease-out ${
-                      isCurrent
-                        ? 'z-10 opacity-100 scale-100'
-                        : 'pointer-events-none z-0 opacity-0 scale-[1.03]'
+                    className={`absolute inset-0 transition-opacity duration-400 ease-out ${
+                      isCurrent ? 'z-10 opacity-100' : 'pointer-events-none z-0 opacity-0'
                     }`}
                   >
                     <MediaPoster
                       src={slide.movie.backdropUrl || slide.movie.posterUrl}
-                      alt={`${slide.movie.title} featured movie artwork`}
+                      alt={`${slide.movie.title} featured artwork`}
                       title={slide.movie.title}
                       loading={idx === 0 ? 'eager' : 'lazy'}
-                      className="h-full w-full object-cover"
+                      className="h-full w-full object-cover object-center"
                     />
                   </div>
                 );
               })}
 
-              {/* High-contrast Editorial Scrim for crisp WCAG AA legibility */}
+              {/* Scrim for crisp legibility */}
               <div className="pointer-events-none absolute inset-0 z-20 bg-gradient-to-r from-[#1C1917]/92 via-[#1C1917]/65 to-[#1C1917]/15" />
               <div className="pointer-events-none absolute inset-0 z-20 bg-gradient-to-t from-[#1C1917]/90 via-transparent to-[#1C1917]/20" />
 
-              {/* Top-Right Slide Controls (Previous / Counter / Next) */}
+              {/* Top-Right Compact Controls */}
               {slides.length > 1 && (
-                <div className="absolute right-4 top-4 z-30 flex items-center gap-2 sm:right-6 sm:top-6">
-                  <span className="rounded-lg border-2 border-[#1C1917] bg-[#FFFDF8] px-2.5 py-1.5 font-mono text-xs font-bold tabular-nums text-[#1C1917] shadow-[2px_2px_0px_#1C1917]">
+                <div className="absolute right-3 top-3 z-30 flex items-center gap-1.5">
+                  <span className="rounded-lg border-2 border-[#1C1917] bg-[#FFFDF8] px-2 py-1 font-mono text-[11px] font-bold tabular-nums text-[#1C1917] shadow-[2px_2px_0px_#1C1917]">
                     {safeIdx + 1} / {slides.length}
                   </span>
                   <button
                     type="button"
                     onClick={goPrevSlide}
                     aria-label="Previous featured movie"
-                    className="paper-btn-secondary inline-flex h-10 w-10 items-center justify-center rounded-lg"
+                    className="paper-btn-secondary inline-flex h-8 w-8 items-center justify-center rounded-lg"
                   >
-                    <ChevronLeft className="h-5 w-5" />
+                    <ChevronLeft className="h-4 w-4" />
                   </button>
                   <button
                     type="button"
                     onClick={goNextSlide}
                     aria-label="Next featured movie"
-                    className="paper-btn-secondary inline-flex h-10 w-10 items-center justify-center rounded-lg"
+                    className="paper-btn-secondary inline-flex h-8 w-8 items-center justify-center rounded-lg"
                   >
-                    <ChevronRight className="h-5 w-5" />
+                    <ChevronRight className="h-4 w-4" />
                   </button>
                 </div>
               )}
 
               {/* Foreground Movie Info Overlay */}
-              <div className="relative z-30 flex min-h-[460px] max-w-3xl flex-col justify-end px-5 pb-6 pt-20 sm:min-h-[500px] sm:px-10 sm:pb-10 sm:pt-14 lg:min-h-[540px] lg:px-12 lg:pb-12 lg:pt-16">
-                {/* Spotlight Reason (Live crowd count or Highest Rating) — clean unboxed typography */}
-                <p className="flex flex-wrap items-center gap-2 text-xs font-bold tracking-wide text-[#F4B83A] sm:text-sm">
+              <div className="relative z-30 flex h-full max-w-xl flex-col justify-end px-4 pb-5 pt-12 sm:px-7 sm:pb-6">
+                <p className="flex flex-wrap items-center gap-1.5 text-xs font-bold tracking-wide text-[#F4B83A]">
                   {activeSlide.kind === 'top_live_party' ? (
-                    <Radio className="h-4 w-4 shrink-0 text-[#E04332]" aria-hidden="true" />
+                    <Radio className="h-3.5 w-3.5 shrink-0 text-[#E04332]" aria-hidden="true" />
                   ) : (
-                    <Star className="h-4 w-4 shrink-0 fill-[#F4B83A] text-[#F4B83A]" aria-hidden="true" />
+                    <Star className="h-3.5 w-3.5 shrink-0 fill-[#F4B83A] text-[#F4B83A]" aria-hidden="true" />
                   )}
                   <span>{activeSlide.spotlightLabel}</span>
                 </p>
 
                 <h1
-                  className="mt-2.5 font-display text-3xl font-extrabold tracking-tight text-[#FFFDF8] sm:text-5xl lg:text-6xl"
+                  className="mt-1.5 font-display text-2xl font-extrabold tracking-tight text-[#FFFDF8] sm:text-3xl lg:text-4xl"
                   style={{ textWrap: 'balance' }}
                 >
                   {activeSlide.movie.title}
                 </h1>
 
-                <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#F3ECDE] sm:text-base">
+                <p className="mt-2 line-clamp-2 max-w-lg text-xs leading-relaxed text-[#F3ECDE] sm:text-sm">
                   {activeSlide.movie.description}
                 </p>
 
-                <p className="mt-3.5 font-mono text-xs tabular-nums text-[#E7DFD0]">
+                <p className="mt-2 font-mono text-[11px] tabular-nums text-[#E7DFD0]">
                   {activeSlide.movie.genre} · {activeSlide.movie.releaseYear} ·{' '}
-                  {activeSlide.rating.toFixed(1)} ★ ·{' '}
                   {formatTimecode(activeSlide.movie.durationSec)} ·{' '}
                   {activeSlide.movie.viewsCount.toLocaleString()} views ·{' '}
                   {activeSlide.movie.likesCount.toLocaleString()} likes
                 </p>
 
                 {/* Primary & Secondary Actions */}
-                <div className="mt-6 flex flex-wrap items-center gap-2.5 sm:gap-3">
+                <div className="mt-3.5 flex flex-wrap items-center gap-2">
                   {activeSlide.liveRoom ? (
                     <>
                       <button
                         type="button"
                         onClick={() => onJoinRoom(activeSlide.liveRoom!.code)}
-                        className="paper-btn-primary inline-flex h-11 items-center gap-2 rounded-xl px-6 text-sm font-bold whitespace-nowrap"
+                        className="paper-btn-primary inline-flex h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-bold whitespace-nowrap"
                       >
-                        <Radio className="h-4 w-4" aria-hidden="true" />
+                        <Radio className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>
-                          Join Watch Party ({activeSlide.liveRoom.viewerCount} live)
+                          Join Live ({activeSlide.liveRoom.viewerCount})
                         </span>
                       </button>
                       <button
                         type="button"
                         onClick={() => onStartParty(activeSlide.movie)}
-                        className="paper-btn-mustard inline-flex h-11 items-center gap-2 rounded-xl px-5 text-sm font-bold whitespace-nowrap"
+                        className="paper-btn-mustard inline-flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold whitespace-nowrap"
                       >
-                        <Play className="h-4 w-4 fill-current" aria-hidden="true" />
-                        <span>Host Own Room</span>
+                        <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                        <span>Host Own</span>
                       </button>
                     </>
                   ) : (
                     <button
                       type="button"
                       onClick={() => onStartParty(activeSlide.movie)}
-                      className="paper-btn-primary inline-flex h-11 items-center gap-2 rounded-xl px-6 text-sm font-bold whitespace-nowrap"
+                      className="paper-btn-primary inline-flex h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-bold whitespace-nowrap"
                     >
-                      <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+                      <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
                       <span>Start Watch Party</span>
                     </button>
                   )}
@@ -262,10 +258,10 @@ export function HomeView({
                     type="button"
                     onClick={() => onToggleWatchlist(activeSlide.movie.id)}
                     aria-label={`${activeSlide.movie.inWatchlist ? 'Remove' : 'Add'} ${activeSlide.movie.title} ${activeSlide.movie.inWatchlist ? 'from' : 'to'} Watchlist`}
-                    className="paper-btn-secondary inline-flex h-11 items-center gap-2 rounded-xl px-4 text-sm font-semibold whitespace-nowrap"
+                    className="paper-btn-secondary inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold whitespace-nowrap"
                   >
                     <Bookmark
-                      className={`h-4 w-4 ${activeSlide.movie.inWatchlist ? 'fill-[#E04332] text-[#E04332]' : ''}`}
+                      className={`h-3.5 w-3.5 ${activeSlide.movie.inWatchlist ? 'fill-[#E04332] text-[#E04332]' : ''}`}
                       aria-hidden="true"
                     />
                     <span>{activeSlide.movie.inWatchlist ? 'Saved' : 'Watchlist'}</span>
@@ -276,9 +272,9 @@ export function HomeView({
                       type="button"
                       onClick={() => onOpenDetails(activeSlide.movie)}
                       aria-label={`View details and comments for ${activeSlide.movie.title}`}
-                      className="paper-btn-secondary inline-flex h-11 items-center gap-2 rounded-xl px-4 text-sm font-semibold whitespace-nowrap"
+                      className="paper-btn-secondary inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold whitespace-nowrap"
                     >
-                      <Info className="h-4 w-4" aria-hidden="true" />
+                      <Info className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Details</span>
                     </button>
                   )}
@@ -287,64 +283,64 @@ export function HomeView({
                     type="button"
                     onClick={() => onToggleLike(activeSlide.movie.id)}
                     aria-label={`${activeSlide.movie.isLiked ? 'Unlike' : 'Like'} ${activeSlide.movie.title}`}
-                    className={`paper-btn-secondary inline-flex h-11 w-11 items-center justify-center rounded-xl ${
+                    className={`paper-btn-secondary inline-flex h-9 w-9 items-center justify-center rounded-xl ${
                       activeSlide.movie.isLiked ? 'bg-[#F4B83A]' : ''
                     }`}
                   >
                     <Heart
-                      className={`h-4 w-4 ${activeSlide.movie.isLiked ? 'fill-[#E04332] text-[#E04332]' : ''}`}
+                      className={`h-3.5 w-3.5 ${activeSlide.movie.isLiked ? 'fill-[#E04332] text-[#E04332]' : ''}`}
                     />
                   </button>
                 </div>
               </div>
             </div>
-
-            {/* Bottom Interactive Paper Filmstrip Slide Selector */}
-            {slides.length > 1 && (
-              <div
-                role="tablist"
-                aria-label="Choose featured slide"
-                className="no-scrollbar flex gap-2.5 overflow-x-auto border-t-2 border-[#1C1917] bg-[#F3ECDE] p-3 lg:grid lg:grid-cols-5 lg:overflow-visible"
-              >
-                {slides.map((slide, idx) => {
-                  const selected = idx === safeIdx;
-                  return (
-                    <button
-                      key={slide.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      aria-label={`Show slide ${idx + 1}: ${slide.movie.title}`}
-                      onClick={() => setActiveSlideIdx(idx)}
-                      className={`flex min-w-[210px] shrink-0 items-center gap-2.5 rounded-xl border-2 p-2 text-left transition-all lg:min-w-0 ${
-                        selected
-                          ? 'border-[#1C1917] bg-[#FFFDF8] shadow-[3px_3px_0px_#1C1917] -translate-y-0.5'
-                          : 'border-[#1C1917]/25 bg-[#FAF6EE]/80 hover:border-[#1C1917] hover:bg-[#FFFDF8]'
-                      }`}
-                    >
-                      <div className="h-11 w-16 shrink-0 overflow-hidden rounded-lg border-2 border-[#1C1917] bg-[#1C1917]">
-                        <MediaPoster
-                          src={slide.movie.posterUrl}
-                          alt=""
-                          className="h-full w-full object-cover"
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate font-display text-xs font-bold text-[#1C1917]">
-                          {slide.movie.title}
-                        </p>
-                        <p className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-[#57534E]">
-                          {slide.liveRoom
-                            ? `Live · ${slide.liveRoom.viewerCount} watching`
-                            : `Rated ${slide.rating.toFixed(1)} ★`}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
           </div>
+
+          {/* Right: Epic Games-Style Vertical Side Options */}
+          {slides.length > 1 && (
+            <div
+              role="tablist"
+              aria-label="Choose featured movie"
+              className="no-scrollbar flex gap-2 overflow-x-auto pb-1 md:col-span-4 md:flex-col md:justify-between md:overflow-visible md:pb-0 lg:col-span-3"
+            >
+              {slides.map((slide, idx) => {
+                const selected = idx === safeIdx;
+                return (
+                  <button
+                    key={slide.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    aria-label={`Select ${slide.movie.title}`}
+                    onClick={() => setActiveSlideIdx(idx)}
+                    className={`flex min-w-[180px] shrink-0 items-center gap-2.5 rounded-xl border-2 p-2 text-left transition-colors md:min-w-0 md:flex-1 ${
+                      selected
+                        ? 'border-[#1C1917] bg-[#FFFDF8] shadow-[3px_3px_0px_#1C1917]'
+                        : 'border-[#1C1917]/25 bg-[#F3ECDE]/80 hover:border-[#1C1917] hover:bg-[#FFFDF8]'
+                    }`}
+                  >
+                    <div className="h-11 w-14 shrink-0 overflow-hidden rounded-lg border-2 border-[#1C1917] bg-[#1C1917]">
+                      <MediaPoster
+                        src={slide.movie.posterUrl}
+                        alt=""
+                        className="h-full w-full object-cover object-center"
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-display text-xs font-bold text-[#1C1917]">
+                        {slide.movie.title}
+                      </p>
+                      <p className="mt-0.5 truncate font-mono text-[10px] tabular-nums text-[#57534E]">
+                        {slide.liveRoom
+                          ? `Live · ${slide.liveRoom.viewerCount} watching`
+                          : `${slide.movie.genre} · ${formatTimecode(slide.movie.durationSec)}`}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
@@ -390,7 +386,7 @@ export function HomeView({
 
         <div
           ref={latestRowRef}
-          className="no-scrollbar flex snap-x snap-mandatory gap-5 overflow-x-auto pb-3 pr-2"
+          className="no-scrollbar flex snap-x snap-mandatory gap-4 overflow-x-auto pb-2 pr-2"
         >
           {latestMovies.map((movie) => (
             <MovieCard
@@ -402,7 +398,7 @@ export function HomeView({
               onToggleLike={onToggleLike}
               onToggleWatchlist={onToggleWatchlist}
               onShare={onShare}
-              className="w-[290px] shrink-0 snap-start sm:w-[320px] lg:w-[340px]"
+              className="w-[225px] shrink-0 snap-start sm:w-[245px] lg:w-[260px]"
             />
           ))}
         </div>
@@ -410,17 +406,16 @@ export function HomeView({
 
       {/* 3. Live View Section: Showing ALL Live Movies & Watch Parties */}
       <section aria-labelledby="home-live-heading">
-        <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
+        <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
           <div>
             <h2
               id="home-live-heading"
-              className="font-display text-2xl font-bold tracking-tight text-[#1C1917] sm:text-3xl"
+              className="font-display text-xl font-bold tracking-tight text-[#1C1917] sm:text-2xl"
             >
-              Live View — Now Playing Together
+              Live View — Active Rooms
             </h2>
-            <p className="mt-1 text-sm text-[#57534E]">
-              All active watch party screenings right now. Jump into any room and sync straight to
-              the live timestamp.
+            <p className="mt-0.5 text-xs text-[#57534E] sm:text-sm">
+              Real-time watch parties hosted by users. Jump into any active room to sync playback.
             </p>
           </div>
 
@@ -469,7 +464,7 @@ export function HomeView({
             {sortedLiveRooms.map((room) => (
               <article
                 key={room.code}
-                className="paper-card paper-card-hover flex w-[310px] shrink-0 snap-start flex-col overflow-hidden rounded-xl sm:w-[360px]"
+                className="paper-card paper-card-hover flex w-[250px] shrink-0 snap-start flex-col overflow-hidden rounded-xl sm:w-[280px]"
               >
                 <div className="relative aspect-[16/9] w-full overflow-hidden border-b-2 border-[#1C1917] bg-[#1C1917]">
                   <MediaPoster
@@ -540,7 +535,7 @@ export function HomeView({
             </h2>
             <HandDrawnUnderline />
           </div>
-          <div className="no-scrollbar flex snap-x snap-mandatory gap-5 overflow-x-auto pb-3 pr-2">
+          <div className="no-scrollbar flex snap-x snap-mandatory gap-4 overflow-x-auto pb-2 pr-2">
             {continueWatching.map((movie) => (
               <MovieCard
                 key={movie.id}
@@ -552,7 +547,7 @@ export function HomeView({
                 onToggleWatchlist={onToggleWatchlist}
                 onShare={onShare}
                 showProgress
-                className="w-[290px] shrink-0 snap-start sm:w-[320px] lg:w-[340px]"
+                className="w-[225px] shrink-0 snap-start sm:w-[245px] lg:w-[260px]"
               />
             ))}
           </div>
@@ -561,11 +556,11 @@ export function HomeView({
 
       {/* 5. Netflix-Style Row: Highest Rated & Most Liked */}
       <section aria-labelledby="home-rated-heading">
-        <div className="mb-4 flex items-end justify-between gap-4">
+        <div className="mb-3 flex items-end justify-between gap-4">
           <div>
             <h2
               id="home-rated-heading"
-              className="font-display text-2xl font-bold tracking-tight text-[#1C1917] sm:text-3xl"
+              className="font-display text-xl font-bold tracking-tight text-[#1C1917] sm:text-2xl"
             >
               Highest Rated &amp; Crowd Favorites
             </h2>
@@ -594,7 +589,7 @@ export function HomeView({
 
         <div
           ref={ratedRowRef}
-          className="no-scrollbar flex snap-x snap-mandatory gap-5 overflow-x-auto pb-3 pr-2"
+          className="no-scrollbar flex snap-x snap-mandatory gap-4 overflow-x-auto pb-2 pr-2"
         >
           {topRatedMovies.map((movie) => (
             <MovieCard
@@ -606,7 +601,7 @@ export function HomeView({
               onToggleLike={onToggleLike}
               onToggleWatchlist={onToggleWatchlist}
               onShare={onShare}
-              className="w-[290px] shrink-0 snap-start sm:w-[320px] lg:w-[340px]"
+              className="w-[225px] shrink-0 snap-start sm:w-[245px] lg:w-[260px]"
             />
           ))}
         </div>

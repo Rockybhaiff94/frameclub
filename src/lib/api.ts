@@ -272,6 +272,21 @@ export const api = {
     });
   },
 
+  publishVideoUrl(payload: {
+    videoUrl: string;
+    title: string;
+    description?: string;
+    genre?: string;
+    visibility?: 'public' | 'unlisted' | 'private';
+    posterUrl?: string;
+    sharingConsentConfirmed: boolean;
+  }) {
+    return apiFetch<{ movie: MovieItem }>('/api/movies/url', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   disconnectDrive() {
     return apiFetch<{ user: UserProfile }>('/api/drive/disconnect', { method: 'POST' });
   },

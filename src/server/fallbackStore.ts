@@ -330,6 +330,7 @@ class InMemoryFallbackStore {
   public watchHistory = new Map<number, MemWatchHistory[]>(); // userId -> entries[]
   public auditLogs: MemAuditLog[] = [];
   public notifications = new Map<number, MemNotification[]>();
+  public customStreamUrls = new Map<number, { url: string; mimeType: string }>();
 
   constructor() {
     this.seed();
@@ -338,25 +339,14 @@ class InMemoryFallbackStore {
   private seed() {
     const curator = this.upsertUser({
       uid: 'system:open-cinema-curator',
-      username: 'watchparty_curator',
-      displayName: 'Cinema Host',
-      email: 'curator@watchparty.local',
+      username: 'open_cinema',
+      displayName: 'Open Cinema',
+      email: null,
       avatarUrl: null,
     });
     curator.role = 'curator';
 
-    const viewerSeeds = [
-      { uid: 'system:viewer:mika', username: 'mika_ink', displayName: 'Mika' },
-      { uid: 'system:viewer:devon', username: 'devon_reel', displayName: 'Devon' },
-      { uid: 'system:viewer:sora', username: 'sora_night', displayName: 'Sora' },
-      { uid: 'system:viewer:leo', username: 'leo_frames', displayName: 'Leo' },
-      { uid: 'system:viewer:hana', username: 'hana_35mm', displayName: 'Hana' },
-      { uid: 'system:viewer:tomas', username: 'tomas_jazz', displayName: 'Tomas' },
-    ];
-    const viewers = viewerSeeds.map((v) => this.upsertUser(v));
-
     const now = Date.now();
-    const seededMovies: MemMovie[] = [];
     SEED_MOVIES.forEach((item, idx) => {
       const m: MemMovie = {
         id: this.nextMovieId++,
@@ -375,180 +365,19 @@ class InMemoryFallbackStore {
         visibility: 'public',
         unlistedToken: crypto.randomBytes(10).toString('base64url'),
         sharingConsentConfirmed: true,
-        mediaFormat: 'MP4 (H.264 / AAC)',
-        qualityLabel: '1080p HD',
+        mediaFormat: item.mimeType === 'video/quicktime' ? 'MOV (H.264)' : 'MP4 (H.264 / AAC)',
+        qualityLabel: '720p HD',
         audioTracks: ['Original Stereo'],
         subtitleTracks: [],
         revokedAt: null,
-        viewsCount: item.viewsCount,
-        likesCount: item.likesCount,
-        commentsCount: idx < 2 ? 1 : 0,
+        viewsCount: 0,
+        likesCount: 0,
+        commentsCount: 0,
         isFeatured: item.isFeatured,
         createdAt: new Date(now - idx * 3600_000),
       };
       this.movies.set(m.id, m);
-      seededMovies.push(m);
     });
-
-    if (seededMovies[0]) {
-      this.comments.set(seededMovies[0].id, [
-        {
-          id: this.nextCommentId++,
-          movieId: seededMovies[0].id,
-          userId: viewers[0].id,
-          authorName: viewers[0].displayName,
-          authorAvatar: null,
-          content: 'The harbor sound design and rain reflections look incredible in a synced watch party.',
-          editedAt: null,
-          deletedAt: null,
-          createdAt: new Date(now - 5400_000),
-        },
-      ]);
-    }
-    if (seededMovies[1]) {
-      this.comments.set(seededMovies[1].id, [
-        {
-          id: this.nextCommentId++,
-          movieId: seededMovies[1].id,
-          userId: viewers[1].id,
-          authorName: viewers[1].displayName,
-          authorAvatar: null,
-          content: 'Best watched with friends in Discord voice — that observatory reveal hits every time.',
-          editedAt: null,
-          deletedAt: null,
-          createdAt: new Date(now - 4200_000),
-        },
-      ]);
-    }
-
-    const addSeedRoom = (
-      code: string,
-      name: string,
-      movie: MemMovie,
-      isPlaying: boolean,
-      positionSec: number,
-      welcomeMsg: string,
-      extraViewers: MemUser[]
-    ) => {
-      const room: MemRoom = {
-        id: this.nextRoomId++,
-        code,
-        name,
-        movieId: movie.id,
-        hostUserId: curator.id,
-        discordInstanceId: null,
-        discordChannelId: null,
-        visibility: 'public',
-        accessMode: 'open',
-        passwordHash: null,
-        allowCallMembers: true,
-        allowedCallMemberIds: [],
-        status: 'active',
-        closeReason: null,
-        allowMemberInvites: true,
-        createdAt: new Date(now - 900_000),
-        endedAt: null,
-      };
-      this.rooms.set(code, room);
-      this.roomsById.set(room.id, room);
-
-      const partMap = new Map<number, MemParticipant>();
-      partMap.set(curator.id, {
-        roomId: room.id,
-        userId: curator.id,
-        displayName: curator.displayName,
-        avatarUrl: curator.avatarUrl,
-        role: 'host',
-        status: 'joined',
-        joinedAt: new Date(now - 900_000),
-        lastSeenAt: new Date(now),
-      });
-      for (const v of extraViewers) {
-        partMap.set(v.id, {
-          roomId: room.id,
-          userId: v.id,
-          displayName: v.displayName,
-          avatarUrl: v.avatarUrl,
-          role: 'participant',
-          status: 'joined',
-          joinedAt: new Date(now - 600_000),
-          lastSeenAt: new Date(now),
-        });
-      }
-      this.participants.set(room.id, partMap);
-
-      this.playback.set(room.id, {
-        roomId: room.id,
-        movieId: movie.id,
-        isPlaying,
-        positionSec,
-        playbackRate: 1.0,
-        lastSyncAt: new Date(now),
-        updatedByUserId: curator.id,
-      });
-
-      this.chats.set(room.id, [
-        {
-          id: this.nextChatId++,
-          roomId: room.id,
-          userId: curator.id,
-          authorName: curator.displayName,
-          authorAvatar: null,
-          content: welcomeMsg,
-          messageType: 'system',
-          deletedAt: null,
-          deletedByUserId: null,
-          createdAt: new Date(now - 600_000),
-        },
-      ]);
-
-      this.invites.set(room.id, [
-        {
-          id: this.nextInviteId++,
-          roomId: room.id,
-          createdByUserId: curator.id,
-          token: crypto.randomBytes(12).toString('base64url'),
-          maxUses: 50,
-          usesCount: 0,
-          expiresAt: new Date(now + 7 * 24 * 3600_000),
-          createdAt: new Date(now - 900_000),
-        },
-      ]);
-    };
-
-    if (seededMovies[0]) {
-      addSeedRoom(
-        'WP-HARBOR',
-        'Late Night Harbor Screening',
-        seededMovies[0],
-        true,
-        16.5,
-        'Welcome to the Harbor After Rain screening — jump in anytime, playback syncs automatically.',
-        viewers.slice(0, 5)
-      );
-    }
-    if (seededMovies[1]) {
-      addSeedRoom(
-        'WP-ORBIT',
-        'Orbital Drift 70mm Watch Party',
-        seededMovies[1],
-        true,
-        22.0,
-        'Orbital Drift is rolling — grab a seat and react live in chat.',
-        viewers.slice(1, 5)
-      );
-    }
-    if (seededMovies[3]) {
-      addSeedRoom(
-        'WP-VELVET',
-        'Midnight Jazz Cellar Live',
-        seededMovies[3],
-        true,
-        11.0,
-        'Velvet Echo live session is open for everyone in Discord.',
-        viewers.slice(3, 6)
-      );
-    }
   }
 
   public addAuditLog(
@@ -717,13 +546,17 @@ class InMemoryFallbackStore {
     const accounts = this.listGoogleAccounts(userId);
     const activeAcc = accounts.find((a) => a.driveConnected) ?? null;
     const dAcc = this.discordAccounts.get(userId);
+    const safeAvatar =
+      u.avatarUrl && u.avatarUrl.startsWith('https://')
+        ? `/api/media/image?url=${encodeURIComponent(u.avatarUrl)}`
+        : u.avatarUrl;
     return {
       id: u.id,
       uid: u.uid,
       username: u.username,
       displayName: u.displayName,
       email: u.email,
-      avatarUrl: u.avatarUrl,
+      avatarUrl: safeAvatar,
       provider,
       driveConnected: Boolean(activeAcc),
       driveEmail: activeAcc?.email ?? null,
@@ -1125,7 +958,7 @@ class InMemoryFallbackStore {
         id: h.id,
         movieId: h.movieId,
         movieTitle: movie?.title ?? 'Removed Movie',
-        moviePosterUrl: movie?.posterUrl ?? '/src/assets/images/paper_harbor_rain_1795884510085.jpg',
+        moviePosterUrl: movie?.posterUrl ?? '',
         movieGenre: movie?.genre ?? 'Cinema',
         roomId: h.roomId,
         roomCode: h.roomCode,

@@ -55,6 +55,15 @@ export function DriveLibraryView({
   const [search, setSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
 
+  // Direct Video URL publish state
+  const [urlVideoLink, setUrlVideoLink] = useState('');
+  const [urlTitle, setUrlTitle] = useState('');
+  const [urlGenre, setUrlGenre] = useState('Independent');
+  const [urlPoster, setUrlPoster] = useState('');
+  const [urlConsent, setUrlConsent] = useState(false);
+  const [urlSubmitting, setUrlSubmitting] = useState(false);
+  const [urlError, setUrlError] = useState<string | null>(null);
+
   // Publish modal state
   const [selectedFile, setSelectedFile] = useState<DriveVideoItem | null>(null);
   const [title, setTitle] = useState('');
@@ -103,6 +112,44 @@ export function DriveLibraryView({
       setError(err instanceof Error ? err.message : 'Google Drive connection cancelled.');
     } finally {
       setConnecting(false);
+    }
+  };
+
+  const handlePublishUrl = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!urlVideoLink.trim().startsWith('https://')) {
+      setUrlError('Enter a valid HTTPS video URL (MP4, WebM, or MOV).');
+      return;
+    }
+    if (urlTitle.trim().length < 2) {
+      setUrlError('Enter a video title (at least 2 characters).');
+      return;
+    }
+    if (!urlConsent) {
+      setUrlError('Confirm you have permission to stream this video.');
+      return;
+    }
+    setUrlSubmitting(true);
+    setUrlError(null);
+    try {
+      await api.publishVideoUrl({
+        videoUrl: urlVideoLink.trim(),
+        title: urlTitle.trim(),
+        genre: urlGenre,
+        posterUrl: urlPoster.trim() || undefined,
+        visibility: 'public',
+        sharingConsentConfirmed: true,
+      });
+      setUrlVideoLink('');
+      setUrlTitle('');
+      setUrlPoster('');
+      setUrlConsent(false);
+      await onMoviePublished();
+      onNotify(`Added "${urlTitle.trim()}" to Watch Party.`);
+    } catch (err) {
+      setUrlError(err instanceof Error ? err.message : 'Unable to add video URL.');
+    } finally {
+      setUrlSubmitting(false);
     }
   };
 
@@ -157,18 +204,16 @@ export function DriveLibraryView({
   };
 
   return (
-    <div className="mx-auto max-w-[1440px] space-y-10 px-4 py-8 sm:px-6 lg:px-8">
+    <div className="mx-auto max-w-[1280px] space-y-8 px-3 py-5 sm:px-5 lg:px-6">
       {/* Header & Google Drive Connection Card */}
-      <section className="flex flex-col justify-between gap-6 border-b-2 border-[#1C1917] pb-8 lg:flex-row lg:items-end">
+      <section className="flex flex-col justify-between gap-4 border-b-2 border-[#1C1917] pb-6 lg:flex-row lg:items-end">
         <div className="max-w-2xl">
-          <h1 className="font-display text-3xl font-extrabold tracking-tight text-[#1C1917] sm:text-4xl">
+          <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#1C1917] sm:text-3xl">
             My Library
           </h1>
-          <p className="mt-2 text-sm leading-relaxed text-[#57534E]">
-            Connect Google Drive with read-only permission to browse your eligible video files and
-            publish movies you have permission to share. Streams are delivered through our
-            server-side HTTP byte-range proxy with short-lived tickets—Google OAuth tokens are never
-            exposed to other viewers.
+          <p className="mt-1.5 text-xs leading-relaxed text-[#57534E] sm:text-sm">
+            Add a direct HTTPS video stream (MP4/WebM/MOV) or connect Google Drive with read-only
+            permission to host synchronized watch parties inside Discord.
           </p>
         </div>
 
@@ -269,6 +314,101 @@ export function DriveLibraryView({
           </div>
         </div>
       )}
+
+      {/* Direct Video URL Publisher (Works directly inside Discord without popups) */}
+      <section className="paper-panel rounded-2xl p-5">
+        <h2 className="font-display text-lg font-bold text-[#1C1917]">
+          Add Direct Video URL (MP4 / WebM / MOV)
+        </h2>
+        <p className="mt-0.5 text-xs text-[#57534E]">
+          Paste any direct HTTPS video file link to stream it through the Watch Party byte-range proxy.
+        </p>
+        <form onSubmit={handlePublishUrl} className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label htmlFor="url-video-title" className="block text-xs font-bold text-[#1C1917]">
+              Title
+            </label>
+            <input
+              id="url-video-title"
+              type="text"
+              required
+              value={urlTitle}
+              onChange={(e) => setUrlTitle(e.target.value)}
+              placeholder="Movie or video title"
+              className="paper-input mt-1 w-full rounded-xl px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label htmlFor="url-video-genre" className="block text-xs font-bold text-[#1C1917]">
+              Genre
+            </label>
+            <select
+              id="url-video-genre"
+              value={urlGenre}
+              onChange={(e) => setUrlGenre(e.target.value)}
+              className="paper-input mt-1 w-full rounded-xl px-3 py-2 text-sm"
+            >
+              <option value="Independent">Independent</option>
+              <option value="Animation">Animation</option>
+              <option value="Sci-Fi">Sci-Fi</option>
+              <option value="Fantasy">Fantasy</option>
+              <option value="Documentary">Documentary</option>
+              <option value="Classic">Classic</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="url-video-link" className="block text-xs font-bold text-[#1C1917]">
+              Direct HTTPS Video URL
+            </label>
+            <input
+              id="url-video-link"
+              type="url"
+              required
+              value={urlVideoLink}
+              onChange={(e) => setUrlVideoLink(e.target.value)}
+              placeholder="https://example.com/movie.mp4"
+              className="paper-input mt-1 w-full rounded-xl px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label htmlFor="url-video-poster" className="block text-xs font-bold text-[#1C1917]">
+              Poster Image URL (optional HTTPS)
+            </label>
+            <input
+              id="url-video-poster"
+              type="url"
+              value={urlPoster}
+              onChange={(e) => setUrlPoster(e.target.value)}
+              placeholder="https://example.com/poster.jpg"
+              className="paper-input mt-1 w-full rounded-xl px-3 py-2 text-sm"
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2">
+            <label className="flex items-center gap-2 text-xs text-[#1C1917]">
+              <input
+                type="checkbox"
+                checked={urlConsent}
+                onChange={(e) => setUrlConsent(e.target.checked)}
+                className="h-4 w-4 accent-[#E04332]"
+              />
+              <span>I confirm I have permission to stream this video URL.</span>
+            </label>
+            <button
+              type="submit"
+              disabled={urlSubmitting}
+              className="paper-btn-primary inline-flex h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-bold disabled:opacity-50"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{urlSubmitting ? 'Adding...' : 'Add to Library'}</span>
+            </button>
+          </div>
+          {urlError && (
+            <p className="text-xs font-semibold text-[#B91C1C] sm:col-span-2" role="alert">
+              {urlError}
+            </p>
+          )}
+        </form>
+      </section>
 
       {/* Drive Video Browser */}
       <section className="space-y-4">

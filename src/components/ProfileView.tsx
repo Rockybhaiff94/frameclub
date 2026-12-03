@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
-import { Bookmark, Check, Gamepad2, HardDrive, Shield, User } from 'lucide-react';
+import { Bookmark, Check, Cpu, Gamepad2, HardDrive, RefreshCw, Shield, User } from 'lucide-react';
 import type { MovieItem, UserProfile } from '../types';
-import type { DiscordActivityContext } from '../lib/discord';
+import { resolveProxiedPath, type DiscordActivityContext } from '../lib/discord';
 import { api } from '../lib/api';
 
 interface ProfileViewProps {
@@ -11,6 +11,7 @@ interface ProfileViewProps {
   onProfileUpdated: (user: UserProfile) => void;
   onConnectGoogleDrive: () => Promise<void>;
   onConnectDiscordPopup: () => Promise<void>;
+  onRetryDiscordSdk?: () => Promise<void>;
   onStartParty: (movie: MovieItem) => void;
   onOpenWatchlist: () => void;
   onNotify: (msg: string) => void;
@@ -23,12 +24,15 @@ export function ProfileView({
   onProfileUpdated,
   onConnectGoogleDrive,
   onConnectDiscordPopup,
+  onRetryDiscordSdk,
   onStartParty,
   onOpenWatchlist,
   onNotify,
 }: ProfileViewProps) {
   const [displayName, setDisplayName] = useState(currentUser.displayName);
   const [saving, setSaving] = useState(false);
+  const [retryingSdk, setRetryingSdk] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
 
   const publishedCount = movies.filter((m) => m.publisherUserId === currentUser.id).length;
   const watchlistCount = movies.filter((m) => m.inWatchlist).length;
@@ -36,6 +40,17 @@ export function ProfileView({
   const recentlyWatched = movies
     .filter((m) => m.watchedAt !== null)
     .sort((a, b) => (b.watchedAt ?? '').localeCompare(a.watchedAt ?? ''));
+
+  const detectedSystemLabel =
+    discord.inDiscord && discord.sdkStatus === 'connected'
+      ? 'Discord SDK (Connected)'
+      : discord.inDiscord
+        ? 'Discord Iframe (Guest Session)'
+        : currentUser.provider === 'discord'
+          ? 'Discord OAuth2 (Web)'
+          : currentUser.provider === 'firebase'
+            ? 'Google / Firebase Auth'
+            : 'Web Guest Session';
 
   const handleSaveName = async (e: FormEvent) => {
     e.preventDefault();
@@ -56,47 +71,72 @@ export function ProfileView({
     }
   };
 
+  const handleRetrySdk = async () => {
+    if (!onRetryDiscordSdk) return;
+    setRetryingSdk(true);
+    try {
+      await onRetryDiscordSdk();
+    } finally {
+      setRetryingSdk(false);
+    }
+  };
+
   return (
-    <div className="mx-auto max-w-4xl space-y-8 px-4 py-8 sm:px-6 lg:px-8">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b-2 border-[#1C1917] pb-6">
+    <div className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-6">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b-2 border-[#1C1917] pb-5">
         <div>
-          <h1 className="font-display text-3xl font-extrabold tracking-tight text-[#1C1917] sm:text-4xl">
+          <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#1C1917] sm:text-3xl">
             Profile &amp; Accounts
           </h1>
-          <p className="mt-1.5 text-sm text-[#57534E]">
-            Manage your Watch Party display identity, Discord Authorized Activity link, and Google
-            Drive library.
+          <p className="mt-1 text-xs text-[#57534E] sm:text-sm">
+            Detected runtime identity, Discord Activity SDK status, and connected media sources.
           </p>
         </div>
 
         <button
           type="button"
           onClick={onOpenWatchlist}
-          className="paper-btn-mustard inline-flex h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-bold whitespace-nowrap"
+          className="paper-btn-mustard inline-flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold whitespace-nowrap"
         >
           <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Saved Watchlist ({watchlistCount})</span>
         </button>
       </div>
 
-      {/* Identity Form */}
-      <section className="paper-panel rounded-2xl p-6">
-        <div className="flex items-center gap-4">
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl border-2 border-[#1C1917] bg-[#F4B83A] font-display text-xl font-extrabold text-[#1C1917] shadow-[3px_3px_0px_#1C1917]">
-            {currentUser.displayName.slice(0, 1).toUpperCase()}
+      {/* Identity Form + Avatar */}
+      <section className="paper-panel rounded-2xl p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            {currentUser.avatarUrl && !avatarFailed ? (
+              <img
+                src={resolveProxiedPath(currentUser.avatarUrl)}
+                alt={currentUser.displayName}
+                onError={() => setAvatarFailed(true)}
+                className="h-14 w-14 rounded-2xl border-2 border-[#1C1917] object-cover shadow-[3px_3px_0px_#1C1917]"
+              />
+            ) : (
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl border-2 border-[#1C1917] bg-[#F4B83A] font-display text-xl font-extrabold text-[#1C1917] shadow-[3px_3px_0px_#1C1917]">
+                {currentUser.displayName.slice(0, 1).toUpperCase()}
+              </div>
+            )}
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#1C1917] sm:text-xl">
+                {currentUser.displayName}
+              </h2>
+              <p className="text-xs text-[#57534E]">
+                @{currentUser.username} · {publishedCount} published · {watchlistCount} saved ·{' '}
+                {likedCount} liked
+              </p>
+            </div>
           </div>
-          <div>
-            <h2 className="font-display text-xl font-bold text-[#1C1917]">
-              {currentUser.displayName}
-            </h2>
-            <p className="text-xs text-[#57534E]">
-              @{currentUser.username} · {publishedCount} published · {watchlistCount} saved ·{' '}
-              {likedCount} liked
-            </p>
-          </div>
+
+          <span className="inline-flex items-center gap-1.5 rounded-xl border-2 border-[#1C1917] bg-[#F3ECDE] px-3 py-1.5 text-xs font-bold text-[#1C1917]">
+            <Cpu className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
+            <span>Detected: {detectedSystemLabel}</span>
+          </span>
         </div>
 
-        <form onSubmit={handleSaveName} className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-end">
+        <form onSubmit={handleSaveName} className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end">
           <div className="flex-1">
             <label htmlFor="profile-display-name" className="block text-xs font-bold text-[#1C1917]">
               Display Name in Watch Rooms &amp; Chat
@@ -123,30 +163,40 @@ export function ProfileView({
       </section>
 
       {/* Connected Integrations */}
-      <section className="grid grid-cols-1 gap-5 md:grid-cols-2">
+      <section className="grid grid-cols-1 gap-4 md:grid-cols-2">
         {/* Discord Activity Status */}
-        <div className="paper-card rounded-2xl p-6">
+        <div className="paper-card rounded-2xl p-5">
           <div className="flex items-center gap-2.5 text-[#1C1917]">
             <Gamepad2 className="h-5 w-5 text-[#E04332]" aria-hidden="true" />
-            <h2 className="font-display text-lg font-bold">Discord Authorized Activity</h2>
+            <h2 className="font-display text-base font-bold">Discord SDK &amp; Activity</h2>
           </div>
 
-          <dl className="mt-4 space-y-2.5 text-xs">
+          <dl className="mt-3.5 space-y-2 text-xs">
             <div className="flex justify-between gap-2">
-              <dt className="text-[#57534E]">Runtime Context</dt>
+              <dt className="text-[#57534E]">Detected Environment</dt>
               <dd className="font-semibold text-[#1C1917]">
                 {discord.inDiscord
-                  ? `Discord (${discord.platform})`
-                  : `Web Preview (${discord.platform})`}
+                  ? `Discord Activity (${discord.platform})`
+                  : `Standalone Browser (${discord.platform})`}
               </dd>
             </div>
             <div className="flex justify-between gap-2">
-              <dt className="text-[#57534E]">Interactive Picture-in-Picture</dt>
+              <dt className="text-[#57534E]">Discord SDK</dt>
+              <dd className="font-semibold text-[#1C1917]">
+                {discord.sdkStatus === 'connected'
+                  ? 'Connected'
+                  : discord.inDiscord
+                    ? 'Iframe Active (Syncing)'
+                    : 'Not in Discord Frame'}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-[#57534E]">Interactive PiP</dt>
               <dd className="font-semibold text-[#1C1917]">
                 {discord.interactivePipEnabled
-                  ? 'Enabled (use_interactive_pip)'
+                  ? 'Enabled'
                   : discord.interactivePipSupported
-                    ? 'Ready (Desktop supported)'
+                    ? 'Desktop supported'
                     : 'Mobile fallback mode'}
               </dd>
             </div>
@@ -159,16 +209,32 @@ export function ProfileView({
             <div className="flex justify-between gap-2">
               <dt className="text-[#57534E]">Discord Account</dt>
               <dd className="font-semibold text-[#1C1917]">
-                {currentUser.discordConnected ? currentUser.discordUsername : 'Not linked yet'}
+                {currentUser.discordConnected
+                  ? currentUser.discordUsername
+                  : discord.user
+                    ? discord.user.globalName || discord.user.username
+                    : 'Not linked yet'}
               </dd>
             </div>
           </dl>
+
+          {discord.inDiscord && discord.sdkStatus !== 'connected' && onRetryDiscordSdk && (
+            <button
+              type="button"
+              onClick={() => void handleRetrySdk()}
+              disabled={retryingSdk}
+              className="paper-btn-mustard mt-4 inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${retryingSdk ? 'animate-spin' : ''}`} />
+              <span>{retryingSdk ? 'Reconnecting Discord SDK...' : 'Retry Discord SDK Sync'}</span>
+            </button>
+          )}
 
           {!discord.inDiscord && !currentUser.discordConnected && (
             <button
               type="button"
               onClick={() => void onConnectDiscordPopup()}
-              className="paper-btn-secondary mt-5 w-full rounded-xl px-4 py-2.5 text-xs font-bold"
+              className="paper-btn-secondary mt-4 w-full rounded-xl px-4 py-2 text-xs font-bold"
             >
               Link Discord Account (OAuth2)
             </button>
@@ -176,13 +242,13 @@ export function ProfileView({
         </div>
 
         {/* Google Drive Status */}
-        <div className="paper-card rounded-2xl p-6">
+        <div className="paper-card rounded-2xl p-5">
           <div className="flex items-center gap-2.5 text-[#1C1917]">
             <HardDrive className="h-5 w-5 text-[#E04332]" aria-hidden="true" />
-            <h2 className="font-display text-lg font-bold">Google Drive Source</h2>
+            <h2 className="font-display text-base font-bold">Google Drive Source</h2>
           </div>
 
-          <dl className="mt-4 space-y-2.5 text-xs">
+          <dl className="mt-3.5 space-y-2 text-xs">
             <div className="flex justify-between gap-2">
               <dt className="text-[#57534E]">Status</dt>
               <dd className="font-semibold text-[#1C1917]">
@@ -208,7 +274,7 @@ export function ProfileView({
             <button
               type="button"
               onClick={() => void onConnectGoogleDrive()}
-              className="paper-btn-mustard mt-5 w-full rounded-xl px-4 py-2.5 text-xs font-bold"
+              className="paper-btn-mustard mt-4 w-full rounded-xl px-4 py-2 text-xs font-bold"
             >
               Connect Google Drive
             </button>
@@ -217,19 +283,19 @@ export function ProfileView({
       </section>
 
       {/* Recently Watched */}
-      <section className="paper-card rounded-2xl p-6">
+      <section className="paper-card rounded-2xl p-5">
         <div className="flex items-center gap-2 text-[#1C1917]">
           <User className="h-4 w-4 text-[#E04332]" aria-hidden="true" />
-          <h2 className="font-display text-lg font-bold">Recently Watched</h2>
+          <h2 className="font-display text-base font-bold">Recently Watched</h2>
         </div>
         {recentlyWatched.length === 0 ? (
-          <p className="mt-3 text-sm text-[#57534E]">
+          <p className="mt-2.5 text-sm text-[#57534E]">
             Movies you play in watch parties will be tracked here so you can resume anytime.
           </p>
         ) : (
-          <ul className="mt-4 divide-y divide-dashed divide-[#1C1917]/20">
+          <ul className="mt-3 divide-y divide-dashed divide-[#1C1917]/20">
             {recentlyWatched.slice(0, 5).map((movie) => (
-              <li key={movie.id} className="flex items-center justify-between gap-4 py-3">
+              <li key={movie.id} className="flex items-center justify-between gap-4 py-2.5">
                 <div className="min-w-0">
                   <p className="truncate font-display text-sm font-bold text-[#1C1917]">
                     {movie.title}

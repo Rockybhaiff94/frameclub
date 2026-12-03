@@ -3,6 +3,8 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import type { Request, Response } from 'express';
 
+import { isSafeMediaUrl } from '../lib/security.ts';
+
 export interface RawDriveFile {
   id: string;
   name: string;
@@ -248,6 +250,148 @@ export async function proxyGoogleDriveStream(
     }
   });
   nodeStream.pipe(res);
+}
+
+/**
+ * Proxies byte-range video streaming from a validated HTTPS open-cinema or user-supplied
+ * direct video URL while preserving HTTP 206 Partial Content seeking inside Discord's iframe.
+ */
+export async function proxyRemoteVideoStream(
+  req: Request,
+  res: Response,
+  remoteUrl: string,
+  fallbackMimeType = 'video/mp4',
+  context?: { movieId: number; roomId?: number }
+): Promise<boolean> {
+  if (!isSafeMediaUrl(remoteUrl) || !remoteUrl.startsWith('https://')) {
+    return false;
+  }
+
+  if (activeStreams.size >= MAX_CONCURRENT_STREAMS) {
+    res.status(503).json({ error: 'Streaming capacity reached. Please retry in a moment.' });
+    return true;
+  }
+
+  const upstreamHeaders: Record<string, string> = {
+    'User-Agent': 'WatchPartyActivity/1.0',
+  };
+  const rangeHeader = req.headers.range;
+  if (typeof rangeHeader === 'string' && /^bytes=\d*-\d*$/.test(rangeHeader.trim())) {
+    upstreamHeaders.Range = rangeHeader.trim();
+  }
+
+  const abortController = new AbortController();
+  const timeout = setTimeout(() => abortController.abort(), 30_000);
+
+  let upstream: globalThis.Response;
+  try {
+    upstream = await fetch(remoteUrl, {
+      headers: upstreamHeaders,
+      redirect: 'follow',
+      signal: abortController.signal,
+    });
+  } catch {
+    clearTimeout(timeout);
+    return false;
+  }
+  clearTimeout(timeout);
+
+  if (!upstream.ok && upstream.status !== 206) {
+    if (upstream.status === 416) {
+      res.status(416).end();
+      return true;
+    }
+    return false;
+  }
+
+  const contentType = upstream.headers.get('content-type') || fallbackMimeType;
+  const contentLength = upstream.headers.get('content-length');
+  const contentRange = upstream.headers.get('content-range');
+
+  res.status(upstream.status);
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  if (contentLength) res.setHeader('Content-Length', contentLength);
+  if (contentRange) res.setHeader('Content-Range', contentRange);
+
+  if (!upstream.body) {
+    res.end();
+    return true;
+  }
+
+  const nodeStream = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream);
+  const streamId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  const cleanup = () => {
+    activeStreams.delete(streamId);
+    if (!nodeStream.destroyed) nodeStream.destroy();
+    abortController.abort();
+  };
+
+  if (context) {
+    activeStreams.set(streamId, {
+      id: streamId,
+      movieId: context.movieId,
+      roomId: context.roomId,
+      abort: () => {
+        cleanup();
+        if (!res.writableEnded) res.end();
+      },
+    });
+  }
+
+  req.on('close', cleanup);
+  res.on('finish', cleanup);
+  nodeStream.on('error', () => {
+    cleanup();
+    if (!res.headersSent) {
+      res.status(502).end();
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+  nodeStream.pipe(res);
+  return true;
+}
+
+/**
+ * Proxies safe HTTPS poster/avatar images through our own origin so Discord's iframe CSP
+ * does not block external poster or avatar domains.
+ */
+export async function proxyRemoteImage(res: Response, imageUrl: string): Promise<void> {
+  if (!isSafeMediaUrl(imageUrl) || !imageUrl.startsWith('https://')) {
+    res.status(400).json({ error: 'Invalid image URL.' });
+    return;
+  }
+  const abortController = new AbortController();
+  const timeout = setTimeout(() => abortController.abort(), 12_000);
+  try {
+    const upstream = await fetch(imageUrl, {
+      headers: { 'User-Agent': 'WatchPartyActivity/1.0' },
+      redirect: 'follow',
+      signal: abortController.signal,
+    });
+    clearTimeout(timeout);
+    if (!upstream.ok) {
+      res.status(404).end();
+      return;
+    }
+    const ct = upstream.headers.get('content-type') || '';
+    if (!ct.toLowerCase().startsWith('image/')) {
+      res.status(415).end();
+      return;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.setHeader('Content-Type', ct);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.status(200).send(buf);
+  } catch {
+    clearTimeout(timeout);
+    if (!res.headersSent) res.status(502).end();
+  }
 }
 
 /**

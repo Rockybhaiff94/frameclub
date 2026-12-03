@@ -95,8 +95,8 @@ export function buildHeroSlides(
       id: `rated-${movie.id}`,
       kind: 'highest_rated',
       spotlightLabel: matchingRoom
-        ? `Highest Rated · ${rating.toFixed(1)} ★ · Live Now (${matchingRoom.viewerCount})`
-        : `Highest Rated · ${rating.toFixed(1)} ★ · ${movie.likesCount.toLocaleString()} likes`,
+        ? `Live Watch Party · ${matchingRoom.viewerCount} watching in ${matchingRoom.code}`
+        : `${movie.publisherName} · ${movie.genre}`,
       movie,
       liveRoom: matchingRoom,
       rating,

@@ -12,6 +12,7 @@ export type DiscordLayoutMode = 'focused' | 'pip' | 'grid';
 export interface DiscordActivityContext {
   inDiscord: boolean;
   ready: boolean;
+  sdkStatus: 'connected' | 'fallback' | 'standalone';
   platform: 'desktop' | 'mobile' | 'web';
   instanceId: string | null;
   channelId: string | null;
@@ -137,6 +138,7 @@ export async function initializeDiscordActivity(handlers: {
       context: {
         inDiscord: false,
         ready: true,
+        sdkStatus: 'standalone',
         platform: env.platform,
         instanceId: null,
         channelId: null,
@@ -157,6 +159,7 @@ export async function initializeDiscordActivity(handlers: {
       context: {
         inDiscord: true,
         ready: false,
+        sdkStatus: 'fallback',
         platform: env.platform,
         instanceId: env.instanceId,
         channelId: env.channelId,
@@ -166,19 +169,40 @@ export async function initializeDiscordActivity(handlers: {
         layoutMode: 'focused',
         user: null,
         participants: [],
-        error: 'VITE_DISCORD_CLIENT_ID is not configured for this Discord Activity.',
+        error: null,
       },
     };
   }
 
+  let handshakeTimer: ReturnType<typeof setInterval> | null = null;
   try {
     const discordSdk = new DiscordSDK(clientId, { disableConsoleLogOverride: true });
     activeSdk = discordSdk;
+
+    // Ensure targetOrigin is valid when referrer is missing or self-referential (e.g. reload)
+    const sdkInternals = discordSdk as unknown as {
+      sourceOrigin?: string;
+      handshake?: () => void;
+    };
+    const ref = typeof document !== 'undefined' ? document.referrer : '';
+    const isDiscordRef = /^https:\/\/([a-z0-9-]+\.)?discord(app)?\.com\//i.test(ref);
+    if (!isDiscordRef) {
+      sdkInternals.sourceOrigin = '*';
+      sdkInternals.handshake?.();
+    }
+
+    // Retry HANDSHAKE every 1s until Discord RPC host replies with READY
+    handshakeTimer = setInterval(() => {
+      sdkInternals.handshake?.();
+    }, 1000);
+
     await withTimeout(
       discordSdk.ready(),
-      8000,
-      'Discord Activity handshake timed out. Verify your URL Mapping in Discord Developer Portal.'
+      12000,
+      'Discord SDK handshake timed out.'
     );
+    clearInterval(handshakeTimer);
+    handshakeTimer = null;
 
     // Authorize through Discord Embedded App SDK -> exchange code securely on server
     const { code } = await withTimeout(
@@ -291,6 +315,7 @@ export async function initializeDiscordActivity(handlers: {
       context: {
         inDiscord: true,
         ready: true,
+        sdkStatus: 'connected',
         platform: env.platform,
         instanceId: discordSdk.instanceId,
         channelId: discordSdk.channelId,
@@ -304,10 +329,12 @@ export async function initializeDiscordActivity(handlers: {
       },
     };
   } catch (err) {
+    if (handshakeTimer) clearInterval(handshakeTimer);
     return {
       context: {
         inDiscord: true,
         ready: false,
+        sdkStatus: 'fallback',
         platform: env.platform,
         instanceId: env.instanceId,
         channelId: env.channelId,
@@ -317,7 +344,7 @@ export async function initializeDiscordActivity(handlers: {
         layoutMode: 'focused',
         user: null,
         participants: [],
-        error: err instanceof Error ? err.message : 'Unable to connect to Discord Activity SDK.',
+        error: err instanceof Error ? err.message : 'Discord SDK unavailable.',
       },
     };
   }

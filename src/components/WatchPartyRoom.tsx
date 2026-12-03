@@ -793,9 +793,9 @@ export function WatchPartyRoom({
   }
 
   return (
-    <div className="mx-auto max-w-[1440px] px-4 py-5 sm:px-6 lg:px-8">
+    <div className="mx-auto max-w-[1280px] px-3 py-4 sm:px-5 lg:px-6">
       {/* Room Header Bar */}
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-4 border-b-2 border-[#1C1917] pb-4">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3 border-b-2 border-[#1C1917] pb-3">
         <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
@@ -1150,7 +1150,7 @@ export function WatchPartyRoom({
         </div>
 
         {/* Right Sidebar: Paper Notebook Chat / Viewers / Host Settings */}
-        <aside className="paper-panel flex h-[560px] flex-col overflow-hidden rounded-2xl lg:col-span-4 lg:h-[640px]">
+        <aside className="paper-panel flex h-[440px] flex-col overflow-hidden rounded-2xl lg:col-span-4 lg:h-[520px]">
           <div
             role="tablist"
             aria-label="Watch party panel tabs"

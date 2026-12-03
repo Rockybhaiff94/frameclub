@@ -47,6 +47,7 @@ export default function App() {
   const [discord, setDiscord] = useState<DiscordActivityContext>({
     inDiscord: false,
     ready: false,
+    sdkStatus: 'standalone',
     platform: 'web',
     instanceId: null,
     channelId: null,
@@ -63,6 +64,7 @@ export default function App() {
   const [movies, setMovies] = useState<MovieItem[]>([]);
   const [liveRooms, setLiveRooms] = useState<WatchRoomSummary[]>([]);
   const [activeRoom, setActiveRoom] = useState<WatchRoomDetail | null>(null);
+  const [headerAvatarError, setHeaderAvatarError] = useState(false);
 
   // Modals & notifications
   const [createModalMovieId, setCreateModalMovieId] = useState<number | null>(null);
@@ -271,6 +273,27 @@ export default function App() {
     };
   }, [activeRoom, currentUser, handleJoinRoom, notify]);
 
+  const handleRetryDiscordSdk = useCallback(async () => {
+    const discordInit = await initializeDiscordActivity({
+      onParticipantsUpdate: (participants) => {
+        setDiscord((prev) => ({ ...prev, participants }));
+      },
+      onLayoutModeUpdate: (layoutMode) => {
+        setDiscord((prev) => ({ ...prev, layoutMode }));
+      },
+    });
+    setDiscord(discordInit.context);
+    if (discordInit.sessionToken) {
+      setAuthToken(discordInit.sessionToken);
+      const me = await api.getMe();
+      setCurrentUser(me.user);
+      setHeaderAvatarError(false);
+      notify('Discord SDK connected.');
+    } else {
+      notify('Discord SDK is running in iframe guest mode.');
+    }
+  }, [notify]);
+
   const handleConnectGoogleDrive = async () => {
     const result = await signInWithGoogleDrive();
     setAuthToken(result.idToken);
@@ -420,9 +443,9 @@ export default function App() {
 
   return (
     <div className="min-h-screen text-[#1C1917]">
-      {/* Strict 3-Zone Top Bar Contract — Paper & Ink Edition */}
+      {/* Strict 3-Zone Top Bar Contract — Paper & Ink Edition (Sized for Discord Iframe) */}
       <header className="sticky top-0 z-40 border-b-2 border-[#1C1917] bg-[#FAF6EE]/95 backdrop-blur-sm">
-        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
+        <div className="mx-auto flex h-14 max-w-[1280px] items-center justify-between gap-4 px-3 sm:px-5 lg:px-6">
           {/* Zone 1: Single-line Hand-Inked Wordmark */}
           <button
             type="button"
@@ -431,7 +454,7 @@ export default function App() {
               setNav('home');
               window.scrollTo({ top: 0, behavior: 'instant' });
             }}
-            className="font-display text-xl font-extrabold tracking-tight text-[#1C1917] underline decoration-[#E04332] decoration-[3px] underline-offset-4 whitespace-nowrap shrink-0"
+            className="font-display text-lg font-extrabold tracking-tight text-[#1C1917] underline decoration-[#E04332] decoration-[3px] underline-offset-4 whitespace-nowrap shrink-0 sm:text-xl"
           >
             Watch Party
           </button>
@@ -439,7 +462,7 @@ export default function App() {
           {/* Zone 2: 5 Clean Single-Line Nav Links */}
           <nav
             aria-label="Primary navigation"
-            className="hidden items-center gap-7 md:flex"
+            className="hidden items-center gap-5 md:flex lg:gap-7"
           >
             {NAV_ITEMS.map((item) => {
               const isActive = !activeRoom && nav === item.id;
@@ -453,7 +476,7 @@ export default function App() {
                     window.scrollTo({ top: 0, behavior: 'instant' });
                   }}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`relative py-1 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  className={`relative py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 lg:text-sm ${
                     isActive
                       ? 'text-[#1C1917]'
                       : 'text-[#57534E] hover:text-[#1C1917]'
@@ -461,22 +484,56 @@ export default function App() {
                 >
                   {item.label}
                   {isActive && (
-                    <span className="absolute inset-x-0 -bottom-[21px] h-[3px] rounded-full bg-[#E04332]" />
+                    <span className="absolute inset-x-0 -bottom-[17px] h-[3px] rounded-full bg-[#E04332]" />
                   )}
                 </button>
               );
             })}
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Host Party Action + Logged-in User Profile Image */}
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => handleOpenCreateModal()}
-              className="paper-btn-primary inline-flex h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-bold whitespace-nowrap shrink-0"
+              className="paper-btn-primary inline-flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold whitespace-nowrap shrink-0"
             >
-              <Plus className="h-4 w-4" aria-hidden="true" />
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Host Party</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setActiveRoom(null);
+                setNav('profile');
+                window.scrollTo({ top: 0, behavior: 'instant' });
+              }}
+              aria-label={`Open profile for ${currentUser.displayName}`}
+              title={`${currentUser.displayName} (${
+                discord.inDiscord && discord.sdkStatus === 'connected'
+                  ? 'Discord SDK'
+                  : currentUser.provider
+              })`}
+              className={`inline-flex h-9 items-center gap-2 rounded-xl border-2 border-[#1C1917] bg-[#FFFDF8] p-1 pr-2.5 shadow-[2px_2px_0px_#1C1917] transition-colors hover:bg-[#F3ECDE] ${
+                !activeRoom && nav === 'profile' ? 'bg-[#F4B83A]/40' : ''
+              }`}
+            >
+              {currentUser.avatarUrl && !headerAvatarError ? (
+                <img
+                  src={resolveProxiedPath(currentUser.avatarUrl)}
+                  alt={currentUser.displayName}
+                  onError={() => setHeaderAvatarError(true)}
+                  className="h-6 w-6 rounded-lg border border-[#1C1917] object-cover"
+                />
+              ) : (
+                <span className="flex h-6 w-6 items-center justify-center rounded-lg border border-[#1C1917] bg-[#F4B83A] font-display text-xs font-extrabold text-[#1C1917]">
+                  {currentUser.displayName.slice(0, 1).toUpperCase()}
+                </span>
+              )}
+              <span className="hidden max-w-[96px] truncate text-xs font-bold text-[#1C1917] sm:inline">
+                {currentUser.displayName}
+              </span>
             </button>
           </div>
         </div>
@@ -484,7 +541,7 @@ export default function App() {
         {/* Compact Mobile Navigation Row (5 items fit cleanly on 390px) */}
         <nav
           aria-label="Mobile navigation"
-          className="flex items-center justify-between gap-2 border-t-2 border-[#1C1917]/15 bg-[#F3ECDE] px-4 py-2 md:hidden"
+          className="flex items-center justify-between gap-2 border-t-2 border-[#1C1917]/15 bg-[#F3ECDE] px-4 py-1.5 md:hidden"
         >
           {NAV_ITEMS.map((item) => {
             const isActive = !activeRoom && nav === item.id;
@@ -511,16 +568,6 @@ export default function App() {
           })}
         </nav>
       </header>
-
-      {/* Discord SDK Failure Banner (only when launched inside Discord with misconfigured client ID) */}
-      {discord.error && (
-        <div
-          role="alert"
-          className="border-b-2 border-[#1C1917] bg-[#F4B83A]/35 px-4 py-2.5 text-center text-xs font-semibold text-[#1C1917]"
-        >
-          Discord Activity SDK: {discord.error}
-        </div>
-      )}
 
       {/* Main Content */}
       <main>
@@ -609,6 +656,7 @@ export default function App() {
             onProfileUpdated={(u) => setCurrentUser(u)}
             onConnectGoogleDrive={handleConnectGoogleDrive}
             onConnectDiscordPopup={handleConnectDiscordPopup}
+            onRetryDiscordSdk={handleRetryDiscordSdk}
             onStartParty={(m) => handleOpenCreateModal(m)}
             onOpenWatchlist={() => {
               setNav('watchlist');

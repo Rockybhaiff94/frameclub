@@ -58,6 +58,8 @@ import {
   fetchGoogleDriveFileMeta,
   listGoogleDriveVideos,
   proxyGoogleDriveStream,
+  proxyRemoteImage,
+  proxyRemoteVideoStream,
   streamLocalMediaFile,
 } from './src/server/driveProxy.ts';
 import {
@@ -65,7 +67,7 @@ import {
   getMovieCatalogForUser,
   listPublicLiveRooms,
 } from './src/server/roomsService.ts';
-import { ensureSeedData } from './src/server/seed.ts';
+import { ensureSeedData, OPEN_CINEMA_STREAM_MAP } from './src/server/seed.ts';
 import {
   fallbackStore,
   isDbConnectionError,
@@ -1060,11 +1062,12 @@ export async function createApp() {
         ? meta.mimeType.replace('video/', '').toUpperCase()
         : 'MP4';
 
-      const fallbackPoster = '/src/assets/images/paper_harbor_rain_1795884510085.jpg';
       const safePoster =
         (customPosterUrl && isSafeMediaUrl(customPosterUrl) ? customPosterUrl : null) ??
-        (meta.thumbnailLink && isSafeMediaUrl(meta.thumbnailLink) ? meta.thumbnailLink : null) ??
-        fallbackPoster;
+        (meta.thumbnailLink && isSafeMediaUrl(meta.thumbnailLink)
+          ? `/api/media/image?url=${encodeURIComponent(meta.thumbnailLink)}`
+          : null) ??
+        '';
 
       const slugBase = title
         .toLowerCase()
@@ -2044,7 +2047,99 @@ export async function createApp() {
     }
   });
 
-  // Secure HTTP Range video stream endpoint (Google Drive proxy OR local Open Cinema reel)
+  // Safe same-origin image proxy for posters & Discord avatars inside Discord's iframe CSP
+  app.get('/api/media/image', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).end();
+      return;
+    }
+    await proxyRemoteImage(res, rawUrl);
+  });
+
+  // Publish a direct HTTPS video URL (MP4 / WebM / MOV) to the user's library for Watch Party hosting
+  app.post('/api/movies/url', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      await ensureSeedData();
+      const user = req.authUser!;
+      const videoUrl = typeof req.body?.videoUrl === 'string' ? req.body.videoUrl.trim() : '';
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      const description =
+        typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+      const genre = typeof req.body?.genre === 'string' ? req.body.genre.trim() : 'Independent';
+      const posterUrl = typeof req.body?.posterUrl === 'string' ? req.body.posterUrl.trim() : '';
+      const visibility =
+        req.body?.visibility === 'private' || req.body?.visibility === 'unlisted'
+          ? req.body.visibility
+          : 'public';
+
+      if (!videoUrl || !videoUrl.startsWith('https://') || !isSafeMediaUrl(videoUrl)) {
+        res.status(400).json({ error: 'Enter a valid public HTTPS video URL (MP4, WebM, or MOV).' });
+        return;
+      }
+      if (title.length < 2 || title.length > 100) {
+        res.status(400).json({ error: 'Title must be between 2 and 100 characters.' });
+        return;
+      }
+      if (!req.body?.sharingConsentConfirmed) {
+        res.status(400).json({ error: 'Confirm you have permission to share this video.' });
+        return;
+      }
+
+      const safePoster =
+        posterUrl && posterUrl.startsWith('https://') && isSafeMediaUrl(posterUrl)
+          ? `/api/media/image?url=${encodeURIComponent(posterUrl)}`
+          : '';
+      const slugBase = title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/(^-|-$)/g, '')
+        .slice(0, 48);
+      const slug = `${slugBase || 'video'}-${crypto.randomBytes(3).toString('hex')}`;
+      const mimeType = videoUrl.toLowerCase().includes('.webm')
+        ? 'video/webm'
+        : videoUrl.toLowerCase().includes('.mov')
+          ? 'video/quicktime'
+          : 'video/mp4';
+
+      const memUser = fallbackStore.upsertUser({
+        uid: user.uid,
+        username: user.username,
+        displayName: user.displayName,
+        email: user.email,
+        avatarUrl: user.avatarUrl,
+      });
+
+      const created = fallbackStore.publishDriveMovie({
+        slug,
+        title,
+        description: description || `Direct video stream shared by ${user.displayName}.`,
+        genre: genre || 'Independent',
+        releaseYear: new Date().getFullYear(),
+        durationSec: 600,
+        posterUrl: safePoster,
+        backdropUrl: safePoster,
+        sourceType: 'open_cinema',
+        driveFileRecordId: null,
+        publisherUserId: memUser.id,
+        publisherName: user.displayName,
+        visibility,
+        sharingConsentConfirmed: true,
+        mediaFormat: mimeType.replace('video/', '').toUpperCase(),
+        qualityLabel: 'HD Stream',
+        audioTracks: ['Original Stereo'],
+        subtitleTracks: [],
+      });
+      fallbackStore.customStreamUrls.set(created.id, { url: videoUrl, mimeType });
+
+      res.status(201).json({ movie: fallbackStore.formatMovieItem(created, user.id) });
+    } catch (error) {
+      console.error('POST /api/movies/url failed:', error);
+      res.status(500).json({ error: 'Unable to publish video URL.' });
+    }
+  });
+
+  // Secure HTTP Range video stream endpoint (Google Drive proxy OR Open Cinema / direct video stream)
   app.get('/api/movies/:id/stream', async (req, res) => {
     try {
       const movieId = Number.parseInt(String(req.params.id), 10);
@@ -2060,18 +2155,31 @@ export async function createApp() {
         return;
       }
 
-      const serveFallbackStream = () => {
+      const streamOpenOrFallback = async (id: number, slug: string) => {
+        const remote =
+          fallbackStore.customStreamUrls.get(id) ?? OPEN_CINEMA_STREAM_MAP.get(slug);
+        if (remote) {
+          const ok = await proxyRemoteVideoStream(req, res, remote.url, remote.mimeType, {
+            movieId: id,
+            roomId: verified.roomId,
+          });
+          if (ok) return;
+        }
+        const localPath = path.resolve(process.cwd(), 'public', 'media', 'cinema_reel.mp4');
+        streamLocalMediaFile(req, res, localPath, { movieId: id, roomId: verified.roomId });
+      };
+
+      const serveFallbackStream = async () => {
         const movie = fallbackStore.movies.get(movieId);
         if (!movie || movie.revokedAt) {
           res.status(404).json({ error: 'Movie not found or access revoked.' });
           return;
         }
-        const localPath = path.resolve(process.cwd(), 'public', 'media', 'cinema_reel.mp4');
-        streamLocalMediaFile(req, res, localPath, { movieId: movie.id, roomId: verified.roomId });
+        await streamOpenOrFallback(movie.id, movie.slug);
       };
 
       if (isUsingFallbackStore()) {
-        serveFallbackStream();
+        await serveFallbackStream();
         return;
       }
 
@@ -2145,13 +2253,11 @@ export async function createApp() {
           return;
         }
 
-        // Open Cinema showcase MP4 with HTTP 206 Partial Content byte-range seeking
-        const localPath = path.resolve(process.cwd(), 'public', 'media', 'cinema_reel.mp4');
-        streamLocalMediaFile(req, res, localPath, { movieId: movie.id, roomId: verified.roomId });
+        await streamOpenOrFallback(movie.id, movie.slug);
       } catch (dbErr) {
         if (isDbConnectionError(dbErr)) {
           markDbFallbackActive();
-          serveFallbackStream();
+          await serveFallbackStream();
           return;
         }
         throw dbErr;
@@ -3525,7 +3631,7 @@ export async function createApp() {
             id: h.id,
             movieId: h.movieId,
             movieTitle: m?.title ?? 'Removed Movie',
-            moviePosterUrl: m?.posterUrl ?? '/src/assets/images/paper_harbor_rain_1795884510085.jpg',
+            moviePosterUrl: m?.posterUrl ?? '',
             movieGenre: m?.genre ?? 'Cinema',
             roomId: h.roomId,
             roomCode: h.roomCode,

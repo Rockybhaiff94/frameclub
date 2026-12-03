@@ -99,13 +99,17 @@ export async function buildUserProfile(
     }));
     const activeAcc = driveAccounts.find((a) => a.driveConnected) ?? null;
 
+    const safeAvatar =
+      u.avatarUrl && u.avatarUrl.startsWith('https://')
+        ? `/api/media/image?url=${encodeURIComponent(u.avatarUrl)}`
+        : u.avatarUrl;
     return {
       id: u.id,
       uid: u.uid,
       username: u.username,
       displayName: u.displayName,
       email: u.email,
-      avatarUrl: u.avatarUrl,
+      avatarUrl: safeAvatar,
       provider,
       driveConnected: Boolean(activeAcc),
       driveEmail: activeAcc?.email ?? null,
