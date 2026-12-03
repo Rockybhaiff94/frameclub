@@ -183,6 +183,28 @@ export class WatchPartyWsHub {
     };
   }
 
+  public applyPlaybackSnapshot(
+    roomCode: string,
+    snap: {
+      isPlaying: boolean;
+      positionSec: number;
+      playbackRate: number;
+      lastSyncAtMs: number;
+      durationSec: number;
+    }
+  ): void {
+    const rt = this.rooms.get(roomCode);
+    if (!rt) return;
+    rt.playback = {
+      movieId: rt.playback.movieId,
+      isPlaying: snap.isPlaying,
+      positionSec: snap.positionSec,
+      playbackRate: snap.playbackRate,
+      lastSyncAtMs: snap.lastSyncAtMs,
+      durationSec: snap.durationSec,
+    };
+  }
+
   public broadcastLobbyRefresh(): void {
     const payload = JSON.stringify({ type: 'lobby:updated', serverNowMs: Date.now() });
     for (const client of this.clients) {

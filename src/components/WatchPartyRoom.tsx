@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
+  Captions,
   Check,
   Copy,
   Crown,
+  Languages,
   Loader2,
   Maximize2,
   MessageSquare,
@@ -32,7 +34,7 @@ import type {
   UserProfile,
   WatchRoomDetail,
 } from '../types';
-import { api, getAuthToken } from '../lib/api';
+import { api, ApiError, getAuthToken } from '../lib/api';
 import {
   openDiscordInviteDialog,
   resolveProxiedPath,
@@ -105,6 +107,19 @@ export function WatchPartyRoom({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [pipPreviewMode, setPipPreviewMode] = useState<boolean>(false);
   const [driftLabel, setDriftLabel] = useState<string>('Synced');
+
+  // Language, audio track & subtitle selector state
+  const [showLanguageMenu, setShowLanguageMenu] = useState<boolean>(false);
+  const [nativeAudioTracks, setNativeAudioTracks] = useState<
+    { index: number; label: string; language: string; enabled: boolean }[]
+  >([]);
+  const [selectedLanguage, setSelectedLanguage] = useState<string>(
+    initialRoom.selectedLanguage || initialRoom.movie.audioTracks?.[0] || 'Original Stereo'
+  );
+  const [customSubtitles, setCustomSubtitles] = useState<
+    { id: string; label: string; src: string; active: boolean }[]
+  >([]);
+  const [leavingRoom, setLeavingRoom] = useState<boolean>(false);
 
   // Invite & host settings UI state
   const [showInvitePanel, setShowInvitePanel] = useState<boolean>(false);
@@ -230,6 +245,10 @@ export function WatchPartyRoom({
         try {
           const snap = await api.syncRoom(initialRoom.code);
           if (closedByCleanup) return;
+          if (snap.status === 'ended') {
+            onRoomClosed('This watch party session has ended.');
+            return;
+          }
           setWsConnected(true);
           setReconnecting(false);
           if (typeof snap.playback.serverNowMs === 'number') {
@@ -239,18 +258,25 @@ export function WatchPartyRoom({
           syncVideoElement(snap.playback, false);
           setParticipants(snap.participants);
           setMessages(snap.messages);
+          if (snap.selectedLanguage) {
+            setSelectedLanguage(snap.selectedLanguage);
+          }
           setRoom((prev) => ({
             ...prev,
             hostUserId: snap.hostUserId,
             visibility: snap.visibility,
             accessMode: snap.accessMode,
             allowMemberInvites: snap.allowMemberInvites,
+            selectedLanguage: snap.selectedLanguage ?? prev.selectedLanguage,
           }));
           for (const r of snap.reactions) {
             pushReaction(r.id, r.emoji, r.authorName);
           }
         } catch (err) {
-          if (err instanceof Error && err.message.toLowerCase().includes('ended')) {
+          if (
+            err instanceof ApiError &&
+            (err.status === 410 || err.data?.roomEnded === true)
+          ) {
             onRoomClosed('This watch party session has ended.');
           }
         }
@@ -415,9 +441,6 @@ export function WatchPartyRoom({
       closedByCleanup = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (httpPollTimer) clearInterval(httpPollTimer);
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'room:leave' }));
-      }
       wsRef.current?.close();
     };
   }, [currentUser.id, initialRoom.code, onNotify, onRoomClosed, syncVideoElement]);
@@ -717,6 +740,99 @@ export function WatchPartyRoom({
     }
   };
 
+  const handleLeaveRoomClick = async () => {
+    if (leavingRoom) return;
+    setLeavingRoom(true);
+    try {
+      await api.leaveRoom(room.code).catch(() => {});
+    } finally {
+      setLeavingRoom(false);
+      onLeave();
+    }
+  };
+
+  const inspectNativeAudioTracks = (v: HTMLVideoElement) => {
+    const audioList = (
+      v as HTMLVideoElement & {
+        audioTracks?: {
+          length: number;
+          [index: number]: { label?: string; language?: string; enabled: boolean };
+        };
+      }
+    ).audioTracks;
+    if (!audioList || audioList.length === 0) {
+      setNativeAudioTracks([]);
+      return;
+    }
+    const items: { index: number; label: string; language: string; enabled: boolean }[] = [];
+    for (let i = 0; i < audioList.length; i++) {
+      const tr = audioList[i];
+      items.push({
+        index: i,
+        label: tr.label || tr.language || `Audio Track ${i + 1}`,
+        language: tr.language || '',
+        enabled: tr.enabled,
+      });
+    }
+    setNativeAudioTracks(items);
+  };
+
+  const handleSelectAudioTrack = (label: string, nativeIdx?: number) => {
+    const video = videoRef.current as
+      | (HTMLVideoElement & {
+          audioTracks?: { length: number; [index: number]: { enabled: boolean } };
+        })
+      | null;
+    if (video?.audioTracks && typeof nativeIdx === 'number' && video.audioTracks.length > nativeIdx) {
+      for (let i = 0; i < video.audioTracks.length; i++) {
+        video.audioTracks[i].enabled = i === nativeIdx;
+      }
+      inspectNativeAudioTracks(video);
+      try {
+        video.currentTime = video.currentTime;
+      } catch {
+        // Ignore seek nudge errors on unbuffered streams
+      }
+    }
+    setSelectedLanguage(label);
+    setShowLanguageMenu(false);
+    void api.setRoomLanguage(room.code, label).catch(() => {});
+    onNotify(`Language track set to ${label}.`);
+  };
+
+  const handleLoadSubtitleFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const rawText = await file.text();
+      const vttText = rawText.trimStart().startsWith('WEBVTT')
+        ? rawText
+        : `WEBVTT\n\n${rawText.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')}`;
+      const blob = new Blob([vttText], { type: 'text/vtt' });
+      const blobUrl = URL.createObjectURL(blob);
+      const id = `sub-${Date.now()}`;
+      setCustomSubtitles((prev) => [
+        ...prev.map((s) => ({ ...s, active: false })),
+        { id, label: file.name.replace(/\.(srt|vtt)$/i, ''), src: blobUrl, active: true },
+      ]);
+      setShowLanguageMenu(false);
+      onNotify(`Loaded subtitles: ${file.name}`);
+    } catch {
+      onNotify('Unable to read subtitle file.');
+    }
+  };
+
+  const toggleSubtitleTrack = (targetId: string | null) => {
+    setCustomSubtitles((prev) => prev.map((s) => ({ ...s, active: s.id === targetId })));
+    const video = videoRef.current;
+    if (video) {
+      for (let i = 0; i < video.textTracks.length; i++) {
+        const track = video.textTracks[i];
+        track.mode = targetId && i === customSubtitles.findIndex((s) => s.id === targetId) ? 'showing' : 'hidden';
+      }
+    }
+    setShowLanguageMenu(false);
+  };
+
   const joinedParticipants = participants.filter((p) => p.status === 'joined');
   const pendingParticipants = participants.filter((p) => p.status === 'pending');
   const effectiveDuration = videoDuration || room.movie.durationSec || 48;
@@ -799,12 +915,13 @@ export function WatchPartyRoom({
         <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
-            onClick={onLeave}
+            onClick={() => void handleLeaveRoomClick()}
+            disabled={leavingRoom}
             aria-label="Leave watch party room"
-            className="paper-btn-secondary inline-flex h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-bold whitespace-nowrap"
+            className="paper-btn-secondary inline-flex h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-bold whitespace-nowrap disabled:opacity-60"
           >
             <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-            <span>Leave Room</span>
+            <span>{leavingRoom ? 'Leaving...' : 'Leave Room'}</span>
           </button>
 
           <div className="min-w-0">
@@ -892,6 +1009,7 @@ export function WatchPartyRoom({
                   if (Number.isFinite(v.duration) && v.duration > 0) {
                     setVideoDuration(v.duration);
                   }
+                  inspectNativeAudioTracks(v);
                   setBuffering(false);
                   setVideoError(null);
                   syncVideoElement(playbackRef.current, true);
@@ -912,7 +1030,17 @@ export function WatchPartyRoom({
                   );
                 }}
                 className="h-full w-full object-contain"
-              />
+              >
+                {customSubtitles.map((sub) => (
+                  <track
+                    key={sub.id}
+                    kind="subtitles"
+                    label={sub.label}
+                    src={sub.src}
+                    default={sub.active}
+                  />
+                ))}
+              </video>
 
               {/* Floating Emoji Reactions */}
               <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
@@ -1106,6 +1234,128 @@ export function WatchPartyRoom({
                       {playback.playbackRate}x
                     </span>
                   )}
+
+                  {/* Audio Language & Subtitles Selector */}
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setShowLanguageMenu((prev) => !prev)}
+                      aria-label="Change audio language or subtitles"
+                      aria-expanded={showLanguageMenu}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border-2 border-[#1C1917]/25 bg-[#FAF6EE] px-2.5 text-xs font-bold text-[#1C1917] transition-colors hover:border-[#1C1917] hover:bg-[#F3ECDE]"
+                    >
+                      <Languages className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
+                      <span className="max-w-[84px] truncate">{selectedLanguage}</span>
+                    </button>
+
+                    {showLanguageMenu && (
+                      <div className="paper-panel absolute bottom-11 right-0 z-30 w-64 rounded-xl p-3 text-left text-xs shadow-[4px_4px_0px_#1C1917]">
+                        <p className="font-bold uppercase tracking-wider text-[#57534E]">
+                          Audio Language
+                        </p>
+                        <div className="mt-1.5 space-y-1">
+                          {nativeAudioTracks.length > 0
+                            ? nativeAudioTracks.map((tr) => {
+                                const trackLabel = tr.language
+                                  ? `${tr.label} (${tr.language})`
+                                  : tr.label;
+                                const active = tr.enabled || selectedLanguage === tr.label;
+                                return (
+                                  <button
+                                    key={tr.index}
+                                    type="button"
+                                    onClick={() => handleSelectAudioTrack(tr.label, tr.index)}
+                                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 font-semibold ${
+                                      active
+                                        ? 'bg-[#F4B83A] text-[#1C1917]'
+                                        : 'hover:bg-[#F3ECDE] text-[#1C1917]'
+                                    }`}
+                                  >
+                                    <span className="truncate">{trackLabel}</span>
+                                    {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                                  </button>
+                                );
+                              })
+                            : (room.movie.audioTracks?.length
+                                ? room.movie.audioTracks
+                                : ['Original Stereo']
+                              ).map((langLabel) => {
+                                const active = selectedLanguage === langLabel;
+                                return (
+                                  <button
+                                    key={langLabel}
+                                    type="button"
+                                    onClick={() => handleSelectAudioTrack(langLabel)}
+                                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 font-semibold ${
+                                      active
+                                        ? 'bg-[#F4B83A] text-[#1C1917]'
+                                        : 'hover:bg-[#F3ECDE] text-[#1C1917]'
+                                    }`}
+                                  >
+                                    <span className="truncate">{langLabel}</span>
+                                    {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                                  </button>
+                                );
+                              })}
+                          {nativeAudioTracks.length <= 1 &&
+                            (room.movie.audioTracks?.length ?? 0) > 1 && (
+                              <p className="pt-1 text-[11px] leading-snug text-[#57534E]">
+                                Note: Your browser exposed 1 native audio track for this stream;
+                                multi-track MKV switching depends on browser codec support.
+                              </p>
+                            )}
+                        </div>
+
+                        <div className="mt-3 border-t border-[#1C1917]/15 pt-2.5">
+                          <p className="flex items-center gap-1 font-bold uppercase tracking-wider text-[#57534E]">
+                            <Captions className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Subtitles (.srt / .vtt)</span>
+                          </p>
+                          <div className="mt-1.5 space-y-1">
+                            <button
+                              type="button"
+                              onClick={() => toggleSubtitleTrack(null)}
+                              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1 font-semibold ${
+                                customSubtitles.every((s) => !s.active)
+                                  ? 'bg-[#F3ECDE] text-[#1C1917]'
+                                  : 'hover:bg-[#F3ECDE] text-[#57534E]'
+                              }`}
+                            >
+                              <span>Off</span>
+                            </button>
+                            {customSubtitles.map((sub) => (
+                              <button
+                                key={sub.id}
+                                type="button"
+                                onClick={() => toggleSubtitleTrack(sub.id)}
+                                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1 font-semibold ${
+                                  sub.active
+                                    ? 'bg-[#F4B83A] text-[#1C1917]'
+                                    : 'hover:bg-[#F3ECDE] text-[#1C1917]'
+                                }`}
+                              >
+                                <span className="truncate">{sub.label}</span>
+                                {sub.active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                              </button>
+                            ))}
+                            <label className="paper-btn-secondary mt-1.5 flex w-full cursor-pointer items-center justify-center rounded-lg px-2.5 py-1.5 text-center font-bold">
+                              <span>Load Subtitle File</span>
+                              <input
+                                type="file"
+                                accept=".vtt,.srt,text/vtt"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  void handleLoadSubtitleFile(f);
+                                  e.currentTarget.value = '';
+                                }}
+                                className="sr-only"
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
 
                   <button
                     type="button"

@@ -340,20 +340,27 @@ export default function App() {
     ws.onclose = () => {
       if (!closed && !opened && !pollTimer) {
         pollTimer = setInterval(() => {
-          void api
-            .listLiveRooms()
-            .then((res) => setLiveRooms(res.rooms))
-            .catch(() => {});
+          void refreshCatalogAndRooms();
         }, 10_000);
       }
     };
 
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshCatalogAndRooms();
+      }
+    };
+    window.addEventListener('focus', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+
     return () => {
       closed = true;
       if (pollTimer) clearInterval(pollTimer);
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
       ws.close();
     };
-  }, [activeRoom, currentUser, handleJoinRoom, notify]);
+  }, [activeRoom, currentUser, handleJoinRoom, notify, refreshCatalogAndRooms]);
 
   const handleSupabaseAuthenticated = async (accessToken: string) => {
     setAuthToken(accessToken);

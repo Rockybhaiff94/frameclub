@@ -305,6 +305,7 @@ export const api = {
     genre: string;
     visibility: 'public' | 'unlisted' | 'private';
     posterUrl?: string;
+    audioTracks?: string[];
     accountId?: number;
     sharingConsentConfirmed: boolean;
   }) {
@@ -312,6 +313,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
       includeDriveToken: true,
+    });
+  },
+
+  uploadThumbnail(mimeType: string, dataBase64: string) {
+    return apiFetch<{ thumbnailUrl: string }>('/api/media/thumbnail', {
+      method: 'POST',
+      body: JSON.stringify({ mimeType, dataBase64 }),
     });
   },
 
@@ -433,6 +441,7 @@ export const api = {
     return apiFetch<{
       ok: boolean;
       sessionPreserved: boolean;
+      singleHostEnded?: boolean;
       transferredHostUserId: number | null;
       transferredHostName: string | null;
     }>(`/api/rooms/${encodeURIComponent(code)}/leave`, {
@@ -466,11 +475,22 @@ export const api = {
       visibility: 'public' | 'private';
       accessMode: 'open' | 'approval' | 'invite_only';
       allowMemberInvites: boolean;
+      selectedLanguage?: string | null;
       playback: PlaybackSnapshot;
       participants: RoomParticipantInfo[];
       messages: ChatMessageItem[];
       reactions: { id: string; emoji: string; authorName: string; ts: number }[];
     }>(`/api/rooms/${encodeURIComponent(code)}/sync`);
+  },
+
+  setRoomLanguage(code: string, language: string) {
+    return apiFetch<{ ok: boolean; selectedLanguage: string }>(
+      `/api/rooms/${encodeURIComponent(code)}/language`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ language }),
+      }
+    );
   },
 
   sendPlaybackCommand(

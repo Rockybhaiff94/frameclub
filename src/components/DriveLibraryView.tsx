@@ -17,6 +17,8 @@ import {
 } from 'lucide-react';
 import type { DriveVideoItem, MovieItem, UserProfile } from '../types';
 import { api, ApiError } from '../lib/api';
+import { resolveProxiedPath } from '../lib/discord';
+import { detectAudioLanguagesFromTitle } from '../lib/sessionLifecycle';
 import { formatTimecode } from '../lib/syncEngine';
 import { MediaPoster } from './MediaPoster';
 
@@ -76,6 +78,8 @@ export function DriveLibraryView({
   const [genre, setGenre] = useState('Independent');
   const [visibility, setVisibility] = useState<'public' | 'unlisted' | 'private'>('public');
   const [posterUrl, setPosterUrl] = useState('');
+  const [audioTracksInput, setAudioTracksInput] = useState('Original Stereo');
+  const [uploadingThumb, setUploadingThumb] = useState(false);
   const [sharingConsent, setSharingConsent] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [publishError, setPublishError] = useState<string | null>(null);
@@ -134,14 +138,55 @@ export function DriveLibraryView({
   };
 
   const openPublishModal = (file: DriveVideoItem) => {
+    const cleanTitle = file.name.replace(/\.[^.]+$/, '');
     setSelectedFile(file);
-    setTitle(file.name.replace(/\.[^.]+$/, ''));
+    setTitle(cleanTitle);
     setDescription('');
     setGenre('Independent');
     setVisibility('public');
     setPosterUrl('');
+    setAudioTracksInput(detectAudioLanguagesFromTitle(file.name).join(', '));
     setSharingConsent(false);
     setPublishError(null);
+  };
+
+  const handleThumbnailUpload = async (file: File | undefined) => {
+    if (!file) return;
+    setUploadingThumb(true);
+    setPublishError(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Unable to read thumbnail file.'));
+        reader.readAsDataURL(file);
+      });
+
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Unsupported image format. Please choose JPG, PNG, or WebP.'));
+        el.src = dataUrl;
+      });
+
+      const maxW = 960;
+      const scale = img.width > maxW ? maxW / img.width : 1;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas unavailable for image optimization.');
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      const compressed = canvas.toDataURL('image/jpeg', 0.85);
+      const uploaded = await api.uploadThumbnail('image/jpeg', compressed);
+      setPosterUrl(uploaded.thumbnailUrl);
+      onNotify('Thumbnail uploaded and attached.');
+    } catch (err) {
+      setPublishError(err instanceof Error ? err.message : 'Failed to upload thumbnail.');
+    } finally {
+      setUploadingThumb(false);
+    }
   };
 
   const handlePublish = async (e: FormEvent) => {
@@ -164,6 +209,10 @@ export function DriveLibraryView({
     setPublishing(true);
     setPublishError(null);
     try {
+      const parsedTracks = audioTracksInput
+        .split(/[,+/|]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       await api.publishDriveMovie({
         driveFileId: selectedFile.driveFileId,
         title: title.trim(),
@@ -171,6 +220,7 @@ export function DriveLibraryView({
         genre,
         visibility,
         posterUrl: posterUrl.trim() || undefined,
+        audioTracks: parsedTracks.length > 0 ? parsedTracks : undefined,
         sharingConsentConfirmed: true,
       });
       setSelectedFile(null);
@@ -661,17 +711,67 @@ export function DriveLibraryView({
               </div>
 
               <div>
-                <label htmlFor="pub-poster" className="block text-xs font-bold text-[#1C1917]">
-                  Custom Poster URL (optional HTTPS)
+                <label htmlFor="pub-audio" className="block text-xs font-bold text-[#1C1917]">
+                  Audio Languages (comma-separated, e.g. Hindi, English)
                 </label>
                 <input
-                  id="pub-poster"
-                  type="url"
-                  value={posterUrl}
-                  onChange={(e) => setPosterUrl(e.target.value)}
-                  placeholder="Uses Google Drive thumbnail automatically if blank"
+                  id="pub-audio"
+                  type="text"
+                  value={audioTracksInput}
+                  onChange={(e) => setAudioTracksInput(e.target.value)}
+                  placeholder="Hindi, English"
                   className="paper-input mt-1.5 w-full rounded-xl px-3 py-2 text-sm placeholder:text-[#78716C]"
                 />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="pub-poster" className="block text-xs font-bold text-[#1C1917]">
+                    Custom Thumbnail (Upload Image or HTTPS URL)
+                  </label>
+                  <label className="paper-btn-secondary inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold">
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{uploadingThumb ? 'Uploading...' : 'Upload Thumbnail'}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      disabled={uploadingThumb}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        void handleThumbnailUpload(f);
+                        e.currentTarget.value = '';
+                      }}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+                <input
+                  id="pub-poster"
+                  type="text"
+                  value={posterUrl}
+                  onChange={(e) => setPosterUrl(e.target.value)}
+                  placeholder="Upload an image above or paste an HTTPS poster URL (uses Drive thumbnail if blank)"
+                  className="paper-input mt-1.5 w-full rounded-xl px-3 py-2 text-sm placeholder:text-[#78716C]"
+                />
+                {posterUrl && (
+                  <div className="mt-2 flex items-center gap-3 rounded-xl border border-[#1C1917]/20 bg-[#FAF6EE] p-2">
+                    <img
+                      src={resolveProxiedPath(posterUrl)}
+                      alt="Thumbnail preview"
+                      className="h-12 w-20 rounded-lg border border-[#1C1917]/25 object-cover"
+                    />
+                    <span className="min-w-0 flex-1 truncate text-xs text-[#57534E]">
+                      Custom thumbnail ready
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPosterUrl('')}
+                      className="text-xs font-semibold text-[#E04332] hover:underline"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
               </div>
 
               <label className="flex items-start gap-2.5 rounded-xl border-2 border-[#1C1917]/30 bg-[#F3ECDE] p-3 text-xs text-[#1C1917]">

@@ -10,6 +10,7 @@ import {
   isSafeMediaUrl,
   type DriveSetupTokenPayload,
 } from '../lib/security.ts';
+import { detectAudioLanguagesFromTitle } from '../lib/sessionLifecycle.ts';
 import {
   fallbackStore,
   isDbConnectionError,
@@ -286,6 +287,7 @@ export function publishDriveFileInStore(input: {
   genre?: string;
   visibility?: 'public' | 'unlisted' | 'private';
   customPosterUrl?: string | null;
+  audioTracks?: string[];
 }) {
   const durationSec = input.meta.videoMediaMetadata?.durationMillis
     ? Math.max(1, Math.round(Number(input.meta.videoMediaMetadata.durationMillis) / 1000))
@@ -342,7 +344,10 @@ export function publishDriveFileInStore(input: {
     sharingConsentConfirmed: true,
     mediaFormat,
     qualityLabel,
-    audioTracks: ['Original Stereo'],
+    audioTracks:
+      input.audioTracks && input.audioTracks.length > 0
+        ? input.audioTracks
+        : detectAudioLanguagesFromTitle(`${input.title} ${input.meta.name}`),
     subtitleTracks: [],
   });
 

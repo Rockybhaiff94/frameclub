@@ -46,6 +46,7 @@ export interface MovieItem {
   qualityLabel?: string;
   unlistedToken?: string | null;
   movieToken?: string;
+  audioTracks?: string[];
   isFeatured: boolean;
   createdAt: string;
   isLiked: boolean;
@@ -167,6 +168,7 @@ export interface WatchRoomSummary {
 
 export interface WatchRoomDetail extends WatchRoomSummary {
   allowMemberInvites: boolean;
+  selectedLanguage?: string | null;
   movie: MovieItem;
   playback: PlaybackSnapshot;
   participants: RoomParticipantInfo[];

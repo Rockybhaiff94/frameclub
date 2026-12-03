@@ -43,6 +43,7 @@ import {
   verifyStreamTicket,
 } from './src/lib/security.ts';
 import {
+  detectAudioLanguagesFromTitle,
   evaluateMovieAccess,
   isMovieCompleted,
   sanitizeCustomRoomCode,
@@ -84,6 +85,15 @@ import {
   sbUpsertDiscordAccount,
   sbUpsertGoogleAccount,
 } from './src/server/supabaseUsers.ts';
+import {
+  sbGetThumbnail,
+  sbGetWatchRoom,
+  sbListActivePublishedMovies,
+  sbSaveThumbnail,
+  sbRevokePublishedMovie,
+  sbUpsertPublishedMovie,
+  sbUpsertWatchRoom,
+} from './src/server/supabaseState.ts';
 import {
   cancelStreamsForMovie,
   cancelStreamsForRoom,
@@ -130,7 +140,7 @@ export async function createApp() {
 
   app.use(
     express.json({
-      limit: '512kb',
+      limit: '2mb',
       verify: (req, _res, buf) => {
         (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
       },
@@ -187,6 +197,41 @@ export async function createApp() {
 
   const httpServer = http.createServer(app);
   const wsHub = new WatchPartyWsHub(httpServer);
+
+  const syncRoomStateToSupabase = async (code: string) => {
+    const payload = fallbackStore.buildSupabaseRoomSyncPayload(code, wsHub);
+    if (payload) {
+      await sbUpsertWatchRoom(payload);
+    }
+  };
+
+  const persistPublishedMoviePointer = async (
+    movie: ReturnType<typeof fallbackStore.publishDriveMovie>,
+    publisherUid: string,
+    driveFileMeta: { id: string; mimeType: string; size?: string; googleAccountId: number | null }
+  ) => {
+    await sbUpsertPublishedMovie({
+      movieId: movie.id,
+      slug: movie.slug,
+      publisherUid,
+      publisherName: movie.publisherName,
+      driveFileId: driveFileMeta.id,
+      googleAccountId: driveFileMeta.googleAccountId,
+      mimeType: driveFileMeta.mimeType,
+      sizeBytes: driveFileMeta.size ?? '0',
+      title: movie.title,
+      description: movie.description,
+      genre: movie.genre,
+      releaseYear: movie.releaseYear,
+      durationSec: movie.durationSec,
+      posterUrl: movie.posterUrl,
+      visibility: movie.visibility,
+      unlistedToken: movie.unlistedToken,
+      mediaFormat: movie.mediaFormat,
+      qualityLabel: movie.qualityLabel,
+      audioTracks: movie.audioTracks,
+    });
+  };
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -715,7 +760,7 @@ export async function createApp() {
       const isHttps = appUrl.startsWith('https://');
       res.setHeader(
         'Set-Cookie',
-        `wp_discord_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${isHttps ? '; Secure' : ''}`
+        `wp_discord_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${isHttps ? '; Secure' : ''}`
       );
       res.send(`<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:sans-serif;padding:24px;">
         <script>
@@ -743,8 +788,8 @@ export async function createApp() {
       }
       const token = decodeURIComponent(match[1]);
       const session = verifySessionToken(token);
-      res.setHeader('Set-Cookie', 'wp_discord_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
       if (!session || !session.uid) {
+        res.setHeader('Set-Cookie', 'wp_discord_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
         res.json({ token: null, user: null });
         return;
       }
@@ -1304,6 +1349,15 @@ export async function createApp() {
         genre,
         visibility,
       });
+      const createdMem = fallbackStore.movies.get(movie.id);
+      if (createdMem) {
+        await persistPublishedMoviePointer(createdMem, userRecord.uid, {
+          id: meta.id,
+          mimeType: meta.mimeType,
+          size: meta.size,
+          googleAccountId: resolved.accountId,
+        });
+      }
 
       if (payload.discordUserId) {
         const appOrigin = resolvePublicAppOrigin(req);
@@ -1675,6 +1729,12 @@ export async function createApp() {
       const sharingConsentConfirmed = req.body?.sharingConsentConfirmed === true;
       const customPosterUrl =
         typeof req.body?.posterUrl === 'string' ? req.body.posterUrl.trim() : '';
+      const rawAudioTracks = Array.isArray(req.body?.audioTracks)
+        ? req.body.audioTracks
+            .filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0)
+            .map((t: string) => t.trim().slice(0, 32))
+            .slice(0, 12)
+        : [];
       const accountIdParam =
         typeof req.body?.accountId === 'number' && Number.isFinite(req.body.accountId)
           ? req.body.accountId
@@ -1752,6 +1812,11 @@ export async function createApp() {
       const slug = `${slugBase || 'film'}-${crypto.randomBytes(3).toString('hex')}`;
       const unlistedToken = crypto.randomBytes(10).toString('base64url');
 
+      const detectedTracks =
+        rawAudioTracks.length > 0
+          ? rawAudioTracks
+          : detectAudioLanguagesFromTitle(`${title} ${meta.name}`);
+
       if (isUsingFallbackStore()) {
         const driveRecord = fallbackStore.upsertDriveFile({
           ownerUserId: user.id,
@@ -1783,8 +1848,14 @@ export async function createApp() {
           sharingConsentConfirmed: true,
           mediaFormat,
           qualityLabel,
-          audioTracks: ['Original Stereo'],
+          audioTracks: detectedTracks,
           subtitleTracks: [],
+        });
+        await persistPublishedMoviePointer(created, user.uid, {
+          id: meta.id,
+          mimeType: meta.mimeType,
+          size: meta.size,
+          googleAccountId: resolvedAccountId,
         });
         res.status(201).json({ movie: fallbackStore.formatMovieItem(created, user.id) });
         return;
@@ -1881,8 +1952,13 @@ export async function createApp() {
       const unlistedToken =
         typeof req.query.unlistedToken === 'string' ? req.query.unlistedToken.trim() : '';
 
-      const serveFromFallback = () => {
-        const m = fallbackStore.movies.get(movieId);
+      const serveFromFallback = async () => {
+        let m = fallbackStore.movies.get(movieId);
+        if (!m && isSupabaseUsersConfigured()) {
+          const rows = await sbListActivePublishedMovies();
+          for (const row of rows) fallbackStore.hydratePublishedMovieRow(row);
+          m = fallbackStore.movies.get(movieId);
+        }
         if (!m || m.revokedAt) {
           res.status(404).json({ code: 'MOVIE_UNAVAILABLE', error: 'Movie not found or no longer available.' });
           return;
@@ -1906,7 +1982,7 @@ export async function createApp() {
       };
 
       if (isUsingFallbackStore()) {
-        serveFromFallback();
+        await serveFromFallback();
         return;
       }
 
@@ -2147,6 +2223,7 @@ export async function createApp() {
           res.status(403).json({ error: 'Only the movie owner can remove this movie.' });
           return;
         }
+        await sbRevokePublishedMovie(movieId, req.authUser!.uid);
         cancelStreamsForMovie(movieId);
         await wsHub.notifyMovieRevoked(movieId);
         res.json({ ok: true, driveFilePreserved: true });
@@ -2655,6 +2732,11 @@ export async function createApp() {
   // Issue short-lived signed streaming ticket after enforcing movie & room access control
   const resolveOrRestoreFallbackMovie = async (movieId: number, movieToken?: unknown) => {
     let movie = fallbackStore.movies.get(movieId);
+    if (!movie && isSupabaseUsersConfigured()) {
+      const rows = await sbListActivePublishedMovies();
+      for (const row of rows) fallbackStore.hydratePublishedMovieRow(row);
+      movie = fallbackStore.movies.get(movieId);
+    }
     if (!movie && typeof movieToken === 'string' && movieToken.trim()) {
       const verifiedMovie = verifyMovieToken(movieToken.trim(), movieId);
       if (verifiedMovie) {
@@ -2749,6 +2831,81 @@ export async function createApp() {
       return;
     }
     await proxyRemoteImage(res, rawUrl);
+  });
+
+  // Upload custom movie poster/thumbnail (JPEG/PNG/WEBP, persisted in Supabase wp_thumbnails)
+  app.post('/api/media/thumbnail', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+      const rawBase64 = typeof req.body?.dataBase64 === 'string' ? req.body.dataBase64.trim() : '';
+      if (
+        mimeType !== 'image/jpeg' &&
+        mimeType !== 'image/png' &&
+        mimeType !== 'image/webp'
+      ) {
+        res.status(400).json({ error: 'Thumbnail must be a JPEG, PNG, or WebP image.' });
+        return;
+      }
+      const cleanBase64 = rawBase64.replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '');
+      const buf = Buffer.from(cleanBase64, 'base64');
+      if (!buf.length || buf.length > 1_200_000) {
+        res.status(400).json({ error: 'Thumbnail image must be non-empty and under 1.2 MB.' });
+        return;
+      }
+      // Verify magic bytes for JPEG, PNG, or WEBP
+      const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+      const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+      const isWebp = buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+      if (!isJpeg && !isPng && !isWebp) {
+        res.status(400).json({ error: 'Invalid image file signature.' });
+        return;
+      }
+      const id = crypto.randomBytes(10).toString('hex');
+      fallbackStore.thumbnails.set(id, {
+        mimeType,
+        buffer: buf,
+        ownerUid: req.authUser!.uid,
+      });
+      await sbSaveThumbnail({
+        id,
+        ownerUid: req.authUser!.uid,
+        mimeType,
+        dataBase64: buf.toString('base64'),
+      });
+      res.status(201).json({ thumbnailUrl: `/api/media/thumbnail/${id}` });
+    } catch (error) {
+      console.error('POST /api/media/thumbnail failed:', error);
+      res.status(500).json({ error: 'Failed to save uploaded thumbnail.' });
+    }
+  });
+
+  app.get('/api/media/thumbnail/:id', async (req, res) => {
+    try {
+      const id = String(req.params.id).trim();
+      if (!/^[a-f0-9]{12,40}$/i.test(id)) {
+        res.status(400).end();
+        return;
+      }
+      let item = fallbackStore.thumbnails.get(id);
+      if (!item) {
+        const sbRow = await sbGetThumbnail(id);
+        if (sbRow) {
+          const buf = Buffer.from(sbRow.data_base64, 'base64');
+          item = { mimeType: sbRow.mime_type, buffer: buf, ownerUid: sbRow.owner_uid };
+          fallbackStore.thumbnails.set(id, item);
+        }
+      }
+      if (!item) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', item.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.send(item.buffer);
+    } catch {
+      res.status(500).end();
+    }
   });
 
   // Publish a direct HTTPS video URL (MP4 / WebM / MOV) to the user's library for Watch Party hosting
@@ -3153,6 +3310,7 @@ export async function createApp() {
           return;
         }
         wsHub.broadcastLobbyRefresh();
+        await syncRoomStateToSupabase(created.code);
         const detail = fallbackStore.buildRoomDetail(created.code, hostMem.id, wsHub);
         res.status(201).json({ room: detail });
       };
@@ -3267,7 +3425,7 @@ export async function createApp() {
       } catch (err) {
         if (isDbConnectionError(err)) {
           markDbFallbackActive();
-          createInFallback();
+          await createInFallback();
           return;
         }
         throw err;
@@ -3291,6 +3449,12 @@ export async function createApp() {
         typeof req.body?.discordUserId === 'string' ? req.body.discordUserId.trim() : null;
 
       if (isUsingFallbackStore()) {
+        if (!fallbackStore.rooms.get(code)) {
+          const sbRoom = await sbGetWatchRoom(code);
+          if (sbRoom) {
+            fallbackStore.hydrateWatchRoomRow(sbRoom, wsHub);
+          }
+        }
         const memUser =
           fallbackStore.getUserById(user.id) ??
           fallbackStore.upsertUser({
@@ -3313,6 +3477,7 @@ export async function createApp() {
           return;
         }
         if (outcome.outcome === 'pending') {
+          await syncRoomStateToSupabase(code);
           await wsHub.notifyJoinRequestPending(outcome.roomCode);
           res.status(202).json({ status: 'pending', message: outcome.reason, roomCode: outcome.roomCode });
           return;
@@ -3326,6 +3491,7 @@ export async function createApp() {
           return;
         }
         wsHub.broadcastLobbyRefresh();
+        await syncRoomStateToSupabase(outcome.room.code);
         const detail = fallbackStore.buildRoomDetail(outcome.room.code, memUser.id, wsHub);
         res.json({ status: 'joined', room: detail });
         return;
@@ -3596,6 +3762,7 @@ export async function createApp() {
           allowMemberInvites: room.allowMemberInvites,
           hasPassword: Boolean(room.passwordHash),
         });
+        await syncRoomStateToSupabase(room.code);
         const detail = fallbackStore.buildRoomDetail(room.code, userId, wsHub);
         res.json({ room: detail });
       };
@@ -3910,7 +4077,19 @@ export async function createApp() {
       const userId = req.authUser!.id;
       const detail = await buildRoomDetail(code, userId, wsHub);
       if (!detail) {
-        res.status(404).json({ error: 'Watch room unavailable or ended.' });
+        const localRoom = fallbackStore.rooms.get(code);
+        const sbRow = !localRoom ? await sbGetWatchRoom(code) : null;
+        const isExplicitlyEnded =
+          localRoom?.status === 'ended' || sbRow?.status === 'ended';
+        if (isExplicitlyEnded) {
+          res.status(410).json({
+            roomEnded: true,
+            closeReason: localRoom?.closeReason ?? sbRow?.close_reason ?? 'ended',
+            error: 'Watch party session ended.',
+          });
+          return;
+        }
+        res.status(404).json({ error: 'Watch room sync temporarily unavailable.' });
         return;
       }
       const cutoff = Date.now() - 3500;
@@ -3923,6 +4102,7 @@ export async function createApp() {
         visibility: detail.visibility,
         accessMode: detail.accessMode,
         allowMemberInvites: detail.allowMemberInvites,
+        selectedLanguage: detail.selectedLanguage ?? null,
         playback: detail.playback,
         participants: detail.participants,
         messages: detail.messages,
@@ -3934,6 +4114,35 @@ export async function createApp() {
     }
   });
 
+  app.post('/api/rooms/:code/language', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const code = String(req.params.code).trim().toUpperCase();
+      const language =
+        typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 48) : '';
+      if (!language) {
+        res.status(400).json({ error: 'Language label required.' });
+        return;
+      }
+      if (isUsingFallbackStore()) {
+        if (!fallbackStore.rooms.get(code)) {
+          const sbRow = await sbGetWatchRoom(code);
+          if (sbRow) fallbackStore.hydrateWatchRoomRow(sbRow, wsHub);
+        }
+        const room = fallbackStore.rooms.get(code);
+        if (!room || room.status !== 'active') {
+          res.status(404).json({ error: 'Room not found.' });
+          return;
+        }
+        room.selectedLanguage = language;
+        await syncRoomStateToSupabase(code);
+      }
+      res.json({ ok: true, selectedLanguage: language });
+    } catch (error) {
+      console.error('POST /api/rooms/:code/language failed:', error);
+      res.status(500).json({ error: 'Failed to save room language.' });
+    }
+  });
+
   app.post('/api/rooms/:code/playback', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const code = String(req.params.code).trim().toUpperCase();
@@ -3942,6 +4151,10 @@ export async function createApp() {
       if (action !== 'play' && action !== 'pause' && action !== 'seek' && action !== 'rate') {
         res.status(400).json({ error: 'Invalid playback action.' });
         return;
+      }
+      if (isUsingFallbackStore() && !fallbackStore.rooms.get(code)) {
+        const sbRow = await sbGetWatchRoom(code);
+        if (sbRow) fallbackStore.hydrateWatchRoomRow(sbRow, wsHub);
       }
       const positionSec = typeof req.body?.positionSec === 'number' ? req.body.positionSec : undefined;
       const playbackRate = typeof req.body?.playbackRate === 'number' ? req.body.playbackRate : undefined;
@@ -3955,6 +4168,16 @@ export async function createApp() {
       if (!snapshot) {
         res.status(403).json({ error: 'Only the room host can control synchronized playback.' });
         return;
+      }
+      if (isUsingFallbackStore()) {
+        const memPb = fallbackStore.playback.get(fallbackStore.rooms.get(code)?.id ?? -1);
+        if (memPb) {
+          memPb.isPlaying = snapshot.isPlaying;
+          memPb.positionSec = snapshot.positionSec;
+          memPb.playbackRate = snapshot.playbackRate;
+          memPb.lastSyncAt = new Date(snapshot.lastSyncAtMs);
+        }
+        await syncRoomStateToSupabase(code);
       }
       res.json({ playback: snapshot });
     } catch (error) {
@@ -3989,6 +4212,7 @@ export async function createApp() {
           messageType: 'text',
         });
         wsHub.notifyChatMessage(code, saved);
+        await syncRoomStateToSupabase(code);
         res.status(201).json({ message: saved });
         return;
       }
@@ -4133,6 +4357,11 @@ export async function createApp() {
       const onlineIds = wsHub.getOnlineUserIds(code);
 
       if (isUsingFallbackStore()) {
+        if (!fallbackStore.rooms.get(code)) {
+          const sbRow = await sbGetWatchRoom(code);
+          if (sbRow) fallbackStore.hydrateWatchRoomRow(sbRow, wsHub);
+        }
+        const roomBeforeLeave = fallbackStore.rooms.get(code);
         const outcome = fallbackStore.leaveRoom(
           code,
           userId,
@@ -4145,9 +4374,15 @@ export async function createApp() {
         if (outcome.wasHost && outcome.newHostUserId) {
           await wsHub.notifyHostChanged(code, outcome.newHostUserId, outcome.systemMessage);
         }
+        if (outcome.singleHostEnded && roomBeforeLeave) {
+          cancelStreamsForRoom(roomBeforeLeave.id);
+        }
+        await syncRoomStateToSupabase(code);
+        wsHub.broadcastLobbyRefresh();
         res.json({
           ok: true,
-          sessionPreserved: true,
+          sessionPreserved: !outcome.singleHostEnded,
+          singleHostEnded: outcome.singleHostEnded,
           transferredHostUserId: outcome.newHostUserId,
           transferredHostName: outcome.newHostName,
         });
@@ -4306,12 +4541,17 @@ export async function createApp() {
       const livePos = livePb ? computeExpectedPosition(livePb, Date.now()) : 0;
 
       if (isUsingFallbackStore()) {
+        if (!fallbackStore.rooms.get(code)) {
+          const sbRow = await sbGetWatchRoom(code);
+          if (sbRow) fallbackStore.hydrateWatchRoomRow(sbRow, wsHub);
+        }
         const closed = fallbackStore.closeRoom(code, userId, livePos, 'closed_by_host');
         if (!closed) {
           res.status(403).json({ error: 'Only the host can close this session.' });
           return;
         }
         cancelStreamsForRoom(closed.id);
+        await syncRoomStateToSupabase(closed.code);
         await wsHub.notifyRoomEnded(
           closed.code,
           'The host closed this watch party session. The movie remains available in the library.'

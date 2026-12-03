@@ -170,3 +170,32 @@ export function isMovieCompleted(lastPositionSec: number, durationSec: number): 
   if (!Number.isFinite(lastPositionSec) || lastPositionSec <= 0) return false;
   return lastPositionSec / durationSec >= 0.9;
 }
+
+const KNOWN_LANGUAGE_PATTERNS: { label: string; regex: RegExp }[] = [
+  { label: 'Hindi', regex: /\bhindi\b|\bhin\b/i },
+  { label: 'English', regex: /\benglish\b|\beng\b/i },
+  { label: 'Tamil', regex: /\btamil\b|\btam\b/i },
+  { label: 'Telugu', regex: /\btelugu\b|\btel\b/i },
+  { label: 'Malayalam', regex: /\bmalayalam\b|\bmal\b/i },
+  { label: 'Kannada', regex: /\bkannada\b|\bkan\b/i },
+  { label: 'Japanese', regex: /\bjapanese\b|\bjpn\b/i },
+  { label: 'Korean', regex: /\bkorean\b|\bkor\b/i },
+  { label: 'Spanish', regex: /\bspanish\b|\besp\b|\bspa\b/i },
+  { label: 'French', regex: /\bfrench\b|\bfre\b|\bfra\b/i },
+  { label: 'German', regex: /\bgerman\b|\bger\b|\bdeu\b/i },
+  { label: 'Dual Audio', regex: /\bdual[\s._-]*audio\b|\bmulti[\s._-]*audio\b/i },
+];
+
+/**
+ * Extracts likely audio/dubbing languages from a filename or title
+ * (e.g., "Resident Evil (2026) 1080p Hindi + English.mkv" -> ["Hindi", "English"]).
+ */
+export function detectAudioLanguagesFromTitle(titleOrFilename: string): string[] {
+  const found: string[] = [];
+  for (const item of KNOWN_LANGUAGE_PATTERNS) {
+    if (item.regex.test(titleOrFilename) && !found.includes(item.label)) {
+      found.push(item.label);
+    }
+  }
+  return found.length > 0 ? found : ['Original Stereo'];
+}

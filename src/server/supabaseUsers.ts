@@ -63,9 +63,9 @@ export function isSupabaseUsersConfigured(): boolean {
   return getSupabaseConfig() !== null;
 }
 
-async function sbRequest<T>(
+export async function sbRequest<T>(
   pathWithQuery: string,
-  init: RequestInit & { prefer?: string } = {}
+  init: RequestInit & { prefer?: string; suppressNotFoundLog?: boolean } = {}
 ): Promise<T | null> {
   const cfg = getSupabaseConfig();
   if (!cfg) return null;
@@ -85,7 +85,9 @@ async function sbRequest<T>(
     });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
-      console.error(`Supabase REST ${resp.status} (${pathWithQuery}): ${errText.slice(0, 220)}`);
+      if (!(init.suppressNotFoundLog && (resp.status === 404 || errText.includes('PGRST205')))) {
+        console.error(`Supabase REST ${resp.status} (${pathWithQuery}): ${errText.slice(0, 220)}`);
+      }
       return null;
     }
     const text = await resp.text();

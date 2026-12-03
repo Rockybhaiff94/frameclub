@@ -29,12 +29,43 @@ import {
   isUsingFallbackStore,
   markDbFallbackActive,
 } from './fallbackStore.ts';
+import {
+  sbGetWatchRoom,
+  sbListActivePublishedMovies,
+  sbListActiveWatchRooms,
+} from './supabaseState.ts';
+
+async function syncFallbackMoviesFromSupabase(): Promise<void> {
+  const rows = await sbListActivePublishedMovies();
+  for (const row of rows) {
+    fallbackStore.hydratePublishedMovieRow(row);
+  }
+}
+
+async function syncFallbackRoomsFromSupabase(wsHub: WatchPartyWsHub): Promise<void> {
+  const rows = await sbListActiveWatchRooms();
+  const activeCodes = new Set(rows.map((r) => r.code));
+  for (const row of rows) {
+    fallbackStore.hydrateWatchRoomRow(row, wsHub);
+  }
+  for (const room of fallbackStore.rooms.values()) {
+    if (room.status === 'active' && !activeCodes.has(room.code)) {
+      const remote = await sbGetWatchRoom(room.code);
+      if (remote && remote.status === 'ended') {
+        room.status = 'ended';
+        room.closeReason = remote.close_reason;
+        room.endedAt = remote.ended_at ? new Date(remote.ended_at) : new Date();
+      }
+    }
+  }
+}
 
 export async function getMovieCatalogForUser(
   userId: number | null,
   wsHub: WatchPartyWsHub
 ): Promise<MovieItem[]> {
   if (isUsingFallbackStore()) {
+    await syncFallbackMoviesFromSupabase();
     return fallbackStore.getMovieCatalogForUser(userId, wsHub);
   }
   try {
@@ -143,6 +174,7 @@ export async function getMovieCatalogForUser(
 
 export async function listPublicLiveRooms(wsHub: WatchPartyWsHub): Promise<WatchRoomSummary[]> {
   if (isUsingFallbackStore()) {
+    await syncFallbackRoomsFromSupabase(wsHub);
     return fallbackStore.listPublicLiveRooms(wsHub);
   }
   try {
@@ -255,6 +287,19 @@ export async function buildRoomDetail(
   wsHub: WatchPartyWsHub
 ): Promise<WatchRoomDetail | null> {
   if (isUsingFallbackStore()) {
+    const sbRow = await sbGetWatchRoom(roomCode);
+    if (sbRow) {
+      if (sbRow.status === 'ended') {
+        const localRoom = fallbackStore.rooms.get(roomCode);
+        if (localRoom) {
+          localRoom.status = 'ended';
+          localRoom.closeReason = sbRow.close_reason;
+          localRoom.endedAt = sbRow.ended_at ? new Date(sbRow.ended_at) : new Date();
+        }
+        return null;
+      }
+      fallbackStore.hydrateWatchRoomRow(sbRow, wsHub);
+    }
     return fallbackStore.buildRoomDetail(roomCode, userId, wsHub);
   }
   try {

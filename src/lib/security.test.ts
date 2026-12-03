@@ -22,6 +22,7 @@ import {
 import { buildDriveSetupComponentsV2, IS_COMPONENTS_V2 } from '../server/discordBot';
 import { capByteRangeHeader } from '../server/driveProxy';
 import { fallbackStore } from '../server/fallbackStore';
+import { detectAudioLanguagesFromTitle } from './sessionLifecycle';
 
 test('AES-256-GCM encrypts and decrypts OAuth tokens cleanly and rejects tampering', () => {
   const token = 'ya29.a0AfB_test_google_drive_access_token';
@@ -312,4 +313,42 @@ test('createMovieToken round-trips and restoreMovieFromToken restores Drive movi
   });
   assert.ok(room);
   assert.equal(room?.movieId, 42);
+});
+
+test('detectAudioLanguagesFromTitle extracts dual-audio languages cleanly', () => {
+  assert.deepEqual(
+    detectAudioLanguagesFromTitle('Resident Evil (2026) 1080p Hindi + English.mkv'),
+    ['Hindi', 'English']
+  );
+  assert.deepEqual(detectAudioLanguagesFromTitle('MyHomeClip.mp4'), ['Original Stereo']);
+});
+
+test('single-host leaveRoom cleanly ends the session without leaving an orphaned active room', () => {
+  const host = fallbackStore.upsertUser({
+    uid: 'discord:555444333',
+    username: 'solohost',
+    displayName: 'Solo Host',
+    email: null,
+    avatarUrl: null,
+  });
+  const room = fallbackStore.createRoom({
+    code: 'SOLO99',
+    name: 'Solo Room',
+    movieId: 1,
+    host,
+    visibility: 'public',
+    accessMode: 'open',
+    password: '',
+    allowMemberInvites: true,
+    allowCallMembers: true,
+    allowedCallMemberIds: [],
+    discordInstanceId: null,
+    discordChannelId: null,
+  });
+  assert.ok(room);
+  const outcome = fallbackStore.leaveRoom('SOLO99', host.id, new Set([host.id]), 120, true);
+  assert.equal(outcome.left, true);
+  assert.equal(outcome.wasHost, true);
+  assert.equal(outcome.singleHostEnded, true);
+  assert.equal(fallbackStore.rooms.get('SOLO99')?.status, 'ended');
 });
