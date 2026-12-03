@@ -8,13 +8,16 @@ function getEncryptionKey(): Buffer {
   if (raw && raw.length >= 32) {
     return crypto.createHash('sha256').update(raw).digest();
   }
-  if (process.env.VERCEL) {
-    const seed =
-      process.env.SESSION_SIGNING_SECRET?.trim() ||
-      process.env.DISCORD_CLIENT_SECRET?.trim() ||
-      process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() ||
-      'watchparty-vercel-encryption-fallback';
+  const seed =
+    process.env.SESSION_SIGNING_SECRET?.trim() ||
+    process.env.DISCORD_CLIENT_SECRET?.trim() ||
+    process.env.SUPABASE_SECRET_KEY?.trim() ||
+    process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+  if (seed) {
     return crypto.createHash('sha256').update(`enc:${seed}`).digest();
+  }
+  if (process.env.VERCEL || process.env.RENDER || process.env.NODE_ENV === 'production') {
+    return crypto.createHash('sha256').update('enc:watchparty-vercel-encryption-fallback').digest();
   }
   return EPHEMERAL_ENCRYPTION_KEY;
 }
@@ -24,12 +27,15 @@ function getSigningSecret(): Buffer {
   if (raw && raw.length >= 16) {
     return crypto.createHash('sha256').update(raw).digest();
   }
-  if (process.env.VERCEL) {
-    const seed =
-      process.env.DISCORD_CLIENT_SECRET?.trim() ||
-      process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() ||
-      'watchparty-vercel-signing-fallback';
+  const seed =
+    process.env.DISCORD_CLIENT_SECRET?.trim() ||
+    process.env.SUPABASE_SECRET_KEY?.trim() ||
+    process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+  if (seed) {
     return crypto.createHash('sha256').update(`sig:${seed}`).digest();
+  }
+  if (process.env.VERCEL || process.env.RENDER || process.env.NODE_ENV === 'production') {
+    return crypto.createHash('sha256').update('sig:watchparty-vercel-signing-fallback').digest();
   }
   return EPHEMERAL_SIGNING_SECRET;
 }
