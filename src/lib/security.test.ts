@@ -18,6 +18,7 @@ import {
   verifyStreamTicket,
 } from './security';
 import { buildDriveSetupComponentsV2, IS_COMPONENTS_V2 } from '../server/discordBot';
+import { capByteRangeHeader } from '../server/driveProxy';
 import { fallbackStore } from '../server/fallbackStore';
 
 test('AES-256-GCM encrypts and decrypts OAuth tokens cleanly and rejects tampering', () => {
@@ -242,4 +243,12 @@ test('upsertDriveFile preserves sharingAuthorized across file list refreshes and
   assert.equal(decoded?.driveFileId, 'driveFile_abc123xyz');
   assert.equal(decoded?.ownerUid, 'discord:9988776655');
   assert.equal(decoded?.mimeType, 'video/x-matroska');
+});
+
+test('capByteRangeHeader clamps unbounded or oversized ranges for serverless streaming', () => {
+  assert.equal(capByteRangeHeader(undefined, 3_500_000), 'bytes=0-3499999');
+  assert.equal(capByteRangeHeader('bytes=0-', 3_500_000), 'bytes=0-3499999');
+  assert.equal(capByteRangeHeader('bytes=1000-2000', 3_500_000), 'bytes=1000-2000');
+  assert.equal(capByteRangeHeader('bytes=1000-99999999', 3_500_000), 'bytes=1000-3500999');
+  assert.equal(capByteRangeHeader('bytes=-512', 3_500_000), 'bytes=-512');
 });

@@ -93,6 +93,44 @@ export async function fetchGoogleDriveFileMeta(
 }
 
 const MAX_CONCURRENT_STREAMS = 48;
+const MAX_PROXY_CHUNK_BYTES = 3_500_000;
+
+/**
+ * Clamps open-ended or oversized HTTP Range requests so serverless proxies
+ * (e.g. Vercel's 4.5 MB function response limit) stream large 1080p/4K files reliably.
+ */
+export function capByteRangeHeader(
+  rangeHeader: string | undefined,
+  maxChunkBytes = MAX_PROXY_CHUNK_BYTES
+): string {
+  if (typeof rangeHeader === 'string') {
+    const trimmed = rangeHeader.trim();
+    const match = /^bytes=(\d*)-(\d*)$/.exec(trimmed);
+    if (match) {
+      const startStr = match[1];
+      const endStr = match[2];
+      if (startStr !== '' && endStr !== '') {
+        const start = Number(startStr);
+        const end = Number(endStr);
+        if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+          const cappedEnd = Math.min(end, start + maxChunkBytes - 1);
+          return `bytes=${start}-${cappedEnd}`;
+        }
+      } else if (startStr !== '' && endStr === '') {
+        const start = Number(startStr);
+        if (Number.isFinite(start)) {
+          return `bytes=${start}-${start + maxChunkBytes - 1}`;
+        }
+      } else if (startStr === '' && endStr !== '') {
+        const suffix = Number(endStr);
+        if (Number.isFinite(suffix) && suffix > 0) {
+          return `bytes=-${Math.min(suffix, maxChunkBytes)}`;
+        }
+      }
+    }
+  }
+  return `bytes=0-${maxChunkBytes - 1}`;
+}
 
 interface ActiveStreamHandle {
   id: string;
@@ -159,14 +197,12 @@ export async function proxyGoogleDriveStream(
     return;
   }
 
-  const rangeHeader = req.headers.range;
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
   const fetchDriveUpstream = async (token: string, signal: AbortSignal) => {
     const upstreamHeaders: Record<string, string> = {
       Authorization: `Bearer ${token}`,
+      Range: capByteRangeHeader(rangeHeader),
     };
-    if (typeof rangeHeader === 'string' && /^bytes=\d*-\d*$/.test(rangeHeader.trim())) {
-      upstreamHeaders.Range = rangeHeader.trim();
-    }
     return fetch(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&supportsAllDrives=true`,
       { headers: upstreamHeaders, signal }
@@ -288,13 +324,11 @@ export async function proxyRemoteVideoStream(
     return true;
   }
 
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
   const upstreamHeaders: Record<string, string> = {
     'User-Agent': 'WatchPartyActivity/1.0',
+    Range: capByteRangeHeader(rangeHeader),
   };
-  const rangeHeader = req.headers.range;
-  if (typeof rangeHeader === 'string' && /^bytes=\d*-\d*$/.test(rangeHeader.trim())) {
-    upstreamHeaders.Range = rangeHeader.trim();
-  }
 
   const abortController = new AbortController();
   const timeout = setTimeout(() => abortController.abort(), 30_000);
