@@ -59,6 +59,7 @@ import {
 } from './src/server/auth.ts';
 import {
   buildBotDmAuthorizeUrl,
+  checkAndPersistBotDmAccess,
   handleDiscordInteraction,
   isDiscordBotConfigured,
   sendGoogleDriveSetupDm,
@@ -462,21 +463,7 @@ export async function createApp() {
 
         const encryptedToken = encryptSecret(tokenData.access_token);
         const expiresInSec = tokenData.expires_in ?? 3600;
-        if (isSupabaseUsersConfigured()) {
-          await sbUpsertDiscordAccount({
-            uid: record.uid,
-            username: record.username,
-            displayName: record.displayName,
-            avatarUrl: record.avatarUrl,
-            discordUserId: dUser.id,
-            discordUsername: dUser.username,
-            globalName: dUser.global_name ?? null,
-            avatarHash: dUser.avatar ?? null,
-            encryptedAccessToken: encryptedToken,
-            expiresInSec,
-          });
-        }
-        const persistDiscordFallback = () => {
+        const persistDiscordFallback = (dmAuthorized = false) => {
           fallbackStore.upsertDiscordAccount({
             userId: record.id,
             discordUserId: dUser.id,
@@ -485,11 +472,12 @@ export async function createApp() {
             avatarHash: dUser.avatar ?? null,
             encryptedAccessToken: encryptedToken,
             expiresInSec,
+            dmAuthorized,
           });
         };
 
         if (isUsingFallbackStore()) {
-          persistDiscordFallback();
+          persistDiscordFallback(false);
         } else {
           try {
             await db
@@ -518,21 +506,41 @@ export async function createApp() {
           } catch (dbErr) {
             if (isDbConnectionError(dbErr)) {
               markDbFallbackActive();
-              persistDiscordFallback();
+              persistDiscordFallback(false);
             } else {
               throw dbErr;
             }
           }
         }
 
-        sessionToken = createSessionToken({
-          uid: record.uid,
-          userId: record.id,
-          provider: 'discord',
-          username: record.username,
-          displayName: record.displayName,
-          avatarUrl: record.avatarUrl,
-        });
+        const dmAuthorized = await checkAndPersistBotDmAccess(dUser.id, record.id);
+        if (isSupabaseUsersConfigured()) {
+          await sbUpsertDiscordAccount({
+            uid: record.uid,
+            username: record.username,
+            displayName: record.displayName,
+            avatarUrl: record.avatarUrl,
+            discordUserId: dUser.id,
+            discordUsername: dUser.username,
+            globalName: dUser.global_name ?? null,
+            avatarHash: dUser.avatar ?? null,
+            encryptedAccessToken: encryptedToken,
+            expiresInSec,
+            dmAuthorized,
+          });
+        }
+
+        sessionToken = createSessionToken(
+          {
+            uid: record.uid,
+            userId: record.id,
+            provider: 'discord',
+            username: record.username,
+            displayName: record.displayName,
+            avatarUrl: record.avatarUrl,
+          },
+          60 * 60 * 24 * 30
+        );
       }
 
       res.json({
@@ -625,21 +633,7 @@ export async function createApp() {
 
       const encryptedToken = encryptSecret(tokenData.access_token);
       const expiresInSec = tokenData.expires_in ?? 3600;
-      if (isSupabaseUsersConfigured()) {
-        await sbUpsertDiscordAccount({
-          uid: record.uid,
-          username: record.username,
-          displayName: record.displayName,
-          avatarUrl: record.avatarUrl,
-          discordUserId: dUser.id,
-          discordUsername: dUser.username,
-          globalName: dUser.global_name ?? null,
-          avatarHash: dUser.avatar ?? null,
-          encryptedAccessToken: encryptedToken,
-          expiresInSec,
-        });
-      }
-      const persistDiscordFallback = () => {
+      const persistDiscordFallback = (dmAuthorized = false) => {
         fallbackStore.upsertDiscordAccount({
           userId: record.id,
           discordUserId: dUser.id,
@@ -648,11 +642,12 @@ export async function createApp() {
           avatarHash: dUser.avatar ?? null,
           encryptedAccessToken: encryptedToken,
           expiresInSec,
+          dmAuthorized,
         });
       };
 
       if (isUsingFallbackStore()) {
-        persistDiscordFallback();
+        persistDiscordFallback(false);
       } else {
         try {
           await db
@@ -680,21 +675,41 @@ export async function createApp() {
         } catch (dbErr) {
           if (isDbConnectionError(dbErr)) {
             markDbFallbackActive();
-            persistDiscordFallback();
+            persistDiscordFallback(false);
           } else {
             throw dbErr;
           }
         }
       }
 
-      const sessionToken = createSessionToken({
-        uid: record.uid,
-        userId: record.id,
-        provider: 'discord',
-        username: record.username,
-        displayName: record.displayName,
-        avatarUrl: record.avatarUrl,
-      });
+      const dmAuthorized = await checkAndPersistBotDmAccess(dUser.id, record.id);
+      if (isSupabaseUsersConfigured()) {
+        await sbUpsertDiscordAccount({
+          uid: record.uid,
+          username: record.username,
+          displayName: record.displayName,
+          avatarUrl: record.avatarUrl,
+          discordUserId: dUser.id,
+          discordUsername: dUser.username,
+          globalName: dUser.global_name ?? null,
+          avatarHash: dUser.avatar ?? null,
+          encryptedAccessToken: encryptedToken,
+          expiresInSec,
+          dmAuthorized,
+        });
+      }
+
+      const sessionToken = createSessionToken(
+        {
+          uid: record.uid,
+          userId: record.id,
+          provider: 'discord',
+          username: record.username,
+          displayName: record.displayName,
+          avatarUrl: record.avatarUrl,
+        },
+        60 * 60 * 24 * 30
+      );
 
       const isHttps = appUrl.startsWith('https://');
       res.setHeader(

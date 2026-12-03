@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Bookmark, Check, Cpu, Gamepad2, HardDrive, RefreshCw, Shield, User } from 'lucide-react';
+import { Bookmark, Check, Cpu, Gamepad2, HardDrive, Shield, User } from 'lucide-react';
 import type { MovieItem, UserProfile } from '../types';
 import { resolveProxiedPath, type DiscordActivityContext } from '../lib/discord';
 import { api } from '../lib/api';
@@ -14,7 +14,6 @@ interface ProfileViewProps {
   onConnectDiscordPopup: () => Promise<void>;
   onRequestDriveSetupDm: () => Promise<DriveDmRequestResult>;
   onSignOutSupabase?: () => Promise<void>;
-  onRetryDiscordSdk?: () => Promise<void>;
   onStartParty: (movie: MovieItem) => void;
   onOpenWatchlist: () => void;
   onNotify: (msg: string) => void;
@@ -29,14 +28,12 @@ export function ProfileView({
   onConnectDiscordPopup,
   onRequestDriveSetupDm,
   onSignOutSupabase,
-  onRetryDiscordSdk,
   onStartParty,
   onOpenWatchlist,
   onNotify,
 }: ProfileViewProps) {
   const [displayName, setDisplayName] = useState(currentUser.displayName);
   const [saving, setSaving] = useState(false);
-  const [retryingSdk, setRetryingSdk] = useState(false);
   const [sendingDm, setSendingDm] = useState(false);
   const [dmResult, setDmResult] = useState<DriveDmRequestResult | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
@@ -77,16 +74,6 @@ export function ProfileView({
       onNotify(err instanceof Error ? err.message : 'Unable to update display name.');
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleRetrySdk = async () => {
-    if (!onRetryDiscordSdk) return;
-    setRetryingSdk(true);
-    try {
-      await onRetryDiscordSdk();
-    } finally {
-      setRetryingSdk(false);
     }
   };
 
@@ -244,54 +231,14 @@ export function ProfileView({
             </div>
           </dl>
 
-          {discord.inDiscord && !currentUser.discordConnected && discord.error && (
-            <p className="mt-3 rounded-xl border border-[#B91C1C]/40 bg-[#FEE2E2] px-3 py-2 text-[11px] font-semibold text-[#7F1D1D]">
-              Discord SDK note: {discord.error}
-            </p>
-          )}
-
-          {discord.inDiscord && discord.sdkStatus !== 'connected' && onRetryDiscordSdk && (
+          {!discord.inDiscord && !currentUser.discordConnected && (
             <button
               type="button"
-              onClick={() => void handleRetrySdk()}
-              disabled={retryingSdk}
-              className="paper-btn-mustard mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold disabled:opacity-60"
+              onClick={() => void onConnectDiscordPopup()}
+              className="paper-btn-secondary mt-4 w-full rounded-xl px-4 py-2 text-xs font-bold"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${retryingSdk ? 'animate-spin' : ''}`} />
-              <span>
-                {retryingSdk ? 'Authorizing Discord Account...' : 'Authorize & Connect Discord'}
-              </span>
+              Log In with Discord Account (OAuth2)
             </button>
-          )}
-
-          {(!currentUser.discordConnected || !currentUser.dmAuthorized) && (
-            <div className="mt-2.5 flex flex-col gap-2">
-              {!currentUser.discordConnected && !discord.inDiscord && (
-                <button
-                  type="button"
-                  onClick={() => void onConnectDiscordPopup()}
-                  className="paper-btn-secondary w-full rounded-xl px-4 py-2 text-xs font-bold"
-                >
-                  Log In with Discord Account (OAuth2)
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    const { url } = await api.getBotAuthorizeUrl();
-                    window.open(url, '_blank', 'noopener,noreferrer');
-                  } catch (err) {
-                    onNotify(
-                      err instanceof Error ? err.message : 'Unable to load Bot DM authorization URL.'
-                    );
-                  }
-                }}
-                className="paper-btn-secondary w-full rounded-xl px-4 py-2 text-xs font-bold"
-              >
-                Authorize Discord Account + Allow Bot DMs
-              </button>
-            </div>
           )}
         </div>
 

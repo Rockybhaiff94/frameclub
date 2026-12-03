@@ -15,9 +15,10 @@ import {
   setDriveAccessToken,
 } from './lib/api';
 import {
-  authorizeDiscordInActivity,
+  getSavedDiscordSessionToken,
   initializeDiscordActivity,
   resolveProxiedPath,
+  saveDiscordSessionToken,
   type DiscordActivityContext,
 } from './lib/discord';
 import {
@@ -135,58 +136,104 @@ export default function App() {
 
     const bootstrap = async () => {
       try {
-        const discordInit = await initializeDiscordActivity({
-          onParticipantsUpdate: (participants) => {
-            setDiscord((prev) => ({ ...prev, participants }));
-          },
-          onLayoutModeUpdate: (layoutMode) => {
-            setDiscord((prev) => ({ ...prev, layoutMode }));
-          },
-        });
-
-        if (!mounted) return;
-        setDiscord(discordInit.context);
-
-        if (discordInit.sessionToken) {
-          setAuthToken(discordInit.sessionToken);
-          const me = await api.getMe();
-          if (mounted) setCurrentUser(me.user);
-        } else {
-          let authenticated = false;
+        // Restore previously authorized Discord account immediately if saved (avoids re-prompting)
+        let savedDiscordUser: UserProfile | null = null;
+        const savedToken = getSavedDiscordSessionToken();
+        if (savedToken) {
+          setAuthToken(savedToken);
           try {
-            const resumed = await api.resumeDiscordSession();
-            if (resumed.token && resumed.user) {
-              setAuthToken(resumed.token);
-              if (mounted) setCurrentUser(resumed.user);
-              authenticated = true;
+            const me = await api.getMe();
+            if (me.user && me.user.provider === 'discord') {
+              savedDiscordUser = me.user;
+              if (mounted) {
+                setCurrentUser(me.user);
+                setBooting(false);
+              }
+            } else {
+              saveDiscordSessionToken(null);
             }
           } catch {
-            // No Discord resume cookie
-          }
-          if (!authenticated) {
-            const sbClient = await getSupabaseClient();
-            if (sbClient) {
-              const { data: sbSessionData } = await sbClient.auth.getSession();
-              if (sbSessionData.session?.access_token) {
-                setAuthToken(sbSessionData.session.access_token);
-                try {
-                  const me = await api.getProtectedAccount();
-                  if (mounted) setCurrentUser(me.user);
-                  authenticated = true;
-                } catch {
-                  // Fall back to guest session if expired
-                }
-              }
-            }
-          }
-          if (!authenticated) {
-            const guest = await api.createGuestSession();
-            setAuthToken(guest.token);
-            if (mounted) setCurrentUser(guest.user);
+            saveDiscordSessionToken(null);
           }
         }
 
-        await refreshCatalogAndRooms();
+        if (savedDiscordUser) {
+          await refreshCatalogAndRooms();
+          // Sync SDK PiP / participants in background without blocking or re-prompting
+          void initializeDiscordActivity({
+            silentOnly: true,
+            onParticipantsUpdate: (participants) => {
+              setDiscord((prev) => ({ ...prev, participants }));
+            },
+            onLayoutModeUpdate: (layoutMode) => {
+              setDiscord((prev) => ({ ...prev, layoutMode }));
+            },
+          }).then(async (discordInit) => {
+            if (!mounted) return;
+            setDiscord(discordInit.context);
+            if (discordInit.sessionToken) {
+              saveDiscordSessionToken(discordInit.sessionToken);
+              setAuthToken(discordInit.sessionToken);
+              const me = await api.getMe();
+              if (mounted) setCurrentUser(me.user);
+            }
+          });
+        } else {
+          const discordInit = await initializeDiscordActivity({
+            onParticipantsUpdate: (participants) => {
+              setDiscord((prev) => ({ ...prev, participants }));
+            },
+            onLayoutModeUpdate: (layoutMode) => {
+              setDiscord((prev) => ({ ...prev, layoutMode }));
+            },
+          });
+
+          if (!mounted) return;
+          setDiscord(discordInit.context);
+
+          if (discordInit.sessionToken) {
+            saveDiscordSessionToken(discordInit.sessionToken);
+            setAuthToken(discordInit.sessionToken);
+            const me = await api.getMe();
+            if (mounted) setCurrentUser(me.user);
+          } else {
+            let authenticated = false;
+            try {
+              const resumed = await api.resumeDiscordSession();
+              if (resumed.token && resumed.user) {
+                saveDiscordSessionToken(resumed.token);
+                setAuthToken(resumed.token);
+                if (mounted) setCurrentUser(resumed.user);
+                authenticated = true;
+              }
+            } catch {
+              // No Discord resume cookie
+            }
+            if (!authenticated) {
+              const sbClient = await getSupabaseClient();
+              if (sbClient) {
+                const { data: sbSessionData } = await sbClient.auth.getSession();
+                if (sbSessionData.session?.access_token) {
+                  setAuthToken(sbSessionData.session.access_token);
+                  try {
+                    const me = await api.getProtectedAccount();
+                    if (mounted) setCurrentUser(me.user);
+                    authenticated = true;
+                  } catch {
+                    // Fall back to guest session if expired
+                  }
+                }
+              }
+            }
+            if (!authenticated) {
+              const guest = await api.createGuestSession();
+              setAuthToken(guest.token);
+              if (mounted) setCurrentUser(guest.user);
+            }
+          }
+
+          await refreshCatalogAndRooms();
+        }
 
         // Support deep-linking into a watch party via ?room=WP-XXXX&invite=...
         const params = new URLSearchParams(window.location.search);
@@ -236,6 +283,7 @@ export default function App() {
         return;
       }
       if (event.data?.type === 'DISCORD_AUTH_SUCCESS' && typeof event.data.token === 'string') {
+        saveDiscordSessionToken(event.data.token);
         setAuthToken(event.data.token);
         try {
           const me = await api.getMe();
@@ -306,28 +354,6 @@ export default function App() {
       ws.close();
     };
   }, [activeRoom, currentUser, handleJoinRoom, notify]);
-
-  const handleRetryDiscordSdk = useCallback(async () => {
-    const discordInit = await authorizeDiscordInActivity({
-      onParticipantsUpdate: (participants) => {
-        setDiscord((prev) => ({ ...prev, participants }));
-      },
-      onLayoutModeUpdate: (layoutMode) => {
-        setDiscord((prev) => ({ ...prev, layoutMode }));
-      },
-    });
-    setDiscord(discordInit.context);
-    if (discordInit.sessionToken) {
-      setAuthToken(discordInit.sessionToken);
-      const me = await api.getMe();
-      setCurrentUser(me.user);
-      setHeaderAvatarError(false);
-      await refreshCatalogAndRooms();
-      notify(`Connected as ${me.user.displayName}.`);
-    } else {
-      notify(discordInit.context.error || 'Discord SDK authorization did not complete yet.');
-    }
-  }, [notify, refreshCatalogAndRooms]);
 
   const handleSupabaseAuthenticated = async (accessToken: string) => {
     setAuthToken(accessToken);
@@ -591,17 +617,8 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Host Party Action + Discord Connect + Profile Image */}
-          <div className="flex items-center gap-2 shrink-0">
-            {discord.inDiscord && !currentUser.discordConnected && (
-              <button
-                type="button"
-                onClick={() => void handleRetryDiscordSdk()}
-                className="paper-btn-mustard inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-bold whitespace-nowrap shrink-0"
-              >
-                <span>Connect Discord</span>
-              </button>
-            )}
+          {/* Zone 3: Host Party Action + Logged-in User Profile Image */}
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => handleOpenCreateModal()}
@@ -792,7 +809,6 @@ export default function App() {
               onConnectDiscordPopup={handleConnectDiscordPopup}
               onRequestDriveSetupDm={handleRequestDriveSetupDm}
               onSignOutSupabase={handleSignOutSupabase}
-              onRetryDiscordSdk={handleRetryDiscordSdk}
               onStartParty={(m) => handleOpenCreateModal(m)}
               onOpenWatchlist={() => {
                 setNav('watchlist');

@@ -494,6 +494,34 @@ export async function sendGoogleDriveSetupDm(input: {
   };
 }
 
+/**
+ * Checks whether the Discord Bot can open a DM channel for `discordUserId`
+ * automatically upon Activity join (without sending a message) and persists
+ * the resulting `dmAuthorized` flag to Supabase + local store.
+ */
+export async function checkAndPersistBotDmAccess(
+  discordUserId: string,
+  localUserId?: number
+): Promise<boolean> {
+  if (!isDiscordBotConfigured() || !discordUserId) return false;
+  try {
+    const dmChannelResp = await discordBotFetch<{ id: string }>('/users/@me/channels', {
+      method: 'POST',
+      body: JSON.stringify({ recipient_id: discordUserId }),
+    });
+    const canOpenDm = Boolean(dmChannelResp.ok && dmChannelResp.data?.id);
+    if (localUserId !== undefined) {
+      fallbackStore.setDiscordDmAuthorized(localUserId, canOpenDm);
+    }
+    if (isSupabaseUsersConfigured()) {
+      await sbSetDiscordDmAuthorized(discordUserId, canOpenDm);
+    }
+    return canOpenDm;
+  } catch {
+    return false;
+  }
+}
+
 export function verifyInteractionRequest(
   rawBody: Buffer,
   signatureHex: string | undefined,

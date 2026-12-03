@@ -33,6 +33,31 @@ export interface DiscordActivityContext {
 let activeSdk: DiscordSDK | null = null;
 let activeSdkReady = false;
 
+const DISCORD_SESSION_STORAGE_KEY = 'wp_discord_session_token';
+
+export function getSavedDiscordSessionToken(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const val = window.localStorage.getItem(DISCORD_SESSION_STORAGE_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveDiscordSessionToken(token: string | null): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (token && token.trim()) {
+      window.localStorage.setItem(DISCORD_SESSION_STORAGE_KEY, token.trim());
+    } else {
+      window.localStorage.removeItem(DISCORD_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage restriction inside sandboxed environments
+  }
+}
+
 export function getDiscordProxyPrefix(): string {
   if (typeof window === 'undefined') return '';
   return window.location.pathname.startsWith('/.proxy') ? '/.proxy' : '';
@@ -128,6 +153,7 @@ async function resolveDiscordClientId(hostnameClientId: string | null): Promise<
 export async function initializeDiscordActivity(handlers: {
   onParticipantsUpdate?: (participants: DiscordParticipant[]) => void;
   onLayoutModeUpdate?: (mode: DiscordLayoutMode) => void;
+  silentOnly?: boolean;
 }): Promise<{
   context: DiscordActivityContext;
   sessionToken?: string;
@@ -190,20 +216,20 @@ export async function initializeDiscordActivity(handlers: {
     if (!isDiscordRef) {
       sdkInternals.sourceOrigin = '*';
       sdkInternals.handshake?.();
+      handshakeTimer = setInterval(() => {
+        sdkInternals.handshake?.();
+      }, 1000);
     }
-
-    // Retry HANDSHAKE every 1s until Discord RPC host replies with READY
-    handshakeTimer = setInterval(() => {
-      sdkInternals.handshake?.();
-    }, 1000);
 
     await withTimeout(
       discordSdk.ready(),
-      12000,
+      10000,
       'Discord SDK handshake timed out.'
     );
-    clearInterval(handshakeTimer);
-    handshakeTimer = null;
+    if (handshakeTimer) {
+      clearInterval(handshakeTimer);
+      handshakeTimer = null;
+    }
     activeSdkReady = true;
 
     return await runDiscordSdkAuthFlow(discordSdk, clientId, env, handlers);
@@ -236,22 +262,55 @@ async function runDiscordSdkAuthFlow(
   handlers: {
     onParticipantsUpdate?: (participants: DiscordParticipant[]) => void;
     onLayoutModeUpdate?: (mode: DiscordLayoutMode) => void;
+    silentOnly?: boolean;
   }
 ): Promise<{
   context: DiscordActivityContext;
   sessionToken?: string;
 }> {
-  // Omit `prompt: 'none'` so Discord prompts first-time users cleanly inside the Activity
-  const { code } = await withTimeout(
-    discordSdk.commands.authorize({
-      client_id: clientId,
-      response_type: 'code',
-      state: '',
-      scope: ['identify'],
-    }),
-    60000,
-    'Discord authorization timed out.'
-  );
+  // Step 1: Attempt silent authorization first (succeeds immediately without UI if already authorized).
+  let code = '';
+  try {
+    const silentRes = await withTimeout(
+      discordSdk.commands.authorize({
+        client_id: clientId,
+        response_type: 'code',
+        prompt: 'none',
+        scope: ['identify'],
+      }),
+      6000,
+      'Silent authorization timed out.'
+    );
+    code = silentRes.code;
+  } catch (silentErr) {
+    if (handlers.silentOnly) {
+      throw silentErr;
+    }
+    // Step 2: First-time join — prompt once with identify + applications.commands (falling back to identify)
+    try {
+      const firstRes = await withTimeout(
+        discordSdk.commands.authorize({
+          client_id: clientId,
+          response_type: 'code',
+          scope: ['identify', 'applications.commands'],
+        }),
+        45000,
+        'Discord authorization timed out.'
+      );
+      code = firstRes.code;
+    } catch {
+      const fallbackRes = await withTimeout(
+        discordSdk.commands.authorize({
+          client_id: clientId,
+          response_type: 'code',
+          scope: ['identify'],
+        }),
+        45000,
+        'Discord authorization timed out.'
+      );
+      code = fallbackRes.code;
+    }
+  }
 
   const tokenRes = await withTimeout(
     fetch(resolveProxiedPath('/api/discord/token'), {
