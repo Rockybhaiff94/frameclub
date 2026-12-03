@@ -122,7 +122,7 @@ export function verifyStreamTicket(
 export interface SessionTokenPayload {
   uid: string;
   userId: number;
-  provider: 'guest' | 'discord' | 'firebase';
+  provider: 'guest' | 'discord' | 'firebase' | 'supabase';
   username?: string;
   displayName?: string;
   avatarUrl?: string | null;

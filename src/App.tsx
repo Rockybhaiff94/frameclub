@@ -24,12 +24,14 @@ import {
   signInWithGoogleDrive,
   signOutGoogle,
 } from './lib/firebase';
+import { getSupabaseClient, signOutSupabase } from './lib/supabase';
 import { CreateRoomModal } from './components/CreateRoomModal';
 import { DiscoverView } from './components/DiscoverView';
 import { DriveLibraryView, type DriveDmRequestResult } from './components/DriveLibraryView';
 import { HomeView } from './components/HomeView';
 import { LiveRoomsView } from './components/LiveRoomsView';
 import { ProfileView } from './components/ProfileView';
+import { ProtectedRoute } from './components/ProtectedRoute';
 import { WatchPartyRoom } from './components/WatchPartyRoom';
 
 const NAV_ITEMS: { id: NavSection; label: string; mobileLabel: string }[] = [
@@ -149,9 +151,26 @@ export default function App() {
           const me = await api.getMe();
           if (mounted) setCurrentUser(me.user);
         } else {
-          const guest = await api.createGuestSession();
-          setAuthToken(guest.token);
-          if (mounted) setCurrentUser(guest.user);
+          let authenticatedViaSupabase = false;
+          const sbClient = await getSupabaseClient();
+          if (sbClient) {
+            const { data: sbSessionData } = await sbClient.auth.getSession();
+            if (sbSessionData.session?.access_token) {
+              setAuthToken(sbSessionData.session.access_token);
+              try {
+                const me = await api.getProtectedAccount();
+                if (mounted) setCurrentUser(me.user);
+                authenticatedViaSupabase = true;
+              } catch {
+                // Fall back to guest session if expired
+              }
+            }
+          }
+          if (!authenticatedViaSupabase) {
+            const guest = await api.createGuestSession();
+            setAuthToken(guest.token);
+            if (mounted) setCurrentUser(guest.user);
+          }
         }
 
         await refreshCatalogAndRooms();
@@ -293,6 +312,24 @@ export default function App() {
       notify('Discord SDK is running in iframe guest mode.');
     }
   }, [notify]);
+
+  const handleSupabaseAuthenticated = async (accessToken: string) => {
+    setAuthToken(accessToken);
+    const protectedAcc = await api.getProtectedAccount();
+    setCurrentUser(protectedAcc.user);
+    setHeaderAvatarError(false);
+    await refreshCatalogAndRooms();
+  };
+
+  const handleSignOutSupabase = async () => {
+    await signOutSupabase();
+    const guest = await api.createGuestSession();
+    setAuthToken(guest.token);
+    setCurrentUser(guest.user);
+    setHeaderAvatarError(false);
+    await refreshCatalogAndRooms();
+    notify('Signed out of Supabase Auth.');
+  };
 
   const handleRequestDriveSetupDm = async (): Promise<DriveDmRequestResult> => {
     try {
@@ -673,46 +710,72 @@ export default function App() {
             onOpenCreateRoom={() => handleOpenCreateModal()}
           />
         ) : nav === 'library' ? (
-          <DriveLibraryView
+          <ProtectedRoute
             currentUser={currentUser}
-            publishedMovies={publishedMovies}
-            onConnectGoogleDrive={handleConnectGoogleDrive}
-            onDisconnectGoogleDrive={handleDisconnectGoogleDrive}
-            onRequestDriveSetupDm={handleRequestDriveSetupDm}
-            onMoviePublished={refreshCatalogAndRooms}
-            onStartParty={(m) => handleOpenCreateModal(m)}
-            onNotify={notify}
-          />
-        ) : nav === 'watchlist' ? (
-          <DiscoverView
-            key="discover-watchlist"
-            movies={movies}
-            currentUser={currentUser}
-            initialTab="watchlist"
-            title="Your Watchlist"
-            onStartParty={(m) => handleOpenCreateModal(m)}
-            onJoinRoom={(code) => void handleJoinRoom(code)}
-            onToggleLike={(id) => void handleToggleLike(id)}
-            onToggleWatchlist={(id) => void handleToggleWatchlist(id)}
-            onShare={(m) => void handleShareMovie(m)}
-          />
-        ) : (
-          <ProfileView
-            currentUser={currentUser}
-            discord={discord}
-            movies={movies}
-            onProfileUpdated={(u) => setCurrentUser(u)}
-            onConnectGoogleDrive={handleConnectGoogleDrive}
+            routeLabel="My Library (Google Drive)"
+            onSupabaseAuthenticated={handleSupabaseAuthenticated}
             onConnectDiscordPopup={handleConnectDiscordPopup}
-            onRequestDriveSetupDm={handleRequestDriveSetupDm}
-            onRetryDiscordSdk={handleRetryDiscordSdk}
-            onStartParty={(m) => handleOpenCreateModal(m)}
-            onOpenWatchlist={() => {
-              setNav('watchlist');
-              window.scrollTo({ top: 0, behavior: 'instant' });
-            }}
             onNotify={notify}
-          />
+          >
+            <DriveLibraryView
+              currentUser={currentUser}
+              publishedMovies={publishedMovies}
+              onConnectGoogleDrive={handleConnectGoogleDrive}
+              onDisconnectGoogleDrive={handleDisconnectGoogleDrive}
+              onRequestDriveSetupDm={handleRequestDriveSetupDm}
+              onMoviePublished={refreshCatalogAndRooms}
+              onStartParty={(m) => handleOpenCreateModal(m)}
+              onNotify={notify}
+            />
+          </ProtectedRoute>
+        ) : nav === 'watchlist' ? (
+          <ProtectedRoute
+            currentUser={currentUser}
+            routeLabel="Your Watchlist"
+            onSupabaseAuthenticated={handleSupabaseAuthenticated}
+            onConnectDiscordPopup={handleConnectDiscordPopup}
+            onNotify={notify}
+          >
+            <DiscoverView
+              key="discover-watchlist"
+              movies={movies}
+              currentUser={currentUser}
+              initialTab="watchlist"
+              title="Your Watchlist"
+              onStartParty={(m) => handleOpenCreateModal(m)}
+              onJoinRoom={(code) => void handleJoinRoom(code)}
+              onToggleLike={(id) => void handleToggleLike(id)}
+              onToggleWatchlist={(id) => void handleToggleWatchlist(id)}
+              onShare={(m) => void handleShareMovie(m)}
+            />
+          </ProtectedRoute>
+        ) : (
+          <ProtectedRoute
+            currentUser={currentUser}
+            routeLabel="Profile & Accounts"
+            bypass={discord.inDiscord}
+            onSupabaseAuthenticated={handleSupabaseAuthenticated}
+            onConnectDiscordPopup={handleConnectDiscordPopup}
+            onNotify={notify}
+          >
+            <ProfileView
+              currentUser={currentUser}
+              discord={discord}
+              movies={movies}
+              onProfileUpdated={(u) => setCurrentUser(u)}
+              onConnectGoogleDrive={handleConnectGoogleDrive}
+              onConnectDiscordPopup={handleConnectDiscordPopup}
+              onRequestDriveSetupDm={handleRequestDriveSetupDm}
+              onSignOutSupabase={handleSignOutSupabase}
+              onRetryDiscordSdk={handleRetryDiscordSdk}
+              onStartParty={(m) => handleOpenCreateModal(m)}
+              onOpenWatchlist={() => {
+                setNav('watchlist');
+                window.scrollTo({ top: 0, behavior: 'instant' });
+              }}
+              onNotify={notify}
+            />
+          </ProtectedRoute>
         )}
       </main>
 

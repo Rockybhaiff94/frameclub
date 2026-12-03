@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { discordAccounts, googleAccounts, users } from '../db/schema.ts';
@@ -26,8 +27,28 @@ export interface AuthedRequest extends Request {
     displayName: string;
     email: string | null;
     avatarUrl: string | null;
-    provider: 'guest' | 'discord' | 'firebase';
+    provider: 'guest' | 'discord' | 'firebase' | 'supabase';
+    appRole?: string;
   };
+}
+
+let cachedSupabaseAuthClient: SupabaseClient | null = null;
+
+function getSupabaseAuthVerifier(): SupabaseClient | null {
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const key = (
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    ''
+  ).trim();
+  if (!url || !key) return null;
+  if (!cachedSupabaseAuthClient) {
+    cachedSupabaseAuthClient = createClient(url, key, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+  }
+  return cachedSupabaseAuthClient;
 }
 
 export async function hydrateUserFromSupabase(uid: string) {
@@ -83,6 +104,7 @@ export async function hydrateUserByDiscordIdFromSupabase(discordUserId: string) 
 
 export async function upsertUserRecord(input: {
   uid: string;
+  authUserId?: string | null;
   username: string;
   displayName: string;
   email?: string | null;
@@ -127,7 +149,7 @@ export async function upsertUserRecord(input: {
 
 export async function buildUserProfile(
   userId: number,
-  provider: 'guest' | 'discord' | 'firebase'
+  provider: 'guest' | 'discord' | 'firebase' | 'supabase'
 ): Promise<UserProfile | null> {
   if (isUsingFallbackStore()) {
     return fallbackStore.buildUserProfile(userId, provider);
@@ -244,7 +266,54 @@ export async function resolveBearerUser(rawToken: string): Promise<AuthedRequest
     }
   }
 
-  // 2. Check Firebase ID token
+  // 2. Check Supabase Auth JWT (verified via JWKS `getClaims()` with `getUser()` fallback)
+  const sb = getSupabaseAuthVerifier();
+  if (sb && rawToken.split('.').length === 3) {
+    try {
+      const { data: claimsData, error: claimsErr } = await sb.auth.getClaims(rawToken);
+      const claims = claimsData?.claims as Record<string, unknown> | undefined;
+      if (!claimsErr && claims && typeof claims.sub === 'string' && claims.sub) {
+        const sub = claims.sub;
+        const uid = `supabase:${sub}`;
+        const email = typeof claims.email === 'string' ? claims.email : null;
+        // Authorization claims come strictly from app_metadata, never user_metadata
+        const appMeta =
+          claims.app_metadata && typeof claims.app_metadata === 'object'
+            ? (claims.app_metadata as Record<string, unknown>)
+            : {};
+        const appRole = typeof appMeta.role === 'string' ? appMeta.role : 'member';
+
+        const hydrated = await hydrateUserFromSupabase(uid);
+        const fallbackName = email ? email.split('@')[0] : `Member_${sub.slice(0, 6)}`;
+        const username = fallbackName.toLowerCase().replace(/[^a-z0-9_]/g, '_') || 'member';
+
+        const record = hydrated
+          ? hydrated
+          : await upsertUserRecord({
+              uid,
+              authUserId: sub,
+              username,
+              displayName: fallbackName,
+              email,
+            });
+
+        return {
+          id: record.id,
+          uid: record.uid,
+          username: record.username,
+          displayName: record.displayName,
+          email: record.email,
+          avatarUrl: record.avatarUrl,
+          provider: 'supabase',
+          appRole,
+        };
+      }
+    } catch {
+      // Fall through to next verifier
+    }
+  }
+
+  // 3. Check Firebase ID token
   try {
     const decoded = await adminAuth.verifyIdToken(rawToken);
     const email = decoded.email ?? null;
@@ -286,6 +355,33 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
   const user = await resolveBearerUser(token);
   if (!user) {
     res.status(401).json({ error: 'Invalid or expired session token.' });
+    return;
+  }
+  req.authUser = user;
+  next();
+}
+
+/**
+ * Protects sensitive routes: requires a verified Supabase Auth, Discord, or Firebase account
+ * (rejects anonymous web guest sessions with 401 AUTH_REQUIRED).
+ */
+export async function requireVerifiedAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    res.status(401).json({ code: 'AUTH_REQUIRED', error: 'Authentication required.' });
+    return;
+  }
+  const token = header.slice('Bearer '.length).trim();
+  const user = await resolveBearerUser(token);
+  if (!user) {
+    res.status(401).json({ code: 'AUTH_REQUIRED', error: 'Invalid or expired session token.' });
+    return;
+  }
+  if (user.provider === 'guest') {
+    res.status(401).json({
+      code: 'AUTH_REQUIRED',
+      error: 'Sign in with Supabase Auth or Discord to access this protected route.',
+    });
     return;
   }
   req.authUser = user;

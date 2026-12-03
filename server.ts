@@ -52,6 +52,7 @@ import {
   hydrateUserFromSupabase,
   optionalAuth,
   requireAuth,
+  requireVerifiedAuth,
   upsertUserRecord,
   type AuthedRequest,
 } from './src/server/auth.ts';
@@ -706,6 +707,35 @@ export async function createApp() {
   // 2B. DISCORD BOT INTERACTIONS, DM AUTHORIZATION & GOOGLE OAUTH2 SETUP PORTAL
   // ---------------------------------------------------------------------------
 
+  app.get('/api/supabase/config', (_req, res) => {
+    const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+    const publishableKey = (
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      ''
+    ).trim();
+    res.json({
+      configured: Boolean(url && publishableKey),
+      url: url || null,
+      publishableKey: publishableKey || null,
+    });
+  });
+
+  app.get('/api/protected/account', requireVerifiedAuth, async (req: AuthedRequest, res) => {
+    try {
+      const profile = await buildUserProfile(req.authUser!.id, req.authUser!.provider);
+      res.json({
+        protected: true,
+        provider: req.authUser!.provider,
+        supabaseUsersConfigured: isSupabaseUsersConfigured(),
+        user: profile,
+      });
+    } catch (error) {
+      console.error('Protected account read failed:', error);
+      res.status(500).json({ error: 'Unable to load protected account.' });
+    }
+  });
+
   app.get('/api/google/config', (_req, res) => {
     res.json({
       googleOAuthConfigured: isGoogleOAuthConfigured(),
@@ -1229,7 +1259,7 @@ export async function createApp() {
     }
   });
 
-  app.post('/api/drive/accounts', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/drive/accounts', requireVerifiedAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.authUser!;
       const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
@@ -1307,7 +1337,7 @@ export async function createApp() {
     }
   });
 
-  app.delete('/api/drive/accounts/:accountId', requireAuth, async (req: AuthedRequest, res) => {
+  app.delete('/api/drive/accounts/:accountId', requireVerifiedAuth, async (req: AuthedRequest, res) => {
     try {
       const userId = req.authUser!.id;
       const accountId = Number.parseInt(String(req.params.accountId), 10);
@@ -1407,7 +1437,7 @@ export async function createApp() {
     }
   });
 
-  app.get('/api/drive/files', requireAuth, async (req: AuthedRequest, res) => {
+  app.get('/api/drive/files', requireVerifiedAuth, async (req: AuthedRequest, res) => {
     try {
       const userId = req.authUser!.id;
       const query = typeof req.query.q === 'string' ? req.query.q : '';
@@ -1549,7 +1579,7 @@ export async function createApp() {
     }
   });
 
-  app.post('/api/drive/publish', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/drive/publish', requireVerifiedAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.authUser!;
       const driveFileId =

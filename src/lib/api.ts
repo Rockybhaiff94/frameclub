@@ -135,6 +135,21 @@ export const api = {
     return apiFetch<{ url: string; redirectUri: string }>('/api/discord/auth-url');
   },
 
+  getSupabaseConfig() {
+    return apiFetch<{ configured: boolean; url: string | null; publishableKey: string | null }>(
+      '/api/supabase/config'
+    );
+  },
+
+  getProtectedAccount() {
+    return apiFetch<{
+      protected: boolean;
+      provider: string;
+      supabaseUsersConfigured: boolean;
+      user: UserProfile;
+    }>('/api/protected/account');
+  },
+
   getGoogleAuthUrl() {
     return apiFetch<{ url: string; setupUrl: string; googleOAuthConfigured: boolean }>(
       '/api/google/auth-url'

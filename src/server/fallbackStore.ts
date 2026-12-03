@@ -566,7 +566,7 @@ class InMemoryFallbackStore {
 
   public buildUserProfile(
     userId: number,
-    provider: 'guest' | 'discord' | 'firebase'
+    provider: 'guest' | 'discord' | 'firebase' | 'supabase'
   ): UserProfile | null {
     const u = this.users.get(userId);
     if (!u) return null;

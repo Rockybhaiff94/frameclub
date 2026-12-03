@@ -8,6 +8,7 @@
 
 export interface SbUserRow {
   id: number;
+  auth_user_id?: string | null;
   uid: string;
   username: string;
   display_name: string;
@@ -98,6 +99,7 @@ async function sbRequest<T>(
 
 export async function sbUpsertUser(input: {
   uid: string;
+  authUserId?: string | null;
   username: string;
   displayName: string;
   email?: string | null;
@@ -110,6 +112,7 @@ export async function sbUpsertUser(input: {
     display_name: input.displayName,
     updated_at: new Date().toISOString(),
   };
+  if (input.authUserId !== undefined) payload.auth_user_id = input.authUserId;
   if (input.email !== undefined) payload.email = input.email;
   if (input.avatarUrl !== undefined) payload.avatar_url = input.avatarUrl;
   if (input.dmAuthorized !== undefined) payload.dm_authorized = input.dmAuthorized;

@@ -13,6 +13,7 @@ interface ProfileViewProps {
   onConnectGoogleDrive: () => Promise<void>;
   onConnectDiscordPopup: () => Promise<void>;
   onRequestDriveSetupDm: () => Promise<DriveDmRequestResult>;
+  onSignOutSupabase?: () => Promise<void>;
   onRetryDiscordSdk?: () => Promise<void>;
   onStartParty: (movie: MovieItem) => void;
   onOpenWatchlist: () => void;
@@ -27,6 +28,7 @@ export function ProfileView({
   onConnectGoogleDrive,
   onConnectDiscordPopup,
   onRequestDriveSetupDm,
+  onSignOutSupabase,
   onRetryDiscordSdk,
   onStartParty,
   onOpenWatchlist,
@@ -51,11 +53,13 @@ export function ProfileView({
       ? 'Discord SDK (Connected)'
       : discord.inDiscord
         ? 'Discord Iframe (Guest Session)'
-        : currentUser.provider === 'discord'
-          ? 'Discord OAuth2 (Web)'
-          : currentUser.provider === 'firebase'
-            ? 'Google / Firebase Auth'
-            : 'Web Guest Session';
+        : currentUser.provider === 'supabase'
+          ? 'Supabase Auth'
+          : currentUser.provider === 'discord'
+            ? 'Discord OAuth2 (Web)'
+            : currentUser.provider === 'firebase'
+              ? 'Google / Firebase Auth'
+              : 'Web Guest Session';
 
   const handleSaveName = async (e: FormEvent) => {
     e.preventDefault();
@@ -139,6 +143,15 @@ export function ProfileView({
             <Cpu className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
             <span>Detected: {detectedSystemLabel}</span>
           </span>
+          {currentUser.provider === 'supabase' && onSignOutSupabase && (
+            <button
+              type="button"
+              onClick={() => void onSignOutSupabase()}
+              className="paper-btn-secondary inline-flex h-8 items-center rounded-xl px-3 text-xs font-bold text-[#B91C1C]"
+            >
+              Sign Out
+            </button>
+          )}
         </div>
 
         <form onSubmit={handleSaveName} className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end">

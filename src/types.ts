@@ -15,7 +15,7 @@ export interface UserProfile {
   displayName: string;
   email: string | null;
   avatarUrl: string | null;
-  provider: 'guest' | 'discord' | 'firebase';
+  provider: 'guest' | 'discord' | 'firebase' | 'supabase';
   driveConnected: boolean;
   driveEmail: string | null;
   driveAccounts?: GoogleDriveAccountSummary[];
