@@ -1172,11 +1172,15 @@ class InMemoryFallbackStore {
           createdAt: new Date(),
         });
         this.notifications.set(room.hostUserId, hostNotifs.slice(0, 20));
-        return { outcome: 'pending', reason: decision.reason, roomCode: room.code };
+        return {
+          outcome: 'pending',
+          reason: 'reason' in decision ? decision.reason : 'Join request pending host approval.',
+          roomCode: room.code,
+        };
       }
       return {
         outcome: 'denied',
-        reason: decision.reason,
+        reason: 'reason' in decision ? decision.reason : 'Access denied.',
         requiresPassword: Boolean(room.passwordHash),
         visibility: room.visibility,
       };
