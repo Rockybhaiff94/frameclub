@@ -10,11 +10,13 @@ import { isSupabaseUsersConfigured, sbRequest } from './supabaseUsers.ts';
 export interface SbPublishedMovieRow {
   id: number;
   movie_id: number;
+  public_id?: string | null;
   slug: string;
   publisher_uid: string;
   publisher_name: string;
   drive_file_id: string;
   google_account_id: number | null;
+  drive_connection_ref?: string | null;
   mime_type: string;
   size_bytes: string;
   title: string;
@@ -24,11 +26,14 @@ export interface SbPublishedMovieRow {
   duration_sec: number;
   poster_url: string;
   visibility: 'public' | 'unlisted' | 'private';
+  price?: number;
+  currency?: string;
+  publication_status?: string;
   unlisted_token: string;
   media_format: string;
   quality_label: string;
   audio_tracks_json: string;
-  expires_at: string;
+  expires_at: string | null;
   revoked_at: string | null;
   created_at: string;
   updated_at: string;
@@ -96,11 +101,13 @@ export interface SbWatchRoomRow {
 
 export async function sbUpsertPublishedMovie(input: {
   movieId: number;
+  publicId?: string;
   slug: string;
   publisherUid: string;
   publisherName: string;
   driveFileId: string;
   googleAccountId?: number | null;
+  driveConnectionRef?: string | null;
   mimeType: string;
   sizeBytes: string;
   title: string;
@@ -110,13 +117,14 @@ export async function sbUpsertPublishedMovie(input: {
   durationSec: number;
   posterUrl: string;
   visibility: 'public' | 'unlisted' | 'private';
+  price?: number;
+  currency?: string;
   unlistedToken: string;
   mediaFormat: string;
   qualityLabel: string;
   audioTracks: string[];
 }): Promise<SbPublishedMovieRow | null> {
   if (!isSupabaseUsersConfigured()) return null;
-  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
   const rows = await sbRequest<SbPublishedMovieRow[]>(
     'wp_published_movies?on_conflict=publisher_uid,drive_file_id',
     {
@@ -125,11 +133,13 @@ export async function sbUpsertPublishedMovie(input: {
       suppressNotFoundLog: true,
       body: JSON.stringify({
         movie_id: input.movieId,
+        public_id: input.publicId ?? input.slug,
         slug: input.slug,
         publisher_uid: input.publisherUid,
         publisher_name: input.publisherName,
         drive_file_id: input.driveFileId,
         google_account_id: input.googleAccountId ?? null,
+        drive_connection_ref: input.driveConnectionRef ?? null,
         mime_type: input.mimeType,
         size_bytes: input.sizeBytes,
         title: input.title,
@@ -139,11 +149,14 @@ export async function sbUpsertPublishedMovie(input: {
         duration_sec: input.durationSec,
         poster_url: input.posterUrl,
         visibility: input.visibility,
+        price: input.price ?? 0,
+        currency: input.currency ?? 'USD',
+        publication_status: 'published',
         unlisted_token: input.unlistedToken,
         media_format: input.mediaFormat,
         quality_label: input.qualityLabel,
         audio_tracks_json: JSON.stringify(input.audioTracks),
-        expires_at: expiresAt,
+        expires_at: null,
         revoked_at: null,
         updated_at: new Date().toISOString(),
       }),
@@ -154,12 +167,11 @@ export async function sbUpsertPublishedMovie(input: {
 
 export async function sbListActivePublishedMovies(): Promise<SbPublishedMovieRow[]> {
   if (!isSupabaseUsersConfigured()) return [];
-  const nowIso = encodeURIComponent(new Date().toISOString());
   const rows = await sbRequest<SbPublishedMovieRow[]>(
-    `wp_published_movies?revoked_at=is.null&expires_at=gt.${nowIso}&order=created_at.desc&limit=100`,
+    'wp_published_movies?revoked_at=is.null&order=created_at.desc&limit=200',
     { method: 'GET', suppressNotFoundLog: true }
   );
-  return rows ?? [];
+  return (rows ?? []).filter((r) => !r.publication_status || r.publication_status === 'published');
 }
 
 export async function sbRevokePublishedMovie(movieId: number, publisherUid: string): Promise<void> {
@@ -183,6 +195,7 @@ export async function sbSaveThumbnail(input: {
   ownerUid: string;
   mimeType: string;
   dataBase64: string;
+  temporary?: boolean;
 }): Promise<boolean> {
   if (!isSupabaseUsersConfigured()) return false;
   const rows = await sbRequest<SbThumbnailRow[]>('wp_thumbnails?on_conflict=id', {
@@ -194,7 +207,9 @@ export async function sbSaveThumbnail(input: {
       owner_uid: input.ownerUid,
       mime_type: input.mimeType,
       data_base64: input.dataBase64,
-      expires_at: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
+      expires_at: input.temporary
+        ? new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString()
+        : null,
     }),
   });
   return Boolean(rows?.[0]);
@@ -302,4 +317,79 @@ export async function sbListActiveWatchRooms(): Promise<SbWatchRoomRow[]> {
     { method: 'GET', suppressNotFoundLog: true }
   );
   return rows ?? [];
+}
+
+export interface SbWatchHistoryRow {
+  id: number;
+  user_uid: string;
+  movie_id: number;
+  movie_title: string;
+  movie_poster_url: string;
+  movie_genre: string;
+  session_code: string;
+  host_name: string;
+  last_playback_position: number;
+  duration_sec: number;
+  completed: boolean;
+  watch_status: string;
+  watched_at: string;
+  updated_at: string;
+}
+
+export async function sbUpsertWatchHistory(input: {
+  userUid: string;
+  movieId: number;
+  movieTitle: string;
+  moviePosterUrl: string;
+  movieGenre: string;
+  sessionCode: string;
+  hostName: string;
+  lastPlaybackPosition: number;
+  durationSec: number;
+  completed: boolean;
+  watchStatus: 'watching' | 'completed' | 'left';
+}): Promise<void> {
+  if (!isSupabaseUsersConfigured()) return;
+  await sbRequest('wp_watch_history?on_conflict=user_uid,session_code', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    suppressNotFoundLog: true,
+    body: JSON.stringify({
+      user_uid: input.userUid,
+      movie_id: input.movieId,
+      movie_title: input.movieTitle,
+      movie_poster_url: input.moviePosterUrl,
+      movie_genre: input.movieGenre,
+      session_code: input.sessionCode,
+      host_name: input.hostName,
+      last_playback_position: input.lastPlaybackPosition,
+      duration_sec: input.durationSec,
+      completed: input.completed,
+      watch_status: input.watchStatus,
+      watched_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }),
+  });
+}
+
+export async function sbListWatchHistory(userUid: string): Promise<SbWatchHistoryRow[]> {
+  if (!isSupabaseUsersConfigured()) return [];
+  const rows = await sbRequest<SbWatchHistoryRow[]>(
+    `wp_watch_history?user_uid=eq.${encodeURIComponent(userUid)}&order=watched_at.desc&limit=50`,
+    { method: 'GET', suppressNotFoundLog: true }
+  );
+  return rows ?? [];
+}
+
+export async function sbDeleteWatchHistoryItem(id: number, userUid: string): Promise<boolean> {
+  if (!isSupabaseUsersConfigured()) return false;
+  const rows = await sbRequest<SbWatchHistoryRow[]>(
+    `wp_watch_history?id=eq.${id}&user_uid=eq.${encodeURIComponent(userUid)}`,
+    {
+      method: 'DELETE',
+      prefer: 'return=representation',
+      suppressNotFoundLog: true,
+    }
+  );
+  return Array.isArray(rows) && rows.length > 0;
 }

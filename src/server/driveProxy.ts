@@ -26,7 +26,12 @@ export interface RawDriveFile {
  * Queries the authenticated user's Google Drive for eligible video files
  * using the user's OAuth token (never exposing tokens to third parties).
  */
-export async function listGoogleDriveVideos(accessToken: string, query = ''): Promise<RawDriveFile[]> {
+export async function listGoogleDriveVideos(
+  accessToken: string,
+  query = '',
+  pageToken = '',
+  pageSize = 18
+): Promise<{ files: RawDriveFile[]; nextPageToken: string | null }> {
   const qParts = ["mimeType contains 'video/'", 'trashed = false'];
   const sanitized = query.trim().replace(/['\\]/g, '');
   if (sanitized) {
@@ -35,13 +40,16 @@ export async function listGoogleDriveVideos(accessToken: string, query = ''): Pr
 
   const params = new URLSearchParams({
     q: qParts.join(' and '),
-    pageSize: '40',
+    pageSize: String(Math.min(50, Math.max(1, pageSize))),
     orderBy: 'modifiedTime desc',
     fields:
-      'files(id,name,mimeType,size,thumbnailLink,createdTime,videoMediaMetadata,capabilities(canDownload))',
+      'nextPageToken,files(id,name,mimeType,size,thumbnailLink,createdTime,videoMediaMetadata,capabilities(canDownload))',
     supportsAllDrives: 'true',
     includeItemsFromAllDrives: 'true',
   });
+  if (pageToken.trim()) {
+    params.set('pageToken', pageToken.trim());
+  }
 
   const resp = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
     headers: {
@@ -57,8 +65,11 @@ export async function listGoogleDriveVideos(accessToken: string, query = ''): Pr
     throw new Error(`Google Drive API error (${resp.status}): ${errText.slice(0, 140)}`);
   }
 
-  const data = (await resp.json()) as { files?: RawDriveFile[] };
-  return data.files ?? [];
+  const data = (await resp.json()) as { files?: RawDriveFile[]; nextPageToken?: string };
+  return {
+    files: data.files ?? [],
+    nextPageToken: data.nextPageToken ?? null,
+  };
 }
 
 export async function fetchGoogleDriveFileMeta(

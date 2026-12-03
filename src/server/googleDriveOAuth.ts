@@ -19,8 +19,13 @@ import {
 } from './fallbackStore.ts';
 import type { RawDriveFile } from './driveProxy.ts';
 import { hydrateUserFromSupabase } from './auth.ts';
-import { isSupabaseUsersConfigured, sbUpsertGoogleAccount } from './supabaseUsers.ts';
+import {
+  isSupabaseUsersConfigured,
+  sbMarkGoogleAccountExpired,
+  sbUpsertGoogleAccount,
+} from './supabaseUsers.ts';
 
+export const GOOGLE_LOGIN_SCOPES = ['openid', 'email', 'profile'];
 export const GOOGLE_DRIVE_SCOPES = [
   'openid',
   'email',
@@ -50,6 +55,21 @@ export function resolvePublicAppOrigin(req: Request): string {
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim();
   return `${proto}://${host}`.replace(/\/$/, '');
+}
+
+export function buildGoogleWebsiteLoginUrl(appOrigin: string, stateToken: string): string | null {
+  const cfg = resolveGoogleOAuthConfig();
+  if (!cfg) return null;
+  const redirectUri = `${appOrigin}/auth/google/callback`;
+  const params = new URLSearchParams({
+    client_id: cfg.clientId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: GOOGLE_LOGIN_SCOPES.join(' '),
+    prompt: 'select_account',
+    state: stateToken,
+  });
+  return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }
 
 export function buildGoogleOAuthAuthorizeUrl(appOrigin: string, stateToken: string): string | null {
@@ -117,30 +137,75 @@ export async function exchangeGoogleAuthCode(
   };
 }
 
-export async function refreshGoogleAccessToken(refreshToken: string): Promise<{
-  accessToken: string;
-  expiresInSec: number;
-} | null> {
-  const cfg = resolveGoogleOAuthConfig();
-  if (!cfg || !refreshToken) return null;
+export type GoogleRefreshResult =
+  | {
+      ok: true;
+      accessToken: string;
+      refreshToken: string | null;
+      expiresInSec: number;
+    }
+  | {
+      ok: false;
+      invalidGrant: boolean;
+      status: number;
+    };
 
-  const resp = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: cfg.clientId,
-      client_secret: cfg.clientSecret,
-      refresh_token: refreshToken,
-      grant_type: 'refresh_token',
-    }),
-  });
-  if (!resp.ok) return null;
-  const data = (await resp.json()) as { access_token?: string; expires_in?: number };
-  if (!data.access_token) return null;
-  return {
-    accessToken: data.access_token,
-    expiresInSec: data.expires_in ?? 3500,
-  };
+export async function refreshGoogleAccessToken(refreshToken: string): Promise<GoogleRefreshResult> {
+  const cfg = resolveGoogleOAuthConfig();
+  if (!cfg || !refreshToken) {
+    return { ok: false, invalidGrant: true, status: 400 };
+  }
+
+  try {
+    const resp = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: cfg.clientId,
+        client_secret: cfg.clientSecret,
+        refresh_token: refreshToken,
+        grant_type: 'refresh_token',
+      }),
+    });
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => '');
+      const invalidGrant =
+        resp.status === 400 ||
+        resp.status === 401 ||
+        errBody.toLowerCase().includes('invalid_grant') ||
+        errBody.toLowerCase().includes('invalid_token');
+      return { ok: false, invalidGrant, status: resp.status };
+    }
+    const data = (await resp.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    if (!data.access_token) {
+      return { ok: false, invalidGrant: false, status: 502 };
+    }
+    return {
+      ok: true,
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || null,
+      expiresInSec: data.expires_in ?? 3500,
+    };
+  } catch {
+    return { ok: false, invalidGrant: false, status: 502 };
+  }
+}
+
+export async function revokeGoogleTokenBestEffort(token: string | null | undefined): Promise<void> {
+  if (!token || !token.trim()) return;
+  try {
+    await fetch('https://oauth2.googleapis.com/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: token.trim() }),
+    });
+  } catch {
+    // Non-fatal: local credentials are always cleared regardless of network reachability
+  }
 }
 
 export async function fetchGoogleUserInfo(accessToken: string): Promise<{
@@ -172,9 +237,15 @@ export async function fetchGoogleUserInfo(accessToken: string): Promise<{
   };
 }
 
+const inFlightDriveRefreshes = new Map<
+  string,
+  Promise<{ accessToken: string; accountId: number | null; email: string | null } | null>
+>();
+
 /**
  * Resolves a fresh, valid Google Drive OAuth access token for a user,
- * refreshing via encrypted `refresh_token` if needed and persisting back to Supabase.
+ * coalescing concurrent refresh requests, handling refresh-token rotation safely,
+ * and marking the Drive connection as `expired` on `invalid_grant` without logging out of Frame Club.
  */
 export async function resolveValidDriveAccessToken(
   userId: number,
@@ -200,45 +271,84 @@ export async function resolveValidDriveAccessToken(
     const isNearExpiry =
       forceRefresh ||
       !picked.tokenExpiresAt ||
-      picked.tokenExpiresAt.getTime() < Date.now() + 90_000;
+      picked.tokenExpiresAt.getTime() < Date.now() + 120_000;
 
     if (isNearExpiry && picked.encryptedRefreshToken) {
-      const refreshPlain = decryptSecret(picked.encryptedRefreshToken);
-      if (refreshPlain) {
-        const refreshed = await refreshGoogleAccessToken(refreshPlain);
-        if (refreshed && user) {
-          const encNew = encryptSecret(refreshed.accessToken);
-          fallbackStore.upsertGoogleAccount(
-            userId,
-            picked.email,
-            picked.googleSub,
-            encNew,
-            picked.label,
-            {
-              encryptedRefreshToken: picked.encryptedRefreshToken,
-              expiresInSec: refreshed.expiresInSec,
-              scope: picked.scope,
-            }
-          );
-          if (isSupabaseUsersConfigured()) {
-            void sbUpsertGoogleAccount({
-              uid: user.uid,
-              username: user.username,
-              displayName: user.displayName,
-              email: user.email,
-              avatarUrl: user.avatarUrl,
-              driveEmail: picked.email,
-              googleSub: picked.googleSub,
-              label: picked.label,
-              scope: picked.scope,
-              encryptedAccessToken: encNew,
-              encryptedRefreshToken: picked.encryptedRefreshToken,
-              expiresInSec: refreshed.expiresInSec,
-            });
-          }
-          return { accessToken: refreshed.accessToken, accountId: picked.id, email: picked.email };
-        }
+      const refreshKey = `${userId}:${picked.email.toLowerCase()}`;
+      const existingFlight = inFlightDriveRefreshes.get(refreshKey);
+      if (existingFlight) {
+        return existingFlight;
       }
+
+      const refreshJob = (async () => {
+        try {
+          const refreshPlain = decryptSecret(picked.encryptedRefreshToken!);
+          if (!refreshPlain) return null;
+
+          const refreshed = await refreshGoogleAccessToken(refreshPlain);
+          if (refreshed.ok && user) {
+            const encNew = encryptSecret(refreshed.accessToken);
+            // Never overwrite a valid existing refresh token with null/empty if Google omits rotation
+            const nextEncryptedRefresh = refreshed.refreshToken
+              ? encryptSecret(refreshed.refreshToken)
+              : picked.encryptedRefreshToken;
+            fallbackStore.upsertGoogleAccount(
+              userId,
+              picked.email,
+              picked.googleSub,
+              encNew,
+              picked.label,
+              {
+                encryptedRefreshToken: nextEncryptedRefresh,
+                expiresInSec: refreshed.expiresInSec,
+                scope: picked.scope,
+              }
+            );
+            if (isSupabaseUsersConfigured()) {
+              await sbUpsertGoogleAccount({
+                uid: user.uid,
+                username: user.username,
+                displayName: user.displayName,
+                email: user.email,
+                avatarUrl: user.avatarUrl,
+                driveEmail: picked.email,
+                googleSub: picked.googleSub,
+                label: picked.label,
+                scope: picked.scope,
+                encryptedAccessToken: encNew,
+                encryptedRefreshToken: nextEncryptedRefresh,
+                expiresInSec: refreshed.expiresInSec,
+              });
+            }
+            return { accessToken: refreshed.accessToken, accountId: picked.id, email: picked.email };
+          }
+
+          if (!refreshed.ok && refreshed.invalidGrant) {
+            fallbackStore.markGoogleAccountExpired(userId, picked.id);
+            if (user && isSupabaseUsersConfigured()) {
+              await sbMarkGoogleAccountExpired(user.uid, picked.email);
+            }
+            return null;
+          }
+          return currentToken && !forceRefresh
+            ? { accessToken: currentToken, accountId: picked.id, email: picked.email }
+            : null;
+        } finally {
+          inFlightDriveRefreshes.delete(refreshKey);
+        }
+      })();
+
+      inFlightDriveRefreshes.set(refreshKey, refreshJob);
+      return refreshJob;
+    }
+
+    if (forceRefresh && !picked.encryptedRefreshToken) {
+      // Short-lived token expired without an offline refresh token -> mark expired so UI shows Reauthorize button
+      fallbackStore.markGoogleAccountExpired(userId, picked.id);
+      if (user && isSupabaseUsersConfigured()) {
+        await sbMarkGoogleAccountExpired(user.uid, picked.email);
+      }
+      return null;
     }
 
     if (!currentToken) return null;

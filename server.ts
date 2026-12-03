@@ -28,6 +28,7 @@ import {
 } from './src/db/schema.ts';
 import {
   createDriveSetupToken,
+  createOAuthLoginStateToken,
   createSessionToken,
   createStreamTicket,
   decryptSecret,
@@ -38,6 +39,7 @@ import {
   SlidingWindowRateLimiter,
   verifyDriveSetupToken,
   verifyMovieToken,
+  verifyOAuthLoginStateToken,
   verifyPassword,
   verifySessionToken,
   verifyStreamTicket,
@@ -70,30 +72,37 @@ import {
 } from './src/server/discordBot.ts';
 import {
   buildGoogleOAuthAuthorizeUrl,
+  buildGoogleWebsiteLoginUrl,
   exchangeGoogleAuthCode,
   fetchGoogleUserInfo,
   isGoogleOAuthConfigured,
   renderDriveSetupHtml,
   resolvePublicAppOrigin,
   resolveValidDriveAccessToken,
+  revokeGoogleTokenBestEffort,
 } from './src/server/googleDriveOAuth.ts';
 import {
   isSupabaseUsersConfigured,
   sbDisconnectGoogleAccounts,
+  sbMarkGoogleAccountExpired,
   sbSetDiscordDmAuthorized,
   sbUpdateUserDisplayName,
   sbUpsertDiscordAccount,
   sbUpsertGoogleAccount,
 } from './src/server/supabaseUsers.ts';
 import {
+  sbDeleteWatchHistoryItem,
   sbGetThumbnail,
   sbGetWatchRoom,
   sbListActivePublishedMovies,
+  sbListWatchHistory,
   sbSaveThumbnail,
   sbRevokePublishedMovie,
   sbUpsertPublishedMovie,
+  sbUpsertWatchHistory,
   sbUpsertWatchRoom,
 } from './src/server/supabaseState.ts';
+import { runWeeklyCleanup } from './src/server/cleanupJob.ts';
 import {
   cancelStreamsForMovie,
   cancelStreamsForRoom,
@@ -609,6 +618,20 @@ export async function createApp() {
     return `${proto}://${host}`.replace(/\/$/, '');
   };
 
+  // Website Google Login URL (logically separate grant: openid email profile ONLY, never requests Drive scope)
+  app.get('/api/auth/google/url', (req, res) => {
+    const appOrigin = resolvePublicAppOrigin(req);
+    const state = createOAuthLoginStateToken({ purpose: 'google_login' });
+    const url = buildGoogleWebsiteLoginUrl(appOrigin, state);
+    if (!url) {
+      res.status(503).json({
+        error: 'Google login is not configured on the server yet.',
+      });
+      return;
+    }
+    res.json({ url });
+  });
+
   // Optional web popup Discord OAuth URL (iframe-safe postMessage flow)
   app.get('/api/discord/auth-url', (req, res) => {
     const clientId = (process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID || '').trim();
@@ -620,20 +643,28 @@ export async function createApp() {
       return;
     }
     const redirectUri = `${appUrl}/auth/discord/callback`;
+    const state = createOAuthLoginStateToken({ purpose: 'discord_login' });
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
       response_type: 'code',
       scope: 'identify',
+      state,
     });
     res.json({ url: `https://discord.com/oauth2/authorize?${params.toString()}`, redirectUri });
   });
 
   app.get(['/auth/discord/callback', '/auth/discord/callback/'], async (req, res) => {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
     const clientId = (process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID || '').trim();
     const clientSecret = (process.env.DISCORD_CLIENT_SECRET || '').trim();
     const appUrl = resolveAppOrigin(req);
+
+    if (state && !verifyOAuthLoginStateToken(state, 'discord_login')) {
+      res.status(400).send('Discord OAuth authorization state invalid or expired.');
+      return;
+    }
 
     if (!code || !clientId || !clientSecret) {
       res.status(400).send('Discord OAuth configuration incomplete.');
@@ -758,13 +789,15 @@ export async function createApp() {
       );
 
       const isHttps = appUrl.startsWith('https://');
-      res.setHeader(
-        'Set-Cookie',
-        `wp_discord_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${isHttps ? '; Secure' : ''}`
-      );
+      const cookieFlags = `Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${isHttps ? '; Secure' : ''}`;
+      res.setHeader('Set-Cookie', [
+        `wp_discord_session=${encodeURIComponent(sessionToken)}; ${cookieFlags}`,
+        `wp_frameclub_session=${encodeURIComponent(sessionToken)}; ${cookieFlags}`,
+      ]);
       res.send(`<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:sans-serif;padding:24px;">
         <script>
           if (window.opener) {
+            window.opener.postMessage({ type: 'FRAMECLUB_AUTH_SUCCESS', provider: 'discord', token: ${JSON.stringify(sessionToken)} }, '*');
             window.opener.postMessage({ type: 'DISCORD_AUTH_SUCCESS', token: ${JSON.stringify(sessionToken)} }, '*');
             window.close();
           } else {
@@ -781,7 +814,9 @@ export async function createApp() {
   app.get('/api/auth/resume-discord', async (req, res) => {
     try {
       const rawCookie = req.headers.cookie || '';
-      const match = rawCookie.match(/(?:^|;\s*)wp_discord_session=([^;]+)/);
+      const frameMatch = rawCookie.match(/(?:^|;\s*)wp_frameclub_session=([^;]+)/);
+      const discMatch = rawCookie.match(/(?:^|;\s*)wp_discord_session=([^;]+)/);
+      const match = frameMatch ?? discMatch;
       if (!match) {
         res.json({ token: null, user: null });
         return;
@@ -789,7 +824,10 @@ export async function createApp() {
       const token = decodeURIComponent(match[1]);
       const session = verifySessionToken(token);
       if (!session || !session.uid) {
-        res.setHeader('Set-Cookie', 'wp_discord_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+        res.setHeader('Set-Cookie', [
+          'wp_discord_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
+          'wp_frameclub_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
+        ]);
         res.json({ token: null, user: null });
         return;
       }
@@ -797,14 +835,84 @@ export async function createApp() {
         (await hydrateUserFromSupabase(session.uid)) ??
         fallbackStore.upsertUser({
           uid: session.uid,
-          username: session.username || 'discord_user',
-          displayName: session.displayName || 'Discord User',
+          username: session.username || 'member',
+          displayName: session.displayName || 'Frame Club User',
           avatarUrl: session.avatarUrl ?? null,
         });
-      const profile = await buildUserProfile(hydrated.id, 'discord');
+      const profile = await buildUserProfile(hydrated.id, session.provider);
       res.json({ token, user: profile });
     } catch {
       res.json({ token: null, user: null });
+    }
+  });
+
+  // Explicit Website Logout: revokes & disconnects Drive, handles hosted sessions, clears cookies, preserves user & movies
+  app.post('/api/auth/logout', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const userId = req.authUser!.id;
+      const uid = req.authUser!.uid;
+
+      // 1. Revoke and clear Drive credentials before destroying session context
+      const { affectedMovieIds, revokedTokens } = fallbackStore.disconnectGoogleAccount(userId);
+      for (const movieId of affectedMovieIds) {
+        cancelStreamsForMovie(movieId);
+      }
+      for (const tok of revokedTokens) {
+        await revokeGoogleTokenBestEffort(tok);
+      }
+      if (isSupabaseUsersConfigured()) {
+        await sbDisconnectGoogleAccounts(uid);
+      }
+      if (!isUsingFallbackStore()) {
+        try {
+          await db
+            .update(googleAccounts)
+            .set({
+              driveConnected: false,
+              status: 'disconnected',
+              encryptedAccessToken: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(googleAccounts.userId, userId));
+        } catch (dbErr) {
+          if (isDbConnectionError(dbErr)) markDbFallbackActive();
+        }
+      }
+
+      // 2. Apply host-transfer / solo-session-cleanup for any active hosted watch party
+      for (const room of Array.from(fallbackStore.rooms.values())) {
+        if (room.status !== 'active' || room.hostUserId !== userId) continue;
+        const livePb = wsHub.getLivePlaybackSnapshot(room.code);
+        const livePos = livePb ? computeExpectedPosition(livePb, Date.now()) : 0;
+        const onlineIds = wsHub.getOnlineUserIds(room.code);
+        const outcome = fallbackStore.leaveRoom(
+          room.code,
+          userId,
+          onlineIds,
+          livePos,
+          livePb?.isPlaying ?? false,
+          'host_left'
+        );
+        await wsHub.notifyParticipantLeft(room.code, userId);
+        if (outcome.wasHost && outcome.newHostUserId) {
+          await wsHub.notifyHostChanged(room.code, outcome.newHostUserId, outcome.systemMessage);
+        }
+        if (outcome.singleHostEnded) {
+          cancelStreamsForRoom(room.id);
+        }
+        await syncRoomStateToSupabase(room.code);
+        wsHub.broadcastLobbyRefresh();
+      }
+
+      // 3. Clear website session cookies (user record, published movies, & history remain intact)
+      res.setHeader('Set-Cookie', [
+        'wp_discord_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
+        'wp_frameclub_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
+      ]);
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('POST /api/auth/logout failed:', error);
+      res.status(500).json({ error: 'Unable to complete logout cleanly.' });
     }
   });
 
@@ -1061,10 +1169,11 @@ export async function createApp() {
     }
   });
 
-  app.get('/api/google/auth-url', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/google/auth-url', requireVerifiedAuth, (req: AuthedRequest, res) => {
     const user = req.authUser!;
     const appOrigin = resolvePublicAppOrigin(req);
     const dAcc = fallbackStore.discordAccounts.get(user.id);
+    const source = req.query.source === 'popup' ? 'web_popup' : 'drive_setup';
     const setupToken = createDriveSetupToken({
       uid: user.uid,
       userId: user.id,
@@ -1072,6 +1181,8 @@ export async function createApp() {
         dAcc?.discordUserId ??
         (user.uid.startsWith('discord:') ? user.uid.slice('discord:'.length) : null),
       displayName: user.displayName,
+      source,
+      nonce: crypto.randomBytes(8).toString('hex'),
     });
     const setupUrl = `${appOrigin}/drive-setup?token=${encodeURIComponent(setupToken)}`;
     const googleUrl = buildGoogleOAuthAuthorizeUrl(appOrigin, setupToken);
@@ -1119,10 +1230,92 @@ export async function createApp() {
   app.get(['/auth/google/callback', '/auth/google/callback/'], async (req, res) => {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
     const appOrigin = resolvePublicAppOrigin(req);
-    const payload = verifyDriveSetupToken(state);
 
+    // 1. Check whether this callback belongs to a Website Google Login (openid email profile ONLY)
+    const loginPayload = verifyOAuthLoginStateToken(state, 'google_login');
+    if (loginPayload) {
+      if (oauthError || !code) {
+        const msg = oauthError === 'access_denied' ? 'Google sign-in cancelled.' : 'Google sign-in failed.';
+        res.status(400).send(`<!doctype html><html><body><script>
+          if (window.opener) {
+            window.opener.postMessage({ type: 'FRAMECLUB_AUTH_ERROR', provider: 'google', error: ${JSON.stringify(msg)} }, '*');
+            window.close();
+          }
+        </script><p>${msg}</p></body></html>`);
+        return;
+      }
+
+      try {
+        await ensureSeedData();
+        const tokens = await exchangeGoogleAuthCode(code, appOrigin);
+        const profile = await fetchGoogleUserInfo(tokens.accessToken);
+        const uid = `google:${profile.sub}`;
+        const baseUsername = (profile.email.split('@')[0] || 'member')
+          .toLowerCase()
+          .replace(/[^a-z0-9_]/g, '_')
+          .slice(0, 28) || 'member';
+        const record = await upsertUserRecord({
+          uid,
+          username: baseUsername,
+          displayName: profile.name || profile.email.split('@')[0] || 'Member',
+          email: profile.email,
+          avatarUrl: profile.picture ?? null,
+        });
+
+        const sessionToken = createSessionToken(
+          {
+            uid: record.uid,
+            userId: record.id,
+            provider: 'google',
+            username: record.username,
+            displayName: record.displayName,
+            avatarUrl: record.avatarUrl,
+          },
+          60 * 60 * 24 * 30
+        );
+        const isHttps = appOrigin.startsWith('https://');
+        res.setHeader(
+          'Set-Cookie',
+          `wp_frameclub_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${isHttps ? '; Secure' : ''}`
+        );
+        res.send(`<!doctype html><html><body style="background:#FAF6EE;color:#1C1917;font-family:sans-serif;padding:24px;">
+          <script>
+            if (window.opener) {
+              window.opener.postMessage({ type: 'FRAMECLUB_AUTH_SUCCESS', provider: 'google', token: ${JSON.stringify(sessionToken)} }, '*');
+              window.close();
+            } else {
+              window.location.href = '/';
+            }
+          </script>
+          <p>Signed in with Google. Redirecting...</p>
+        </body></html>`);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Google login failed.';
+        res.status(500).send(`<!doctype html><html><body><script>
+          if (window.opener) {
+            window.opener.postMessage({ type: 'FRAMECLUB_AUTH_ERROR', provider: 'google', error: ${JSON.stringify(msg)} }, '*');
+            window.close();
+          }
+        </script><p>${msg}</p></body></html>`);
+        return;
+      }
+    }
+
+    // 2. Otherwise handle Google Drive Authorization (drive.readonly + offline refresh token)
+    const payload = verifyDriveSetupToken(state);
     if (!code || !payload) {
+      if (oauthError) {
+        res.status(400).send(`<!doctype html><html><body><script>
+          if (window.opener) {
+            window.opener.postMessage({ type: 'DRIVE_AUTH_ERROR', error: 'Google Drive authorization was cancelled.' }, '*');
+            window.close();
+          }
+        </script><p>Google Drive authorization cancelled.</p></body></html>`);
+        return;
+      }
       res.status(400).send('Google OAuth callback missing valid authorization state.');
       return;
     }
@@ -1181,10 +1374,34 @@ export async function createApp() {
         });
       }
 
+      if (payload.source === 'web_popup') {
+        res.send(`<!doctype html><html><body style="background:#FAF6EE;color:#1C1917;font-family:sans-serif;padding:24px;">
+          <script>
+            if (window.opener) {
+              window.opener.postMessage({ type: 'DRIVE_AUTH_SUCCESS', email: ${JSON.stringify(profile.email)} }, '*');
+              window.close();
+            } else {
+              window.location.href = '/';
+            }
+          </script>
+          <p>Google Drive connected (${profile.email}). You can close this window.</p>
+        </body></html>`);
+        return;
+      }
+
       res.redirect(`${appOrigin}/drive-setup?token=${encodeURIComponent(state)}&connected=1`);
     } catch (err) {
       console.error('Google OAuth callback failed:', err);
       const msg = err instanceof Error ? err.message : 'Google Drive authorization failed.';
+      if (payload.source === 'web_popup') {
+        res.send(`<!doctype html><html><body><script>
+          if (window.opener) {
+            window.opener.postMessage({ type: 'DRIVE_AUTH_ERROR', error: ${JSON.stringify(msg)} }, '*');
+            window.close();
+          }
+        </script><p>${msg}</p></body></html>`);
+        return;
+      }
       res.redirect(
         `${appOrigin}/drive-setup?token=${encodeURIComponent(state)}&error=${encodeURIComponent(msg)}`
       );
@@ -1265,7 +1482,7 @@ export async function createApp() {
     }
 
     try {
-      const rawFiles = await listGoogleDriveVideos(resolved.accessToken, '');
+      const { files: rawFiles } = await listGoogleDriveVideos(resolved.accessToken, '');
       const existingMovies = Array.from(fallbackStore.movies.values()).filter(
         (m) => m.publisherUserId === userRecord.id && !m.revokedAt
       );
@@ -1482,12 +1699,15 @@ export async function createApp() {
 
       if (isSupabaseUsersConfigured()) {
         const target = fallbackStore.googleAccountsById.get(accountId);
-        void sbDisconnectGoogleAccounts(req.authUser!.uid, target?.email);
+        await sbDisconnectGoogleAccounts(req.authUser!.uid, target?.email);
       }
 
+      const disconnectRes = fallbackStore.disconnectGoogleAccount(userId, accountId);
+      for (const tok of disconnectRes.revokedTokens) {
+        await revokeGoogleTokenBestEffort(tok);
+      }
       if (isUsingFallbackStore()) {
-        const affected = fallbackStore.disconnectGoogleAccount(userId, accountId);
-        for (const movieId of affected) {
+        for (const movieId of disconnectRes.affectedMovieIds) {
           cancelStreamsForMovie(movieId);
         }
       } else {
@@ -1512,8 +1732,7 @@ export async function createApp() {
         } catch (err) {
           if (isDbConnectionError(err)) {
             markDbFallbackActive();
-            const affected = fallbackStore.disconnectGoogleAccount(userId, accountId);
-            for (const movieId of affected) cancelStreamsForMovie(movieId);
+            for (const movieId of disconnectRes.affectedMovieIds) cancelStreamsForMovie(movieId);
           } else {
             throw err;
           }
@@ -1532,11 +1751,14 @@ export async function createApp() {
     try {
       const userId = req.authUser!.id;
       if (isSupabaseUsersConfigured()) {
-        void sbDisconnectGoogleAccounts(req.authUser!.uid);
+        await sbDisconnectGoogleAccounts(req.authUser!.uid);
+      }
+      const disconnectRes = fallbackStore.disconnectGoogleAccount(userId);
+      for (const tok of disconnectRes.revokedTokens) {
+        await revokeGoogleTokenBestEffort(tok);
       }
       if (isUsingFallbackStore()) {
-        const affected = fallbackStore.disconnectGoogleAccount(userId);
-        for (const movieId of affected) cancelStreamsForMovie(movieId);
+        for (const movieId of disconnectRes.affectedMovieIds) cancelStreamsForMovie(movieId);
       } else {
         try {
           await db
@@ -1556,8 +1778,7 @@ export async function createApp() {
         } catch (err) {
           if (isDbConnectionError(err)) {
             markDbFallbackActive();
-            const affected = fallbackStore.disconnectGoogleAccount(userId);
-            for (const movieId of affected) cancelStreamsForMovie(movieId);
+            for (const movieId of disconnectRes.affectedMovieIds) cancelStreamsForMovie(movieId);
           } else {
             throw err;
           }
@@ -1575,6 +1796,7 @@ export async function createApp() {
     try {
       const userId = req.authUser!.id;
       const query = typeof req.query.q === 'string' ? req.query.q : '';
+      const pageToken = typeof req.query.pageToken === 'string' ? req.query.pageToken : '';
       const accountIdParam =
         typeof req.query.accountId === 'string' ? Number.parseInt(req.query.accountId, 10) : NaN;
       const headerDriveToken =
@@ -1594,14 +1816,41 @@ export async function createApp() {
       }
 
       if (!driveAccessToken) {
+        const existingProfile = await buildUserProfile(userId, req.authUser!.provider);
+        const isExpired = existingProfile?.driveStatus === 'expired';
         res.status(401).json({
-          code: 'DRIVE_NOT_CONNECTED',
-          error: 'Connect your Google Drive account to browse eligible video files.',
+          code: isExpired ? 'DRIVE_AUTH_EXPIRED' : 'DRIVE_NOT_CONNECTED',
+          error: isExpired
+            ? 'Your Google Drive authorization has expired.'
+            : 'Connect your Google Drive account to browse eligible video files.',
         });
         return;
       }
 
-      const rawFiles = await listGoogleDriveVideos(driveAccessToken, query);
+      let listed: { files: Awaited<ReturnType<typeof listGoogleDriveVideos>>['files']; nextPageToken: string | null };
+      try {
+        listed = await listGoogleDriveVideos(driveAccessToken, query, pageToken);
+      } catch (err) {
+        if (err instanceof Error && err.message === 'DRIVE_AUTH_EXPIRED' && !headerDriveToken) {
+          // Force server-side refresh once and retry request automatically
+          const retried = await resolveValidDriveAccessToken(userId, resolvedAccountId, true);
+          if (!retried) {
+            fallbackStore.markGoogleAccountExpired(userId, resolvedAccountId ?? undefined);
+            if (isSupabaseUsersConfigured()) {
+              await sbMarkGoogleAccountExpired(req.authUser!.uid);
+            }
+            res.status(401).json({
+              code: 'DRIVE_AUTH_EXPIRED',
+              error: 'Your Google Drive authorization has expired.',
+            });
+            return;
+          }
+          listed = await listGoogleDriveVideos(retried.accessToken, query, pageToken);
+        } else {
+          throw err;
+        }
+      }
+      const rawFiles = listed.files;
 
       if (isUsingFallbackStore()) {
         const existingMovies = Array.from(fallbackStore.movies.values()).filter(
@@ -1638,7 +1887,7 @@ export async function createApp() {
             publishedMovieId: published?.id ?? null,
           };
         });
-        res.json({ files: results });
+        res.json({ files: results, nextPageToken: listed.nextPageToken });
         return;
       }
 
@@ -1699,12 +1948,16 @@ export async function createApp() {
         });
       }
 
-      res.json({ files: results });
+      res.json({ files: results, nextPageToken: listed.nextPageToken });
     } catch (error) {
       if (error instanceof Error && error.message === 'DRIVE_AUTH_EXPIRED') {
+        fallbackStore.markGoogleAccountExpired(req.authUser!.id);
+        if (isSupabaseUsersConfigured()) {
+          await sbMarkGoogleAccountExpired(req.authUser!.uid);
+        }
         res.status(401).json({
           code: 'DRIVE_AUTH_EXPIRED',
-          error: 'Your Google Drive access token expired. Click Reauthorize to refresh.',
+          error: 'Your Google Drive authorization has expired.',
         });
         return;
       }
@@ -1774,12 +2027,42 @@ export async function createApp() {
         }
       }
       if (!driveAccessToken) {
-        res.status(401).json({ error: 'Connect Google Drive before publishing a movie.' });
+        const existingProfile = await buildUserProfile(user.id, user.provider);
+        const isExpired = existingProfile?.driveStatus === 'expired';
+        res.status(401).json({
+          code: isExpired ? 'DRIVE_AUTH_EXPIRED' : 'DRIVE_NOT_CONNECTED',
+          error: isExpired
+            ? 'Your Google Drive authorization has expired.'
+            : 'Connect Google Drive before publishing a movie.',
+        });
         return;
       }
 
-      // Verify ownership, existence, and download capability via Google Drive API
-      const meta = await fetchGoogleDriveFileMeta(driveAccessToken, driveFileId);
+      // Verify ownership, existence, and download capability via Google Drive API (retry once after refresh on 401)
+      let meta: Awaited<ReturnType<typeof fetchGoogleDriveFileMeta>>;
+      try {
+        meta = await fetchGoogleDriveFileMeta(driveAccessToken, driveFileId);
+      } catch (err) {
+        if (err instanceof Error && err.message === 'DRIVE_AUTH_EXPIRED' && !headerDriveToken) {
+          const retried = await resolveValidDriveAccessToken(user.id, resolvedAccountId, true);
+          if (!retried) {
+            fallbackStore.markGoogleAccountExpired(user.id, resolvedAccountId ?? undefined);
+            if (isSupabaseUsersConfigured()) {
+              await sbMarkGoogleAccountExpired(user.uid);
+            }
+            res.status(401).json({
+              code: 'DRIVE_AUTH_EXPIRED',
+              error: 'Your Google Drive authorization has expired.',
+            });
+            return;
+          }
+          driveAccessToken = retried.accessToken;
+          resolvedAccountId = retried.accountId;
+          meta = await fetchGoogleDriveFileMeta(driveAccessToken, driveFileId);
+        } else {
+          throw err;
+        }
+      }
       if (meta.capabilities?.canDownload === false) {
         res.status(403).json({
           error: 'Google Drive restricts downloading this file, so it cannot be streamed.',
@@ -2676,6 +2959,24 @@ export async function createApp() {
 
       if (isUsingFallbackStore()) {
         const result = fallbackStore.recordView(movieId, userId, positionSec);
+        const viewedMovie = fallbackStore.movies.get(movieId);
+        if (viewedMovie && isSupabaseUsersConfigured()) {
+          await sbUpsertWatchHistory({
+            userUid: req.authUser!.uid,
+            movieId: viewedMovie.id,
+            movieTitle: viewedMovie.title,
+            moviePosterUrl: viewedMovie.posterUrl,
+            movieGenre: viewedMovie.genre,
+            sessionCode: `movie-${viewedMovie.id}`,
+            hostName: viewedMovie.publisherName,
+            lastPlaybackPosition: positionSec,
+            durationSec: viewedMovie.durationSec,
+            completed: isMovieCompleted(positionSec, viewedMovie.durationSec),
+            watchStatus: isMovieCompleted(positionSec, viewedMovie.durationSec)
+              ? 'completed'
+              : 'watching',
+          });
+        }
         res.json({ movieId, viewsCount: result.viewsCount, lastPositionSec: positionSec });
         return;
       }
@@ -4622,11 +4923,35 @@ export async function createApp() {
   app.post('/api/rooms/:code/close', requireAuth, handleCloseRoom);
   app.post('/api/rooms/:code/end', requireAuth, handleCloseRoom);
 
-  // Independent Watch History (persisted per user even after rooms close)
+  // Independent Watch History (persisted per user separately from published movies; cleaned up weekly)
   app.get('/api/history', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const userId = req.authUser!.id;
       if (isUsingFallbackStore()) {
+        if (isSupabaseUsersConfigured()) {
+          const sbHist = await sbListWatchHistory(req.authUser!.uid);
+          if (sbHist.length > 0) {
+            res.json({
+              history: sbHist.map((h) => ({
+                id: h.id,
+                movieId: h.movie_id,
+                movieTitle: h.movie_title,
+                moviePosterUrl: h.movie_poster_url,
+                movieGenre: h.movie_genre,
+                roomId: null,
+                roomCode: h.session_code,
+                hostName: h.host_name,
+                joinedAt: h.watched_at,
+                leftAt: h.watch_status === 'watching' ? null : h.updated_at,
+                lastPositionSec: h.last_playback_position,
+                durationSec: h.duration_sec,
+                completed: h.completed,
+                terminationReason: h.watch_status,
+              })),
+            });
+            return;
+          }
+        }
         res.json({ history: fallbackStore.listWatchHistory(userId) });
         return;
       }
@@ -4673,6 +4998,42 @@ export async function createApp() {
       console.error('GET /api/history failed:', error);
       res.status(500).json({ error: 'Unable to load watch history.' });
     }
+  });
+
+  app.delete('/api/history/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const historyId = Number.parseInt(String(req.params.id), 10);
+      if (!Number.isFinite(historyId)) {
+        res.status(400).json({ error: 'Invalid history ID.' });
+        return;
+      }
+      const memDeleted = fallbackStore.deleteWatchHistoryItem(req.authUser!.id, historyId);
+      const sbDeleted = isSupabaseUsersConfigured()
+        ? await sbDeleteWatchHistoryItem(historyId, req.authUser!.uid)
+        : false;
+      if (!isUsingFallbackStore() && !memDeleted && !sbDeleted) {
+        await db
+          .delete(watchHistory)
+          .where(and(eq(watchHistory.id, historyId), eq(watchHistory.userId, req.authUser!.id)));
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('DELETE /api/history/:id failed:', error);
+      res.status(500).json({ error: 'Unable to remove history entry.' });
+    }
+  });
+
+  // Automatic Weekly Database Cleanup endpoint (triggered by Vercel Cron or scheduled runner)
+  app.all('/api/cron/weekly-cleanup', async (req, res) => {
+    const cronSecret = process.env.CRON_SECRET?.trim();
+    const isVercelCron = req.headers['x-vercel-cron'] === '1';
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    if (cronSecret && authHeader !== `Bearer ${cronSecret}` && !isVercelCron) {
+      res.status(401).json({ error: 'Unauthorized cleanup trigger.' });
+      return;
+    }
+    const result = await runWeeklyCleanup();
+    res.status(result.ok ? 200 : 500).json(result);
   });
 
   app.get('/api/notifications', requireAuth, async (req: AuthedRequest, res) => {
@@ -4740,6 +5101,10 @@ export async function createApp() {
         }
       });
     }
+    // Persistent Node weekly cleanup scheduler (every 7 days)
+    setInterval(() => {
+      void runWeeklyCleanup();
+    }, 7 * 24 * 60 * 60 * 1000).unref();
   });
   return app;
 }

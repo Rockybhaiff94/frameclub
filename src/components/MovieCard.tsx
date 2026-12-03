@@ -103,8 +103,14 @@ export function MovieCard({
             </h3>
           )}
           <p className="mt-0.5 truncate text-[11px] text-[#57534E]">
-            {movie.genre} · {movie.releaseYear} · {movie.publisherName}
+            {movie.genre} · {movie.releaseYear} · {movie.publisherName} ·{' '}
+            {movie.price && movie.price > 0 ? `$${movie.price.toFixed(2)}` : 'Free'}
           </p>
+          {movie.sourceType === 'drive' && movie.playbackAvailable === false && (
+            <p className="mt-1 text-[11px] font-semibold text-[#B45309]">
+              Source paused until publisher reconnects Drive
+            </p>
+          )}
         </div>
 
         <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-dashed border-[#1C1917]/25 pt-2 text-[11px] text-[#57534E]">

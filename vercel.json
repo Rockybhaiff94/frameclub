@@ -36,6 +36,12 @@
       ]
     }
   ],
+  "crons": [
+    {
+      "path": "/api/cron/weekly-cleanup",
+      "schedule": "0 3 * * 0"
+    }
+  ],
   "rewrites": [
     { "source": "/.proxy/api/(.*)", "destination": "/api/index" },
     { "source": "/.proxy/auth/(.*)", "destination": "/api/index" },

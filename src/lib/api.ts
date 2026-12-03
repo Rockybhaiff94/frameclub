@@ -156,9 +156,17 @@ export const api = {
     }>('/api/protected/account');
   },
 
-  getGoogleAuthUrl() {
+  getGoogleLoginUrl() {
+    return apiFetch<{ url: string }>('/api/auth/google/url');
+  },
+
+  logout() {
+    return apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+  },
+
+  getGoogleAuthUrl(source: 'popup' | 'setup' = 'setup') {
     return apiFetch<{ url: string; setupUrl: string; googleOAuthConfigured: boolean }>(
-      '/api/google/auth-url'
+      `/api/google/auth-url?source=${encodeURIComponent(source)}`
     );
   },
 
@@ -288,12 +296,13 @@ export const api = {
     );
   },
 
-  listDriveFiles(query = '', accountId?: number) {
+  listDriveFiles(query = '', pageToken = '', accountId?: number) {
     const params = new URLSearchParams();
     if (query.trim()) params.set('q', query.trim());
+    if (pageToken.trim()) params.set('pageToken', pageToken.trim());
     if (accountId) params.set('accountId', String(accountId));
     const qs = params.toString() ? `?${params.toString()}` : '';
-    return apiFetch<{ files: DriveVideoItem[] }>(`/api/drive/files${qs}`, {
+    return apiFetch<{ files: DriveVideoItem[]; nextPageToken?: string | null }>(`/api/drive/files${qs}`, {
       includeDriveToken: true,
     });
   },
@@ -465,6 +474,12 @@ export const api = {
 
   listWatchHistory() {
     return apiFetch<{ history: WatchHistoryEntry[] }>('/api/history');
+  },
+
+  deleteWatchHistory(historyId: number) {
+    return apiFetch<{ ok: boolean }>(`/api/history/${historyId}`, {
+      method: 'DELETE',
+    });
   },
 
   syncRoom(code: string) {

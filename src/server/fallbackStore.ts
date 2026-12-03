@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   createMovieToken,
   createStreamTicket,
+  decryptSecret,
   evaluateRoomAccess,
   hashPassword,
   verifyPassword,
@@ -513,22 +514,89 @@ class InMemoryFallbackStore {
   }
 
   public listGoogleAccounts(userId: number): GoogleDriveAccountSummary[] {
-    return (this.googleAccounts.get(userId) ?? []).map((a) => ({
-      id: a.id,
-      email: a.email,
-      label: a.label,
-      status: a.driveConnected && a.encryptedAccessToken ? a.status : 'disconnected',
-      scope: a.scope,
-      driveConnected: Boolean(a.driveConnected && a.encryptedAccessToken),
-      updatedAt: a.updatedAt.toISOString(),
-    }));
+    return (this.googleAccounts.get(userId) ?? []).map((a) => {
+      const derivedStatus: 'connected' | 'expired' | 'disconnected' =
+        a.status === 'expired'
+          ? 'expired'
+          : a.driveConnected && a.encryptedAccessToken
+            ? 'connected'
+            : 'disconnected';
+      return {
+        id: a.id,
+        email: a.email,
+        label: a.label,
+        status: derivedStatus,
+        scope: a.scope,
+        driveConnected: derivedStatus === 'connected',
+        updatedAt: a.updatedAt.toISOString(),
+      };
+    });
   }
 
-  public disconnectGoogleAccount(userId: number, accountId?: number): number[] {
+  public markGoogleAccountExpired(userId: number, accountId?: number): void {
     const list = this.googleAccounts.get(userId) ?? [];
-    const affectedMovieIds: number[] = [];
     for (const acc of list) {
       if (accountId !== undefined && acc.id !== accountId) continue;
+      acc.driveConnected = false;
+      acc.status = 'expired';
+      acc.encryptedAccessToken = null;
+      acc.encryptedRefreshToken = null;
+      acc.updatedAt = new Date();
+    }
+  }
+
+  public markGoogleAccountStatus(
+    userId: number,
+    email: string,
+    googleSub: string,
+    status: 'connected' | 'expired' | 'disconnected',
+    label?: string
+  ): void {
+    const list = this.googleAccounts.get(userId) ?? [];
+    const existing = list.find((a) => a.email.toLowerCase() === email.toLowerCase());
+    if (existing) {
+      existing.status = status;
+      if (status !== 'connected') {
+        existing.driveConnected = false;
+        existing.encryptedAccessToken = null;
+        existing.encryptedRefreshToken = null;
+      }
+      existing.updatedAt = new Date();
+      return;
+    }
+    const created: MemGoogleAccount = {
+      id: this.nextGoogleAccountId++,
+      userId,
+      googleSub,
+      email,
+      label: label || 'Primary Drive',
+      scope: 'https://www.googleapis.com/auth/drive.readonly',
+      encryptedAccessToken: null,
+      encryptedRefreshToken: null,
+      tokenExpiresAt: null,
+      driveConnected: false,
+      status,
+      updatedAt: new Date(),
+    };
+    list.push(created);
+    this.googleAccounts.set(userId, list);
+    this.googleAccountsById.set(created.id, created);
+  }
+
+  public disconnectGoogleAccount(
+    userId: number,
+    accountId?: number
+  ): { affectedMovieIds: number[]; revokedTokens: string[] } {
+    const list = this.googleAccounts.get(userId) ?? [];
+    const affectedMovieIds: number[] = [];
+    const revokedTokens: string[] = [];
+    for (const acc of list) {
+      if (accountId !== undefined && acc.id !== accountId) continue;
+      const plainRefresh = acc.encryptedRefreshToken ? decryptSecret(acc.encryptedRefreshToken) : null;
+      const plainAccess = acc.encryptedAccessToken ? decryptSecret(acc.encryptedAccessToken) : null;
+      if (plainRefresh) revokedTokens.push(plainRefresh);
+      else if (plainAccess) revokedTokens.push(plainAccess);
+
       acc.driveConnected = false;
       acc.status = 'disconnected';
       acc.encryptedAccessToken = null;
@@ -544,7 +612,7 @@ class InMemoryFallbackStore {
       }
     }
     this.addAuditLog(userId, 'drive.disconnect', 'google_account', String(accountId ?? 'all'));
-    return affectedMovieIds;
+    return { affectedMovieIds, revokedTokens };
   }
 
   public upsertDiscordAccount(input: {
@@ -581,12 +649,18 @@ class InMemoryFallbackStore {
 
   public buildUserProfile(
     userId: number,
-    provider: 'guest' | 'discord' | 'firebase' | 'supabase'
+    provider: 'guest' | 'discord' | 'google' | 'firebase' | 'supabase'
   ): UserProfile | null {
     const u = this.users.get(userId);
     if (!u) return null;
     const accounts = this.listGoogleAccounts(userId);
     const activeAcc = accounts.find((a) => a.driveConnected) ?? null;
+    const expiredAcc = accounts.find((a) => a.status === 'expired') ?? null;
+    const driveStatus: 'connected' | 'expired' | 'disconnected' = activeAcc
+      ? 'connected'
+      : expiredAcc
+        ? 'expired'
+        : 'disconnected';
     const dAcc = this.discordAccounts.get(userId);
     const safeAvatar =
       u.avatarUrl && u.avatarUrl.startsWith('https://')
@@ -601,7 +675,8 @@ class InMemoryFallbackStore {
       avatarUrl: safeAvatar,
       provider,
       driveConnected: Boolean(activeAcc),
-      driveEmail: activeAcc?.email ?? null,
+      driveStatus,
+      driveEmail: activeAcc?.email ?? expiredAcc?.email ?? null,
       driveAccounts: accounts,
       discordConnected: Boolean(dAcc),
       discordUsername: dAcc?.globalName ?? dAcc?.username ?? null,
@@ -647,8 +722,15 @@ class InMemoryFallbackStore {
         })
       : undefined;
 
+    const driveConnectedAccounts = this.googleAccounts.get(m.publisherUserId) ?? [];
+    const playbackAvailable =
+      m.sourceType !== 'drive' ||
+      driveConnectedAccounts.length === 0 ||
+      driveConnectedAccounts.some((a) => a.driveConnected && a.status === 'connected');
+
     return {
       id: m.id,
+      publicId: m.slug,
       slug: m.slug,
       title: m.title,
       description: m.description,
@@ -669,6 +751,10 @@ class InMemoryFallbackStore {
       unlistedToken: userId === m.publisherUserId ? m.unlistedToken : null,
       movieToken,
       audioTracks: m.audioTracks,
+      publicationStatus: m.revokedAt ? 'unpublished' : 'published',
+      playbackAvailable,
+      price: 0,
+      currency: 'USD',
       isFeatured: m.isFeatured,
       createdAt: m.createdAt.toISOString(),
       isLiked: userId ? this.likes.has(key) : false,
@@ -1046,6 +1132,52 @@ class InMemoryFallbackStore {
         terminationReason: h.terminationReason,
       };
     });
+  }
+
+  public deleteWatchHistoryItem(userId: number, historyId: number): boolean {
+    const list = this.watchHistory.get(userId);
+    if (!list) return false;
+    const next = list.filter((h) => h.id !== historyId);
+    if (next.length === list.length) return false;
+    this.watchHistory.set(userId, next);
+    return true;
+  }
+
+  /**
+   * Removes ONLY expired temporary history, ended rooms, and expired invites older than cutoffDate.
+   * Never removes users, OAuth links, published movies, or active rooms.
+   */
+  public pruneTemporaryRecords(cutoffDate: Date): number {
+    let removed = 0;
+    const cutoffMs = cutoffDate.getTime();
+    const nowMs = Date.now();
+
+    for (const [uid, list] of this.watchHistory.entries()) {
+      const kept = list.filter((h) => h.createdAt.getTime() >= cutoffMs);
+      removed += list.length - kept.length;
+      if (kept.length > 0) this.watchHistory.set(uid, kept);
+      else this.watchHistory.delete(uid);
+    }
+
+    for (const [code, room] of Array.from(this.rooms.entries())) {
+      if (room.status === 'ended' && (room.endedAt?.getTime() ?? room.createdAt.getTime()) < cutoffMs) {
+        this.rooms.delete(code);
+        this.roomsById.delete(room.id);
+        this.participants.delete(room.id);
+        this.playback.delete(room.id);
+        this.chats.delete(room.id);
+        this.invites.delete(room.id);
+        removed += 1;
+      }
+    }
+
+    for (const [roomId, invList] of this.invites.entries()) {
+      const keptInv = invList.filter((inv) => inv.expiresAt.getTime() >= nowMs);
+      removed += invList.length - keptInv.length;
+      this.invites.set(roomId, keptInv);
+    }
+
+    return removed;
   }
 
   public createRoom(input: {

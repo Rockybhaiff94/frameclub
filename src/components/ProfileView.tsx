@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from 'react';
-import { Bookmark, Check, Cpu, Gamepad2, HardDrive, Shield, User } from 'lucide-react';
-import type { MovieItem, UserProfile } from '../types';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Bookmark, Check, Cpu, Gamepad2, HardDrive, LogOut, Shield, Trash2, User } from 'lucide-react';
+import type { MovieItem, UserProfile, WatchHistoryEntry } from '../types';
 import { resolveProxiedPath, type DiscordActivityContext } from '../lib/discord';
 import { api } from '../lib/api';
 import type { DriveDmRequestResult } from './DriveLibraryView';
@@ -13,7 +13,7 @@ interface ProfileViewProps {
   onConnectGoogleDrive: () => Promise<void>;
   onConnectDiscordPopup: () => Promise<void>;
   onRequestDriveSetupDm: () => Promise<DriveDmRequestResult>;
-  onSignOutSupabase?: () => Promise<void>;
+  onLogout: () => Promise<void>;
   onStartParty: (movie: MovieItem) => void;
   onOpenWatchlist: () => void;
   onNotify: (msg: string) => void;
@@ -27,16 +27,25 @@ export function ProfileView({
   onConnectGoogleDrive,
   onConnectDiscordPopup,
   onRequestDriveSetupDm,
-  onSignOutSupabase,
+  onLogout,
   onStartParty,
   onOpenWatchlist,
   onNotify,
 }: ProfileViewProps) {
   const [displayName, setDisplayName] = useState(currentUser.displayName);
   const [saving, setSaving] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [sendingDm, setSendingDm] = useState(false);
   const [dmResult, setDmResult] = useState<DriveDmRequestResult | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
+  const [historyEntries, setHistoryEntries] = useState<WatchHistoryEntry[]>([]);
+
+  useEffect(() => {
+    void api
+      .listWatchHistory()
+      .then((res) => setHistoryEntries(res.history))
+      .catch(() => {});
+  }, [currentUser.id]);
 
   const publishedCount = movies.filter((m) => m.publisherUserId === currentUser.id).length;
   const watchlistCount = movies.filter((m) => m.inWatchlist).length;
@@ -47,16 +56,14 @@ export function ProfileView({
 
   const detectedSystemLabel =
     discord.inDiscord && discord.sdkStatus === 'connected'
-      ? 'Discord SDK (Connected)'
+      ? 'Discord Activity'
       : discord.inDiscord
-        ? 'Discord Iframe (Guest Session)'
-        : currentUser.provider === 'supabase'
-          ? 'Supabase Auth'
+        ? 'Discord Activity (Guest)'
+        : currentUser.provider === 'google' || currentUser.provider === 'firebase' || currentUser.provider === 'supabase'
+          ? 'Google Account'
           : currentUser.provider === 'discord'
-            ? 'Discord OAuth2 (Web)'
-            : currentUser.provider === 'firebase'
-              ? 'Google / Firebase Auth'
-              : 'Web Guest Session';
+            ? 'Discord Account'
+            : 'Guest Session';
 
   const handleSaveName = async (e: FormEvent) => {
     e.preventDefault();
@@ -126,19 +133,30 @@ export function ProfileView({
             </div>
           </div>
 
-          <span className="inline-flex items-center gap-1.5 rounded-xl border-2 border-[#1C1917] bg-[#F3ECDE] px-3 py-1.5 text-xs font-bold text-[#1C1917]">
-            <Cpu className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
-            <span>Detected: {detectedSystemLabel}</span>
-          </span>
-          {currentUser.provider === 'supabase' && onSignOutSupabase && (
-            <button
-              type="button"
-              onClick={() => void onSignOutSupabase()}
-              className="paper-btn-secondary inline-flex h-8 items-center rounded-xl px-3 text-xs font-bold text-[#B91C1C]"
-            >
-              Sign Out
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 rounded-xl border-2 border-[#1C1917] bg-[#F3ECDE] px-3 py-1.5 text-xs font-bold text-[#1C1917]">
+              <Cpu className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
+              <span>Account: {detectedSystemLabel}</span>
+            </span>
+            {currentUser.provider !== 'guest' && (
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={async () => {
+                  setLoggingOut(true);
+                  try {
+                    await onLogout();
+                  } finally {
+                    setLoggingOut(false);
+                  }
+                }}
+                className="paper-btn-secondary inline-flex h-8 items-center gap-1.5 rounded-xl px-3 text-xs font-bold text-[#B91C1C] disabled:opacity-60"
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{loggingOut ? 'Logging out...' : 'Logout'}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <form onSubmit={handleSaveName} className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end">
@@ -253,7 +271,11 @@ export function ProfileView({
             <div className="flex justify-between gap-2">
               <dt className="text-[#57534E]">Status</dt>
               <dd className="font-semibold text-[#1C1917]">
-                {currentUser.driveConnected ? 'Connected' : 'Not connected'}
+                {currentUser.driveConnected
+                  ? 'Connected'
+                  : currentUser.driveStatus === 'expired'
+                    ? 'Expired — Reauthorization Required'
+                    : 'Not connected'}
               </dd>
             </div>
             <div className="flex justify-between gap-2">
@@ -311,16 +333,63 @@ export function ProfileView({
         </div>
       </section>
 
-      {/* Recently Watched */}
+      {/* Recently Watched / Watch History */}
       <section className="paper-card rounded-2xl p-5">
         <div className="flex items-center gap-2 text-[#1C1917]">
           <User className="h-4 w-4 text-[#E04332]" aria-hidden="true" />
-          <h2 className="font-display text-base font-bold">Recently Watched</h2>
+          <h2 className="font-display text-base font-bold">Watch History</h2>
         </div>
-        {recentlyWatched.length === 0 ? (
+        {historyEntries.length === 0 && recentlyWatched.length === 0 ? (
           <p className="mt-2.5 text-sm text-[#57534E]">
-            Movies you play in watch parties will be tracked here so you can resume anytime.
+            Movies you play in watch parties will be tracked here separately from published films.
           </p>
+        ) : historyEntries.length > 0 ? (
+          <ul className="mt-3 divide-y divide-dashed divide-[#1C1917]/20">
+            {historyEntries.slice(0, 8).map((entry) => {
+              const linkedMovie = movies.find((m) => m.id === entry.movieId);
+              return (
+                <li key={entry.id} className="flex items-center justify-between gap-4 py-2.5">
+                  <div className="min-w-0">
+                    <p className="truncate font-display text-sm font-bold text-[#1C1917]">
+                      {entry.movieTitle}
+                    </p>
+                    <p className="text-xs text-[#57534E]">
+                      {entry.movieGenre} · Watched{' '}
+                      {new Date(entry.joinedAt).toLocaleDateString()}
+                      {entry.completed ? ' · Completed' : ''}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0">
+                    {linkedMovie && (
+                      <button
+                        type="button"
+                        onClick={() => onStartParty(linkedMovie)}
+                        className="text-xs font-bold text-[#E04332] underline decoration-2 underline-offset-4 hover:text-[#1C1917] whitespace-nowrap"
+                      >
+                        Watch Again
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Remove ${entry.movieTitle} from watch history`}
+                      onClick={async () => {
+                        try {
+                          await api.deleteWatchHistory(entry.id);
+                          setHistoryEntries((prev) => prev.filter((x) => x.id !== entry.id));
+                          onNotify('Removed entry from watch history.');
+                        } catch {
+                          onNotify('Unable to delete watch history entry.');
+                        }
+                      }}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-transparent text-[#57534E] hover:border-[#1C1917] hover:bg-[#F3ECDE] hover:text-[#B91C1C]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         ) : (
           <ul className="mt-3 divide-y divide-dashed divide-[#1C1917]/20">
             {recentlyWatched.slice(0, 5).map((movie) => (

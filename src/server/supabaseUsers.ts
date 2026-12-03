@@ -344,3 +344,45 @@ export async function sbDisconnectGoogleAccounts(
     }),
   });
 }
+
+export async function sbMarkGoogleAccountExpired(
+  uid: string,
+  driveEmail?: string
+): Promise<void> {
+  const users = await sbRequest<SbUserRow[]>(
+    `wp_users?uid=eq.${encodeURIComponent(uid)}&limit=1`,
+    { method: 'GET' }
+  );
+  const sbUser = users?.[0];
+  if (!sbUser) return;
+
+  const filter = driveEmail
+    ? `wp_google_accounts?user_id=eq.${sbUser.id}&email=eq.${encodeURIComponent(driveEmail.toLowerCase())}`
+    : `wp_google_accounts?user_id=eq.${sbUser.id}`;
+
+  await sbRequest(filter, {
+    method: 'PATCH',
+    prefer: 'return=minimal',
+    body: JSON.stringify({
+      drive_connected: false,
+      status: 'expired',
+      encrypted_access_token: null,
+      encrypted_refresh_token: null,
+      updated_at: new Date().toISOString(),
+    }),
+  });
+}
+
+export async function sbListConnectedGoogleOwnerUids(): Promise<Set<string>> {
+  const rows = await sbRequest<Array<{ user_id: number; drive_connected: boolean; status: string }>>(
+    'wp_google_accounts?drive_connected=eq.true&status=eq.connected&select=user_id,drive_connected,status',
+    { method: 'GET', suppressNotFoundLog: true }
+  );
+  if (!rows || rows.length === 0) return new Set();
+  const ids = Array.from(new Set(rows.map((r) => r.user_id)));
+  const userRows = await sbRequest<Array<{ id: number; uid: string }>>(
+    `wp_users?id=in.(${ids.join(',')})&select=id,uid`,
+    { method: 'GET', suppressNotFoundLog: true }
+  );
+  return new Set((userRows ?? []).map((u) => u.uid));
+}

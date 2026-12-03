@@ -23,7 +23,6 @@ import {
 } from './lib/discord';
 import {
   initFirebaseAuthListener,
-  signInWithGoogleDrive,
   signOutGoogle,
 } from './lib/firebase';
 import { getSupabaseClient, signOutSupabase } from './lib/supabase';
@@ -136,15 +135,15 @@ export default function App() {
 
     const bootstrap = async () => {
       try {
-        // Restore previously authorized Discord account immediately if saved (avoids re-prompting)
-        let savedDiscordUser: UserProfile | null = null;
+        // Restore previously authorized website/Discord session immediately if saved (avoids re-prompting)
+        let savedVerifiedUser: UserProfile | null = null;
         const savedToken = getSavedDiscordSessionToken();
         if (savedToken) {
           setAuthToken(savedToken);
           try {
             const me = await api.getMe();
-            if (me.user && me.user.provider === 'discord') {
-              savedDiscordUser = me.user;
+            if (me.user && me.user.provider !== 'guest') {
+              savedVerifiedUser = me.user;
               if (mounted) {
                 setCurrentUser(me.user);
                 setBooting(false);
@@ -157,7 +156,7 @@ export default function App() {
           }
         }
 
-        if (savedDiscordUser) {
+        if (savedVerifiedUser) {
           await refreshCatalogAndRooms();
           // Sync SDK PiP / participants in background without blocking or re-prompting
           void initializeDiscordActivity({
@@ -271,7 +270,7 @@ export default function App() {
       }
     });
 
-    // Listen for Discord OAuth popup callback postMessage
+    // Listen for OAuth popup callback postMessage (Google Login, Discord Login, and Google Drive Connect)
     const onWindowMessage = async (event: MessageEvent) => {
       if (
         event.origin !== window.location.origin &&
@@ -282,17 +281,38 @@ export default function App() {
       ) {
         return;
       }
-      if (event.data?.type === 'DISCORD_AUTH_SUCCESS' && typeof event.data.token === 'string') {
+      if (
+        (event.data?.type === 'FRAMECLUB_AUTH_SUCCESS' || event.data?.type === 'DISCORD_AUTH_SUCCESS') &&
+        typeof event.data.token === 'string'
+      ) {
         saveDiscordSessionToken(event.data.token);
         setAuthToken(event.data.token);
         try {
           const me = await api.getMe();
           setCurrentUser(me.user);
-          notify('Discord account connected.');
+          setHeaderAvatarError(false);
+          notify(
+            event.data.provider === 'google'
+              ? 'Signed in with Google.'
+              : 'Discord account connected.'
+          );
           await refreshCatalogAndRooms();
         } catch {
-          notify('Unable to load Discord account.');
+          notify('Unable to load user profile after sign-in.');
         }
+      } else if (event.data?.type === 'FRAMECLUB_AUTH_ERROR' && typeof event.data.error === 'string') {
+        notify(event.data.error);
+      } else if (event.data?.type === 'DRIVE_AUTH_SUCCESS') {
+        try {
+          const me = await api.getMe();
+          setCurrentUser(me.user);
+          await refreshCatalogAndRooms();
+          notify(`Google Drive connected (${typeof event.data.email === 'string' ? event.data.email : 'ready'}).`);
+        } catch {
+          notify('Google Drive connected. Click Refresh to load files.');
+        }
+      } else if (event.data?.type === 'DRIVE_AUTH_ERROR' && typeof event.data.error === 'string') {
+        notify(event.data.error);
       }
     };
     window.addEventListener('message', onWindowMessage);
@@ -362,22 +382,23 @@ export default function App() {
     };
   }, [activeRoom, currentUser, handleJoinRoom, notify, refreshCatalogAndRooms]);
 
-  const handleSupabaseAuthenticated = async (accessToken: string) => {
-    setAuthToken(accessToken);
-    const protectedAcc = await api.getProtectedAccount();
-    setCurrentUser(protectedAcc.user);
-    setHeaderAvatarError(false);
-    await refreshCatalogAndRooms();
-  };
-
-  const handleSignOutSupabase = async () => {
-    await signOutSupabase();
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Proceed with local cleanup even if backend request failed
+    }
+    setDriveAccessToken(null);
+    saveDiscordSessionToken(null);
+    await signOutSupabase().catch(() => {});
+    await signOutGoogle().catch(() => {});
     const guest = await api.createGuestSession();
     setAuthToken(guest.token);
     setCurrentUser(guest.user);
+    setActiveRoom(null);
     setHeaderAvatarError(false);
     await refreshCatalogAndRooms();
-    notify('Signed out of Supabase Auth.');
+    notify('Signed out of Frame Club.');
   };
 
   const handleRequestDriveSetupDm = async (): Promise<DriveDmRequestResult> => {
@@ -410,6 +431,49 @@ export default function App() {
     }
   };
 
+  const openOAuthPopupAndWait = (url: string, name: string, targetTypes: string[], errTypes: string[]) =>
+    new Promise<void>((resolve, reject) => {
+      const popup = window.open(url, name, 'width=540,height=720');
+      if (!popup) {
+        reject(new Error('Please allow popups in your browser to continue sign-in.'));
+        return;
+      }
+      let settled = false;
+      const cleanup = () => {
+        window.removeEventListener('message', onMsg);
+        clearInterval(closedPoll);
+      };
+      const onMsg = (ev: MessageEvent) => {
+        if (targetTypes.includes(ev.data?.type)) {
+          settled = true;
+          cleanup();
+          resolve();
+        } else if (errTypes.includes(ev.data?.type)) {
+          settled = true;
+          cleanup();
+          reject(new Error(typeof ev.data?.error === 'string' ? ev.data.error : 'Authorization failed.'));
+        }
+      };
+      window.addEventListener('message', onMsg);
+      const closedPoll = setInterval(() => {
+        if (popup.closed && !settled) {
+          settled = true;
+          cleanup();
+          resolve();
+        }
+      }, 450);
+    });
+
+  const handleLoginWithGoogle = async () => {
+    const { url } = await api.getGoogleLoginUrl();
+    await openOAuthPopupAndWait(
+      url,
+      'frameclub_google_login',
+      ['FRAMECLUB_AUTH_SUCCESS'],
+      ['FRAMECLUB_AUTH_ERROR']
+    );
+  };
+
   const handleConnectGoogleDrive = async () => {
     if (discord.inDiscord) {
       const dmRes = await handleRequestDriveSetupDm();
@@ -418,49 +482,42 @@ export default function App() {
       }
       return;
     }
-    try {
-      const oauth = await api.getGoogleAuthUrl();
-      if (oauth.googleOAuthConfigured) {
-        window.open(oauth.url, '_blank', 'noopener,noreferrer');
-        notify('Complete Google Drive sign-in in the opened tab.');
-        return;
-      }
-    } catch {
-      // Fallback to Firebase popup in standalone browser
+    const oauth = await api.getGoogleAuthUrl('popup');
+    if (oauth.googleOAuthConfigured) {
+      await openOAuthPopupAndWait(
+        oauth.url,
+        'frameclub_google_drive',
+        ['DRIVE_AUTH_SUCCESS'],
+        ['DRIVE_AUTH_ERROR']
+      );
+      return;
     }
-    const result = await signInWithGoogleDrive();
-    setAuthToken(result.idToken);
-    setDriveAccessToken(result.driveAccessToken);
-    const synced = await api.syncFirebaseAccount({
-      driveAccessToken: result.driveAccessToken,
-      email: result.user.email,
-    });
-    setCurrentUser(synced.user);
-    await refreshCatalogAndRooms();
-    notify('Google Drive connected.');
+    window.open(oauth.setupUrl, '_blank', 'noopener,noreferrer');
+    notify('Complete Google Drive connection in the opened window.');
   };
 
+  // Disconnecting Google Drive NEVER logs out of Frame Club or replaces website authToken.
   const handleDisconnectGoogleDrive = async () => {
-    await api.disconnectDrive();
+    const res = await api.disconnectDrive();
     setDriveAccessToken(null);
-    await signOutGoogle();
-    const guest = await api.createGuestSession(currentUser?.displayName);
-    setAuthToken(guest.token);
-    setCurrentUser(guest.user);
+    if (res.user) {
+      setCurrentUser(res.user);
+    } else {
+      const me = await api.getMe();
+      setCurrentUser(me.user);
+    }
     await refreshCatalogAndRooms();
-    notify('Google Drive disconnected.');
+    notify('Google Drive disconnected. Your Frame Club account remains signed in.');
   };
 
   const handleConnectDiscordPopup = async () => {
-    try {
-      const { url } = await api.getDiscordAuthUrl();
-      const popup = window.open(url, 'discord_oauth_popup', 'width=540,height=720');
-      if (!popup) {
-        notify('Please allow popups in your browser to link Discord.');
-      }
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Discord OAuth is not configured yet.');
-    }
+    const { url } = await api.getDiscordAuthUrl();
+    await openOAuthPopupAndWait(
+      url,
+      'discord_oauth_popup',
+      ['FRAMECLUB_AUTH_SUCCESS', 'DISCORD_AUTH_SUCCESS'],
+      ['FRAMECLUB_AUTH_ERROR']
+    );
   };
 
   const handleToggleLike = async (movieId: number) => {
@@ -763,9 +820,8 @@ export default function App() {
           <ProtectedRoute
             currentUser={currentUser}
             routeLabel="My Library (Google Drive)"
-            onSupabaseAuthenticated={handleSupabaseAuthenticated}
-            onConnectDiscordPopup={handleConnectDiscordPopup}
-            onNotify={notify}
+            onLoginWithGoogle={handleLoginWithGoogle}
+            onLoginWithDiscord={handleConnectDiscordPopup}
           >
             <DriveLibraryView
               currentUser={currentUser}
@@ -782,9 +838,8 @@ export default function App() {
           <ProtectedRoute
             currentUser={currentUser}
             routeLabel="Your Watchlist"
-            onSupabaseAuthenticated={handleSupabaseAuthenticated}
-            onConnectDiscordPopup={handleConnectDiscordPopup}
-            onNotify={notify}
+            onLoginWithGoogle={handleLoginWithGoogle}
+            onLoginWithDiscord={handleConnectDiscordPopup}
           >
             <DiscoverView
               key="discover-watchlist"
@@ -804,9 +859,8 @@ export default function App() {
             currentUser={currentUser}
             routeLabel="Profile & Accounts"
             bypass={discord.inDiscord}
-            onSupabaseAuthenticated={handleSupabaseAuthenticated}
-            onConnectDiscordPopup={handleConnectDiscordPopup}
-            onNotify={notify}
+            onLoginWithGoogle={handleLoginWithGoogle}
+            onLoginWithDiscord={handleConnectDiscordPopup}
           >
             <ProfileView
               currentUser={currentUser}
@@ -816,7 +870,7 @@ export default function App() {
               onConnectGoogleDrive={handleConnectGoogleDrive}
               onConnectDiscordPopup={handleConnectDiscordPopup}
               onRequestDriveSetupDm={handleRequestDriveSetupDm}
-              onSignOutSupabase={handleSignOutSupabase}
+              onLogout={handleLogout}
               onStartParty={(m) => handleOpenCreateModal(m)}
               onOpenWatchlist={() => {
                 setNav('watchlist');

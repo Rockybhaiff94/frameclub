@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
 import type { MovieItem, UserProfile } from '../types';
 import { MovieCard } from './MovieCard';
@@ -52,6 +52,8 @@ export function DiscoverView({
   const [tab, setTab] = useState<DiscoveryTab>(initialTab);
   const [query, setQuery] = useState('');
   const [genreFilter, setGenreFilter] = useState('All');
+  const [visibleCount, setVisibleCount] = useState(12);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
 
   const genres = useMemo(() => {
     const set = new Set<string>(['All']);
@@ -111,6 +113,32 @@ export function DiscoverView({
 
     return list;
   }, [currentUser.id, genreFilter, movies, query, tab]);
+
+  const visibleMovies = useMemo(
+    () => filteredMovies.slice(0, visibleCount),
+    [filteredMovies, visibleCount]
+  );
+  const hasMore = visibleCount < filteredMovies.length;
+
+  useEffect(() => {
+    setVisibleCount(12);
+  }, [tab, query, genreFilter]);
+
+  useEffect(() => {
+    if (!hasMore) return;
+    const target = loadMoreRef.current;
+    if (!target || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleCount((prev) => prev + 12);
+        }
+      },
+      { rootMargin: '200px' }
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [hasMore]);
 
   return (
     <div className="mx-auto max-w-[1280px] space-y-5 px-3 py-5 sm:px-5 lg:px-6">
@@ -200,21 +228,34 @@ export function DiscoverView({
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-          {filteredMovies.map((movie) => (
-            <MovieCard
-              key={movie.id}
-              movie={movie}
-              onStartParty={onStartParty}
-              onJoinActiveRoom={onJoinRoom}
-              onOpenDetails={onOpenDetails}
-              onToggleLike={onToggleLike}
-              onToggleWatchlist={onToggleWatchlist}
-              onShare={onShare}
-              showProgress={tab === 'recently_watched'}
-            />
-          ))}
-        </div>
+        <>
+          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+            {visibleMovies.map((movie) => (
+              <MovieCard
+                key={movie.id}
+                movie={movie}
+                onStartParty={onStartParty}
+                onJoinActiveRoom={onJoinRoom}
+                onOpenDetails={onOpenDetails}
+                onToggleLike={onToggleLike}
+                onToggleWatchlist={onToggleWatchlist}
+                onShare={onShare}
+                showProgress={tab === 'recently_watched'}
+              />
+            ))}
+          </div>
+          {hasMore && (
+            <div ref={loadMoreRef} className="flex justify-center pt-4">
+              <button
+                type="button"
+                onClick={() => setVisibleCount((prev) => prev + 12)}
+                className="paper-btn-secondary rounded-xl px-5 py-2.5 text-xs font-bold"
+              >
+                Load More Movies ({filteredMovies.length - visibleCount} remaining)
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

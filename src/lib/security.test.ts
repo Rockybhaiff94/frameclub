@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {
   createDriveSetupToken,
   createMovieToken,
+  createOAuthLoginStateToken,
   createSessionToken,
   createStreamTicket,
   decryptSecret,
@@ -15,6 +16,7 @@ import {
   verifyDiscordSignature,
   verifyDriveSetupToken,
   verifyMovieToken,
+  verifyOAuthLoginStateToken,
   verifyPassword,
   verifySessionToken,
   verifyStreamTicket,
@@ -22,6 +24,7 @@ import {
 import { buildDriveSetupComponentsV2, IS_COMPONENTS_V2 } from '../server/discordBot';
 import { capByteRangeHeader } from '../server/driveProxy';
 import { fallbackStore } from '../server/fallbackStore';
+import { runWeeklyCleanup } from '../server/cleanupJob';
 import { detectAudioLanguagesFromTitle } from './sessionLifecycle';
 
 test('AES-256-GCM encrypts and decrypts OAuth tokens cleanly and rejects tampering', () => {
@@ -351,4 +354,229 @@ test('single-host leaveRoom cleanly ends the session without leaving an orphaned
   assert.equal(outcome.wasHost, true);
   assert.equal(outcome.singleHostEnded, true);
   assert.equal(fallbackStore.rooms.get('SOLO99')?.status, 'ended');
+});
+
+test('OAuth login state tokens separate google_login and discord_login and reject tampering', () => {
+  const googleState = createOAuthLoginStateToken({ purpose: 'google_login' });
+  const parsedGoogle = verifyOAuthLoginStateToken(googleState, 'google_login');
+  assert.ok(parsedGoogle);
+  assert.equal(parsedGoogle.purpose, 'google_login');
+  assert.ok(parsedGoogle.nonce);
+
+  // Cross-purpose or tampered tokens must be rejected
+  assert.equal(verifyOAuthLoginStateToken(googleState, 'discord_login'), null);
+  assert.equal(verifyOAuthLoginStateToken(`${googleState}x`, 'google_login'), null);
+
+  const discordState = createOAuthLoginStateToken({ purpose: 'discord_login' });
+  const parsedDiscord = verifyOAuthLoginStateToken(discordState, 'discord_login');
+  assert.ok(parsedDiscord);
+  assert.equal(parsedDiscord.purpose, 'discord_login');
+  assert.equal(verifyOAuthLoginStateToken(discordState, 'google_login'), null);
+});
+
+test('Drive expiry and disconnect keep Frame Club session active and preserve published movie records', () => {
+  const user = fallbackStore.upsertUser({
+    uid: 'google:1122334455',
+    username: 'drive_owner_sep',
+    displayName: 'Drive Owner',
+    email: 'owner-sep@example.com',
+    avatarUrl: null,
+  });
+
+  const acc = fallbackStore.upsertGoogleAccount(
+    user.id,
+    'owner-sep@example.com',
+    'google-sub-sep-1',
+    encryptSecret('ya29.access-1'),
+    'Primary Drive',
+    {
+      encryptedRefreshToken: encryptSecret('1//refresh-1'),
+      expiresInSec: 3600,
+      scope: 'https://www.googleapis.com/auth/drive.readonly',
+    }
+  );
+
+  // Upserting without a new refresh token must preserve the existing valid refresh token
+  fallbackStore.upsertGoogleAccount(
+    user.id,
+    'owner-sep@example.com',
+    'google-sub-sep-1',
+    encryptSecret('ya29.access-2'),
+    'Primary Drive',
+    { expiresInSec: 3600 }
+  );
+  assert.ok(acc.encryptedRefreshToken);
+
+  const df = fallbackStore.upsertDriveFile({
+    ownerUserId: user.id,
+    googleAccountId: acc.id,
+    driveFileId: 'drive-file-sep-99',
+    name: 'Independent Auth Cinema.mp4',
+    mimeType: 'video/mp4',
+    sizeBytes: '1048576',
+    durationSec: 5400,
+    thumbnailUrl: 'https://example.com/poster.jpg',
+    driveCreatedTime: new Date().toISOString(),
+    canDownload: true,
+    sharingAuthorized: true,
+  });
+
+  const published = fallbackStore.publishDriveMovie({
+    slug: 'independent-auth-cinema',
+    sourceType: 'drive',
+    driveFileRecordId: df.id,
+    publisherUserId: user.id,
+    publisherName: user.displayName,
+    title: 'Independent Auth Cinema',
+    description: 'Stays cataloged when Drive disconnects.',
+    genre: 'Sci-Fi',
+    releaseYear: 2026,
+    durationSec: 5400,
+    posterUrl: 'https://example.com/poster.jpg',
+    backdropUrl: '',
+    visibility: 'public',
+    sharingConsentConfirmed: true,
+    mediaFormat: 'mp4',
+    qualityLabel: '1080p',
+    audioTracks: ['English'],
+    subtitleTracks: [],
+  });
+
+  let profile = fallbackStore.buildUserProfile(user.id, 'google');
+  assert.ok(profile);
+  assert.equal(profile.provider, 'google');
+  assert.equal(profile.driveConnected, true);
+  assert.equal(profile.driveStatus, 'connected');
+  assert.equal(fallbackStore.formatMovieItem(published, user.id, new Map()).playbackAvailable, true);
+
+  // Token expiry marks Drive expired without altering website login provider
+  fallbackStore.markGoogleAccountExpired(user.id, acc.id);
+  profile = fallbackStore.buildUserProfile(user.id, 'google');
+  assert.ok(profile);
+  assert.equal(profile.provider, 'google');
+  assert.equal(profile.driveConnected, false);
+  assert.equal(profile.driveStatus, 'expired');
+
+  // Disconnecting Drive removes Drive access while website login & movie metadata remain intact
+  const disconnected = fallbackStore.disconnectGoogleAccount(user.id, acc.id);
+  assert.ok(disconnected.affectedMovieIds.includes(published.id));
+  profile = fallbackStore.buildUserProfile(user.id, 'google');
+  assert.ok(profile);
+  assert.equal(profile.id, user.id);
+  assert.equal(profile.provider, 'google');
+  assert.equal(profile.driveConnected, false);
+  assert.equal(profile.driveStatus, 'disconnected');
+
+  const movieView = fallbackStore.formatMovieItem(published, user.id, new Map());
+  assert.equal(movieView.id, published.id);
+  assert.equal(movieView.publicationStatus, 'published');
+  assert.equal(movieView.playbackAvailable, false);
+});
+
+test('Weekly cleanup removes temporary history & old ended rooms while preserving users, active rooms, and published movies', async () => {
+  const user = fallbackStore.upsertUser({
+    uid: 'discord:998877665',
+    username: 'cleanup_tester',
+    displayName: 'Cleanup Tester',
+    email: null,
+    avatarUrl: null,
+  });
+
+  const dfKeep = fallbackStore.upsertDriveFile({
+    ownerUserId: user.id,
+    googleAccountId: null,
+    driveFileId: 'drive-file-cleanup-keep',
+    name: 'Permanent Movie Record.mp4',
+    mimeType: 'video/mp4',
+    sizeBytes: '2048000',
+    durationSec: 4200,
+    thumbnailUrl: 'https://example.com/keep.jpg',
+    driveCreatedTime: new Date().toISOString(),
+    canDownload: true,
+    sharingAuthorized: true,
+  });
+
+  const published = fallbackStore.publishDriveMovie({
+    slug: 'permanent-movie-record',
+    sourceType: 'drive',
+    driveFileRecordId: dfKeep.id,
+    publisherUserId: user.id,
+    publisherName: user.displayName,
+    title: 'Permanent Movie Record',
+    description: 'Must survive weekly cleanup.',
+    genre: 'Drama',
+    releaseYear: 2026,
+    durationSec: 4200,
+    posterUrl: 'https://example.com/keep.jpg',
+    backdropUrl: '',
+    visibility: 'public',
+    sharingConsentConfirmed: true,
+    mediaFormat: 'mp4',
+    qualityLabel: '1080p',
+    audioTracks: ['English'],
+    subtitleTracks: [],
+  });
+
+  const activeRoom = fallbackStore.createRoom({
+    code: 'ACTV77',
+    name: 'Active Room',
+    movieId: published.id,
+    host: user,
+    visibility: 'public',
+    accessMode: 'open',
+    password: '',
+    allowMemberInvites: true,
+    allowCallMembers: true,
+    allowedCallMemberIds: [],
+    discordInstanceId: null,
+    discordChannelId: null,
+  });
+  const oldEndedRoom = fallbackStore.createRoom({
+    code: 'OLD777',
+    name: 'Old Ended Room',
+    movieId: published.id,
+    host: user,
+    visibility: 'private',
+    accessMode: 'open',
+    password: '',
+    allowMemberInvites: true,
+    allowCallMembers: true,
+    allowedCallMemberIds: [],
+    discordInstanceId: null,
+    discordChannelId: null,
+  });
+  assert.ok(activeRoom);
+  assert.ok(oldEndedRoom);
+
+  const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+  oldEndedRoom.status = 'ended';
+  oldEndedRoom.endedAt = tenDaysAgo;
+
+  fallbackStore.recordHistoryJoin(user.id, activeRoom, published, user.displayName);
+  fallbackStore.recordHistoryJoin(user.id, oldEndedRoom, published, user.displayName);
+  const histRaw = fallbackStore.watchHistory.get(user.id) ?? [];
+  const oldHist = histRaw.find((h) => h.roomCode === 'OLD777');
+  const recentHist = histRaw.find((h) => h.roomCode === 'ACTV77');
+  assert.ok(oldHist);
+  assert.ok(recentHist);
+  oldHist.createdAt = tenDaysAgo;
+
+  const result = await runWeeklyCleanup(new Date());
+  assert.equal(result.ok, true);
+  assert.ok(result.deletedInMemoryCount >= 2);
+
+  // Old ended room and 10-day-old history are pruned
+  assert.equal(fallbackStore.rooms.has('OLD777'), false);
+  const remainingHist = fallbackStore.listWatchHistory(user.id);
+  assert.equal(remainingHist.some((h) => h.roomCode === 'OLD777'), false);
+  assert.equal(remainingHist.some((h) => h.roomCode === 'ACTV77'), true);
+
+  // User, active room, and published movie are preserved
+  assert.equal(fallbackStore.users.has(user.id), true);
+  assert.equal(fallbackStore.rooms.has('ACTV77'), true);
+  assert.equal(fallbackStore.movies.has(published.id), true);
+
+  // Manual history deletion works cleanly
+  assert.equal(fallbackStore.deleteWatchHistoryItem(user.id, recentHist.id), true);
+  assert.equal(fallbackStore.listWatchHistory(user.id).length, 0);
 });

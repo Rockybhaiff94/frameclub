@@ -120,6 +120,8 @@ export function WatchPartyRoom({
     { id: string; label: string; src: string; active: boolean }[]
   >([]);
   const [leavingRoom, setLeavingRoom] = useState<boolean>(false);
+  const [showHostLeaveModal, setShowHostLeaveModal] = useState<boolean>(false);
+  const [selectedNextHostId, setSelectedNextHostId] = useState<number>(0);
 
   // Invite & host settings UI state
   const [showInvitePanel, setShowInvitePanel] = useState<boolean>(false);
@@ -740,15 +742,31 @@ export function WatchPartyRoom({
     }
   };
 
-  const handleLeaveRoomClick = async () => {
+  const confirmLeaveNow = async (transferToUserId?: number) => {
     if (leavingRoom) return;
     setLeavingRoom(true);
     try {
+      if (transferToUserId && isHost) {
+        await api.transferHost(room.code, transferToUserId).catch(() => {});
+      }
       await api.leaveRoom(room.code).catch(() => {});
     } finally {
+      setShowHostLeaveModal(false);
       setLeavingRoom(false);
       onLeave();
     }
+  };
+
+  const handleLeaveRoomClick = async () => {
+    const otherJoined = participants.filter(
+      (p) => p.status === 'joined' && p.userId !== currentUser.id
+    );
+    if (isHost && otherJoined.length > 0) {
+      setSelectedNextHostId(otherJoined[0].userId);
+      setShowHostLeaveModal(true);
+      return;
+    }
+    await confirmLeaveNow();
   };
 
   const inspectNativeAudioTracks = (v: HTMLVideoElement) => {
@@ -1765,6 +1783,71 @@ export function WatchPartyRoom({
           )}
         </aside>
       </div>
+
+      {/* Host Transfer Before Leaving Dialog */}
+      {showHostLeaveModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="host-leave-transfer-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/60 p-4 backdrop-blur-xs"
+        >
+          <div className="paper-panel w-full max-w-md rounded-2xl p-6">
+            <h2
+              id="host-leave-transfer-title"
+              className="font-display text-xl font-bold text-[#1C1917]"
+            >
+              Transfer Host Before Leaving?
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-[#57534E]">
+              Other viewers are still watching. Choose who should take over host controls so
+              playback continues uninterrupted after you leave.
+            </p>
+
+            <div className="mt-4 space-y-2">
+              {participants
+                .filter((p) => p.status === 'joined' && p.userId !== currentUser.id)
+                .map((p) => (
+                  <label
+                    key={p.userId}
+                    className={`flex cursor-pointer items-center justify-between rounded-xl border-2 px-3 py-2 text-xs font-bold ${
+                      selectedNextHostId === p.userId
+                        ? 'border-[#1C1917] bg-[#F4B83A]/40 text-[#1C1917]'
+                        : 'border-[#1C1917]/20 bg-[#FAF6EE] text-[#1C1917]'
+                    }`}
+                  >
+                    <span>{p.displayName}</span>
+                    <input
+                      type="radio"
+                      name="next-host"
+                      checked={selectedNextHostId === p.userId}
+                      onChange={() => setSelectedNextHostId(p.userId)}
+                      className="accent-[#E04332]"
+                    />
+                  </label>
+                ))}
+            </div>
+
+            <div className="mt-5 flex flex-wrap justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowHostLeaveModal(false)}
+                className="paper-btn-secondary rounded-xl px-4 py-2 text-xs font-semibold"
+              >
+                Stay in Room
+              </button>
+              <button
+                type="button"
+                disabled={leavingRoom}
+                onClick={() => void confirmLeaveNow(selectedNextHostId || undefined)}
+                className="paper-btn-primary rounded-xl px-4 py-2 text-xs font-bold disabled:opacity-60"
+              >
+                {leavingRoom ? 'Transferring...' : 'Transfer Host & Leave'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

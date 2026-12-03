@@ -34,6 +34,7 @@ import {
   sbListActivePublishedMovies,
   sbListActiveWatchRooms,
 } from './supabaseState.ts';
+import { isSupabaseUsersConfigured, sbListConnectedGoogleOwnerUids } from './supabaseUsers.ts';
 
 async function syncFallbackMoviesFromSupabase(): Promise<void> {
   const rows = await sbListActivePublishedMovies();
@@ -66,7 +67,20 @@ export async function getMovieCatalogForUser(
 ): Promise<MovieItem[]> {
   if (isUsingFallbackStore()) {
     await syncFallbackMoviesFromSupabase();
-    return fallbackStore.getMovieCatalogForUser(userId, wsHub);
+    const list = fallbackStore.getMovieCatalogForUser(userId, wsHub);
+    if (isSupabaseUsersConfigured()) {
+      const connectedUids = await sbListConnectedGoogleOwnerUids();
+      return list.map((item) => {
+        if (item.sourceType !== 'drive') return item;
+        const owner = fallbackStore.getUserById(item.publisherUserId);
+        if (!owner) return item;
+        return {
+          ...item,
+          playbackAvailable: connectedUids.has(owner.uid),
+        };
+      });
+    }
+    return list;
   }
   try {
     const visibilityFilter = userId

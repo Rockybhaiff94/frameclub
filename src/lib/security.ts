@@ -125,7 +125,7 @@ export function verifyStreamTicket(
 export interface SessionTokenPayload {
   uid: string;
   userId: number;
-  provider: 'guest' | 'discord' | 'firebase' | 'supabase';
+  provider: 'guest' | 'discord' | 'google' | 'firebase' | 'supabase';
   username?: string;
   displayName?: string;
   avatarUrl?: string | null;
@@ -390,7 +390,69 @@ export interface DriveSetupTokenPayload {
   userId?: number;
   discordUserId?: string | null;
   displayName?: string;
+  source?: 'web_popup' | 'drive_setup';
+  nonce?: string;
   exp: number;
+}
+
+export interface OAuthLoginStatePayload {
+  purpose: 'google_login' | 'discord_login';
+  nonce: string;
+  linkToUid?: string | null;
+  exp: number;
+}
+
+export function createOAuthLoginStateToken(
+  payload: Omit<OAuthLoginStatePayload, 'exp' | 'nonce'>,
+  ttlSeconds = 60 * 15
+): string {
+  const full: OAuthLoginStatePayload = {
+    ...payload,
+    nonce: crypto.randomBytes(12).toString('base64url'),
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(full)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`oauth_login.${encoded}`)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyOAuthLoginStateToken(
+  token: string,
+  expectedPurpose?: OAuthLoginStatePayload['purpose'],
+  nowSec = Math.floor(Date.now() / 1000)
+): OAuthLoginStatePayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`oauth_login.${encoded}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf8')
+    ) as OAuthLoginStatePayload;
+    if (
+      !parsed.nonce ||
+      (parsed.purpose !== 'google_login' && parsed.purpose !== 'discord_login') ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < nowSec
+    ) {
+      return null;
+    }
+    if (expectedPurpose && parsed.purpose !== expectedPurpose) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 export function createDriveSetupToken(

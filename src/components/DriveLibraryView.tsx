@@ -11,6 +11,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Upload,
   X,
@@ -64,8 +65,14 @@ export function DriveLibraryView({
   onNotify,
 }: DriveLibraryViewProps) {
   const [driveFiles, setDriveFiles] = useState<DriveVideoItem[]>([]);
+  const [nextPageToken, setNextPageToken] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loading, setLoading] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
+  const [driveAuthExpired, setDriveAuthExpired] = useState(
+    currentUser.driveStatus === 'expired'
+  );
   const [sendingDm, setSendingDm] = useState(false);
   const [dmState, setDmState] = useState<DriveDmRequestResult | null>(null);
   const [search, setSearch] = useState('');
@@ -85,38 +92,52 @@ export function DriveLibraryView({
   const [publishError, setPublishError] = useState<string | null>(null);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
 
-  const loadFiles = useCallback(async (q = '') => {
-    setLoading(true);
+  const loadFiles = useCallback(async (q = '', pageToken = '', append = false) => {
+    if (append) setLoadingMore(true);
+    else setLoading(true);
     setError(null);
     try {
-      const res = await api.listDriveFiles(q);
-      setDriveFiles(res.files);
+      const res = await api.listDriveFiles(q, pageToken);
+      setDriveAuthExpired(false);
+      setNextPageToken(res.nextPageToken ?? null);
+      setDriveFiles((prev) => (append ? [...prev, ...res.files] : res.files));
     } catch (err) {
-      if (err instanceof ApiError && (err.code === 'DRIVE_NOT_CONNECTED' || err.code === 'DRIVE_AUTH_EXPIRED')) {
-        setDriveFiles([]);
+      if (err instanceof ApiError && err.code === 'DRIVE_AUTH_EXPIRED') {
+        setDriveAuthExpired(true);
+        if (!append) setDriveFiles([]);
+        setNextPageToken(null);
+        setError('Your Google Drive authorization has expired.');
+      } else if (err instanceof ApiError && err.code === 'DRIVE_NOT_CONNECTED') {
+        setDriveAuthExpired(false);
+        if (!append) setDriveFiles([]);
+        setNextPageToken(null);
         setError(err.message);
       } else {
         setError(err instanceof Error ? err.message : 'Unable to browse Google Drive videos.');
       }
     } finally {
-      setLoading(false);
+      if (append) setLoadingMore(false);
+      else setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (currentUser.driveConnected) {
+    setDriveAuthExpired(currentUser.driveStatus === 'expired');
+    if (currentUser.driveConnected && currentUser.driveStatus !== 'expired') {
       void loadFiles('');
     } else {
       setDriveFiles([]);
+      setNextPageToken(null);
     }
-  }, [currentUser.driveConnected, loadFiles]);
+  }, [currentUser.driveConnected, currentUser.driveStatus, loadFiles]);
 
   const handleConnect = async () => {
+    if (connecting) return;
     setConnecting(true);
     setError(null);
     try {
       await onConnectGoogleDrive();
-      await loadFiles('');
+      setDriveAuthExpired(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Google Drive connection cancelled.');
     } finally {
@@ -248,40 +269,56 @@ export function DriveLibraryView({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {!currentUser.driveConnected ? (
-            <button
-              type="button"
-              onClick={handleConnect}
-              disabled={connecting}
-              className="paper-btn-secondary inline-flex h-11 items-center gap-3 rounded-xl px-5 text-sm font-bold disabled:opacity-60 whitespace-nowrap"
-            >
-              <svg className="h-5 w-5 shrink-0" viewBox="0 0 48 48" aria-hidden="true">
-                <path
-                  fill="#EA4335"
-                  d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                />
-                <path
-                  fill="#4285F4"
-                  d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
-                />
-                <path
-                  fill="#FBBC05"
-                  d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
-                />
-                <path
-                  fill="#34A853"
-                  d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                />
-              </svg>
-              <span>{connecting ? 'Connecting...' : 'Connect Google Drive'}</span>
-            </button>
-          ) : (
+          {connecting ? (
+            <div className="inline-flex h-11 items-center gap-2.5 rounded-xl border-2 border-[#1C1917] bg-[#F3ECDE] px-4 text-xs font-bold text-[#1C1917]">
+              <Loader2 className="h-4 w-4 animate-spin text-[#E04332]" aria-hidden="true" />
+              <span>Connecting Google Drive...</span>
+            </div>
+          ) : driveAuthExpired || currentUser.driveStatus === 'expired' ? (
             <>
-              <div className="text-right">
-                <p className="text-xs font-bold text-[#1C1917]">
-                  Connected · {currentUser.driveEmail}
-                </p>
-                <p className="text-xs text-[#57534E]">Read-only video streaming enabled</p>
+              <div className="flex items-center gap-2 rounded-xl border-2 border-[#B45309] bg-[#FEF3C7] px-3.5 py-2 text-left">
+                <ShieldAlert className="h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+                <div>
+                  <p className="text-xs font-bold text-[#78350F]">
+                    Your Google Drive authorization has expired.
+                  </p>
+                  {currentUser.driveEmail && (
+                    <p className="text-[11px] text-[#92400E]">{currentUser.driveEmail}</p>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleConnect}
+                disabled={connecting}
+                className="paper-btn-primary inline-flex h-10 items-center gap-2 rounded-xl px-4 text-xs font-bold disabled:opacity-60 whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Reauthorize Google Drive</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDisconnect(true)}
+                disabled={disconnecting}
+                className="paper-btn-secondary inline-flex h-10 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold text-[#B91C1C] whitespace-nowrap"
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Disconnect</span>
+              </button>
+            </>
+          ) : currentUser.driveConnected ? (
+            <>
+              <div className="flex items-center gap-2 text-right">
+                <span
+                  className="inline-block h-2.5 w-2.5 shrink-0 rounded-full bg-[#16A34A]"
+                  aria-hidden="true"
+                />
+                <div>
+                  <p className="text-xs font-bold text-[#1C1917]">
+                    Connected · {currentUser.driveEmail}
+                  </p>
+                  <p className="text-xs text-[#57534E]">Read-only video streaming enabled</p>
+                </div>
               </div>
               <button
                 type="button"
@@ -296,10 +333,43 @@ export function DriveLibraryView({
               <button
                 type="button"
                 onClick={() => setConfirmDisconnect(true)}
+                disabled={disconnecting}
                 className="paper-btn-secondary inline-flex h-10 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold text-[#B91C1C] whitespace-nowrap"
               >
                 <LogOut className="h-3.5 w-3.5" />
                 <span>Disconnect</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="text-xs font-medium text-[#57534E]">
+                Google Drive is not connected.
+              </span>
+              <button
+                type="button"
+                onClick={handleConnect}
+                disabled={connecting}
+                className="paper-btn-secondary inline-flex h-11 items-center gap-3 rounded-xl px-5 text-sm font-bold disabled:opacity-60 whitespace-nowrap"
+              >
+                <svg className="h-5 w-5 shrink-0" viewBox="0 0 48 48" aria-hidden="true">
+                  <path
+                    fill="#EA4335"
+                    d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                  />
+                  <path
+                    fill="#4285F4"
+                    d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                  />
+                </svg>
+                <span>Connect Google Drive</span>
               </button>
             </>
           )}
@@ -332,13 +402,22 @@ export function DriveLibraryView({
               </button>
               <button
                 type="button"
+                disabled={disconnecting}
                 onClick={async () => {
                   setConfirmDisconnect(false);
-                  await onDisconnectGoogleDrive();
+                  setDisconnecting(true);
+                  try {
+                    await onDisconnectGoogleDrive();
+                    setDriveAuthExpired(false);
+                    setDriveFiles([]);
+                    setNextPageToken(null);
+                  } finally {
+                    setDisconnecting(false);
+                  }
                 }}
-                className="paper-btn-primary rounded-xl px-4 py-2 text-sm font-bold"
+                className="paper-btn-primary rounded-xl px-4 py-2 text-sm font-bold disabled:opacity-60"
               >
-                Confirm Disconnect
+                {disconnecting ? 'Disconnecting...' : 'Confirm Disconnect'}
               </button>
             </div>
           </div>
@@ -463,24 +542,32 @@ export function DriveLibraryView({
           </div>
         )}
 
-        {!currentUser.driveConnected ? (
+        {!currentUser.driveConnected || driveAuthExpired || currentUser.driveStatus === 'expired' ? (
           <div className="paper-card flex flex-col items-center justify-center rounded-2xl px-6 py-16 text-center">
             <HardDrive className="h-10 w-10 text-[#57534E]" aria-hidden="true" />
             <h3 className="mt-4 font-display text-xl font-bold text-[#1C1917]">
-              No Google Drive Connected Yet
+              {driveAuthExpired || currentUser.driveStatus === 'expired'
+                ? 'Your Google Drive authorization has expired.'
+                : 'Google Drive is not connected.'}
             </h3>
             <p className="mt-2 max-w-md text-sm text-[#57534E]">
-              Sign in with Google to list video files from your Drive, view durations and file
-              sizes, and publish films you have permission to share into Watch Party rooms.
+              {driveAuthExpired || currentUser.driveStatus === 'expired'
+                ? 'Reauthorize your Google Drive connection below to resume browsing files and streaming your published movies. Your Frame Club login and published movie listings remain intact.'
+                : 'Connect your Google Drive account to browse video files, view durations and sizes, and publish films into Watch Party rooms.'}
             </p>
-            <div className="mt-6 flex flex-wrap items-center justify-center gap-6 text-xs font-medium text-[#57534E]">
-              <span className="inline-flex items-center gap-1.5 text-[#1C1917]">
-                <ShieldCheck className="h-4 w-4 text-[#E04332]" aria-hidden="true" />
-                <span>Read-only Drive permission</span>
+            <button
+              type="button"
+              onClick={handleConnect}
+              disabled={connecting}
+              className="paper-btn-primary mt-5 inline-flex h-10 items-center gap-2 rounded-xl px-5 text-xs font-bold disabled:opacity-60"
+            >
+              <RefreshCw className={`h-4 w-4 ${connecting ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>
+                {driveAuthExpired || currentUser.driveStatus === 'expired'
+                  ? 'Reauthorize Google Drive'
+                  : 'Connect Google Drive'}
               </span>
-              <span>HTTP 206 byte-range seeking</span>
-              <span>Explicit per-file sharing consent</span>
-            </div>
+            </button>
           </div>
         ) : loading ? (
           <div className="flex items-center justify-center py-16 text-sm text-[#57534E]">
@@ -559,6 +646,20 @@ export function DriveLibraryView({
             ))}
           </div>
         )}
+
+        {currentUser.driveConnected && nextPageToken && (
+          <div className="flex justify-center pt-2">
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={() => void loadFiles(search, nextPageToken, true)}
+              className="paper-btn-secondary inline-flex items-center gap-2 rounded-xl px-5 py-2 text-xs font-bold disabled:opacity-60"
+            >
+              {loadingMore ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+              <span>{loadingMore ? 'Loading more...' : 'Load More Videos'}</span>
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Your Published Movies */}
@@ -603,6 +704,20 @@ export function DriveLibraryView({
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {currentUser.driveConnected && nextPageToken && (
+          <div className="flex justify-center pt-2">
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={() => void loadFiles(search, nextPageToken, true)}
+              className="paper-btn-secondary inline-flex items-center gap-2 rounded-xl px-5 py-2 text-xs font-bold disabled:opacity-60"
+            >
+              {loadingMore ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+              <span>{loadingMore ? 'Loading more...' : 'Load More Videos'}</span>
+            </button>
           </div>
         )}
       </section>

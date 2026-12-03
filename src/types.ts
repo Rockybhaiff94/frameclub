@@ -15,8 +15,9 @@ export interface UserProfile {
   displayName: string;
   email: string | null;
   avatarUrl: string | null;
-  provider: 'guest' | 'discord' | 'firebase' | 'supabase';
+  provider: 'guest' | 'discord' | 'google' | 'firebase' | 'supabase';
   driveConnected: boolean;
+  driveStatus?: 'connected' | 'expired' | 'disconnected';
   driveEmail: string | null;
   driveAccounts?: GoogleDriveAccountSummary[];
   discordConnected: boolean;
@@ -27,6 +28,7 @@ export interface UserProfile {
 
 export interface MovieItem {
   id: number;
+  publicId?: string;
   slug: string;
   title: string;
   description: string;
@@ -47,6 +49,10 @@ export interface MovieItem {
   unlistedToken?: string | null;
   movieToken?: string;
   audioTracks?: string[];
+  publicationStatus?: 'published' | 'unpublished';
+  playbackAvailable?: boolean;
+  price?: number;
+  currency?: string;
   isFeatured: boolean;
   createdAt: string;
   isLiked: boolean;

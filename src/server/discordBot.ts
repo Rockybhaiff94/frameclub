@@ -690,7 +690,7 @@ export async function handleDiscordInteraction(
         return { type: 4, data: { ...panel, flags: IS_COMPONENTS_V2 | EPHEMERAL_FLAG } };
       }
 
-      const files = await listGoogleDriveVideos(resolved.accessToken, '');
+      const { files } = await listGoogleDriveVideos(resolved.accessToken, '');
       const videoPanel = buildDriveVideosComponentsV2({
         displayName: localUser.displayName,
         files,
@@ -812,7 +812,7 @@ export async function handleDiscordInteraction(
         });
         return { type: 7, data: updated };
       }
-      const files = await listGoogleDriveVideos(resolved.accessToken, '');
+      const { files } = await listGoogleDriveVideos(resolved.accessToken, '');
       const videoPanel = buildDriveVideosComponentsV2({
         displayName: localUser.displayName,
         files,
@@ -839,7 +839,7 @@ export async function handleDiscordInteraction(
         return { type: 7, data: updated };
       }
 
-      const files = await listGoogleDriveVideos(resolved.accessToken, '');
+      const { files } = await listGoogleDriveVideos(resolved.accessToken, '');
       const targetFile = files.find((f) => f.id === driveFileId);
       if (!targetFile) {
         const videoPanel = buildDriveVideosComponentsV2({

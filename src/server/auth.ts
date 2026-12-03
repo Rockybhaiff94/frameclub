@@ -27,7 +27,7 @@ export interface AuthedRequest extends Request {
     displayName: string;
     email: string | null;
     avatarUrl: string | null;
-    provider: 'guest' | 'discord' | 'firebase' | 'supabase';
+    provider: 'guest' | 'discord' | 'google' | 'firebase' | 'supabase';
     appRole?: string;
   };
 }
@@ -89,6 +89,14 @@ export async function hydrateUserFromSupabase(uid: string) {
           encryptedRefreshToken: gAcc.encrypted_refresh_token,
           scope: gAcc.scope,
         }
+      );
+    } else if (gAcc.status === 'expired' || gAcc.status === 'disconnected') {
+      fallbackStore.markGoogleAccountStatus(
+        localUser.id,
+        gAcc.email,
+        gAcc.google_sub,
+        gAcc.status,
+        gAcc.label
       );
     }
   }
@@ -153,7 +161,7 @@ export async function upsertUserRecord(input: {
 
 export async function buildUserProfile(
   userId: number,
-  provider: 'guest' | 'discord' | 'firebase' | 'supabase'
+  provider: 'guest' | 'discord' | 'google' | 'firebase' | 'supabase'
 ): Promise<UserProfile | null> {
   if (isUsingFallbackStore()) {
     return fallbackStore.buildUserProfile(userId, provider);
@@ -184,6 +192,12 @@ export async function buildUserProfile(
       updatedAt: acc.updatedAt.toISOString(),
     }));
     const activeAcc = driveAccounts.find((a) => a.driveConnected) ?? null;
+    const expiredAcc = driveAccounts.find((a) => a.status === 'expired') ?? null;
+    const driveStatus: 'connected' | 'expired' | 'disconnected' = activeAcc
+      ? 'connected'
+      : expiredAcc
+        ? 'expired'
+        : 'disconnected';
 
     const safeAvatar =
       u.avatarUrl && u.avatarUrl.startsWith('https://')
@@ -198,7 +212,8 @@ export async function buildUserProfile(
       avatarUrl: safeAvatar,
       provider,
       driveConnected: Boolean(activeAcc),
-      driveEmail: activeAcc?.email ?? null,
+      driveStatus,
+      driveEmail: activeAcc?.email ?? expiredAcc?.email ?? null,
       driveAccounts,
       discordConnected: Boolean(dAcc),
       discordUsername: dAcc?.globalName ?? dAcc?.username ?? null,
