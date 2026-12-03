@@ -121,7 +121,9 @@ import {
   proxyGoogleDriveStream,
   proxyRemoteImage,
   proxyRemoteVideoStream,
+  resolveFfmpegBinary,
   streamLocalMediaFile,
+  streamTranscodedAacStream,
 } from './src/server/driveProxy.ts';
 import {
   buildRoomDetail,
@@ -3559,9 +3561,65 @@ export async function createApp() {
         return;
       }
 
+      const wantAudioCompat = req.query.audioCompat === 'aac';
+      const compatStartSec = Math.max(0, Number.parseFloat(String(req.query.start ?? '0')) || 0);
+
+      const proxyToTranscodeBackendIfNeeded = async (): Promise<boolean> => {
+        if (!wantAudioCompat || resolveFfmpegBinary()) return false;
+        const backendOrigin = (
+          process.env.BACKEND_PUBLIC_URL || 'https://frameclub-backend.onrender.com'
+        ).replace(/\/+$/, '');
+        if (!backendOrigin || req.headers['x-fc-transcode-hop'] === '1') return false;
+        try {
+          const targetUrl = `${backendOrigin}/api/movies/${movieId}/stream?ticket=${encodeURIComponent(ticket)}&audioCompat=aac&start=${compatStartSec}`;
+          const upstream = await fetch(targetUrl, {
+            headers: { 'x-fc-transcode-hop': '1' },
+          });
+          if (!upstream.ok || !upstream.body) return false;
+          res.status(upstream.status);
+          res.setHeader('Content-Type', upstream.headers.get('content-type') || 'video/mp4');
+          res.setHeader('Cache-Control', 'private, no-store');
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+          const { Readable } = await import('node:stream');
+          Readable.fromWeb(
+            upstream.body as unknown as import('node:stream/web').ReadableStream
+          ).pipe(res);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       const streamOpenOrFallback = async (id: number, slug: string) => {
         const remote =
           fallbackStore.customStreamUrls.get(id) ?? OPEN_CINEMA_STREAM_MAP.get(slug);
+        if (wantAudioCompat) {
+          if (await proxyToTranscodeBackendIfNeeded()) return;
+          if (
+            remote &&
+            streamTranscodedAacStream(
+              req,
+              res,
+              { type: 'remote', url: remote.url },
+              compatStartSec,
+              { movieId: id, roomId: verified.roomId }
+            )
+          ) {
+            return;
+          }
+          const localPath = path.resolve(process.cwd(), 'public', 'media', 'cinema_reel.mp4');
+          if (
+            streamTranscodedAacStream(
+              req,
+              res,
+              { type: 'local', filePath: localPath },
+              compatStartSec,
+              { movieId: id, roomId: verified.roomId }
+            )
+          ) {
+            return;
+          }
+        }
         if (remote) {
           const ok = await proxyRemoteVideoStream(req, res, remote.url, remote.mimeType, {
             movieId: id,
@@ -3580,6 +3638,9 @@ export async function createApp() {
         driveFileId: string,
         mimeType: string
       ) => {
+        if (wantAudioCompat && (await proxyToTranscodeBackendIfNeeded())) {
+          return;
+        }
         if (!fallbackStore.getUserById(ownerUserId) && ownerUid) {
           await hydrateUserFromSupabase(ownerUid);
         }
@@ -3592,6 +3653,18 @@ export async function createApp() {
           res.status(403).json({
             error: 'Publisher Google Drive session is offline. Reconnect Google Drive to stream.',
           });
+          return;
+        }
+        if (
+          wantAudioCompat &&
+          streamTranscodedAacStream(
+            req,
+            res,
+            { type: 'drive', driveFileId, accessToken: resolved.accessToken },
+            compatStartSec,
+            { movieId, roomId: verified.roomId }
+          )
+        ) {
           return;
         }
         await proxyGoogleDriveStream(req, res, resolved.accessToken, driveFileId, mimeType, {
@@ -3717,6 +3790,20 @@ export async function createApp() {
             res.status(403).json({
               error: 'Publisher Google Drive session is offline. Reconnect Google Drive to stream.',
             });
+            return;
+          }
+
+          if (
+            wantAudioCompat &&
+            ((await proxyToTranscodeBackendIfNeeded()) ||
+              streamTranscodedAacStream(
+                req,
+                res,
+                { type: 'drive', driveFileId: dFile.driveFileId, accessToken: fallbackToken },
+                compatStartSec,
+                { movieId: movie.id, roomId: verified.roomId }
+              ))
+          ) {
             return;
           }
 

@@ -129,6 +129,13 @@ export function WatchPartyRoom({
   const volumeRef = useRef<number>(initialAudioPrefs.volume);
   const [needsUnmutePrompt, setNeedsUnmutePrompt] = useState<boolean>(false);
   const [audioDiagnostic, setAudioDiagnostic] = useState<string | null>(null);
+  const [audioCompatMode, setAudioCompatMode] = useState<boolean>(() =>
+    /matroska|mkv|avi/i.test(initialRoom.movie.mediaFormat || '')
+  );
+  const [compatStartSec, setCompatStartSec] = useState<number>(0);
+  const audioCompatModeRef = useRef<boolean>(audioCompatMode);
+  const compatStartSecRef = useRef<number>(0);
+  const compatTriedRef = useRef<boolean>(audioCompatMode);
   const [buffering, setBuffering] = useState<boolean>(true);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
@@ -186,6 +193,14 @@ export function WatchPartyRoom({
   useEffect(() => {
     playbackRef.current = playback;
   }, [playback]);
+
+  useEffect(() => {
+    audioCompatModeRef.current = audioCompatMode;
+  }, [audioCompatMode]);
+
+  useEffect(() => {
+    compatStartSecRef.current = compatStartSec;
+  }, [compatStartSec]);
 
   useEffect(() => {
     const prefs = loadUserAudioPrefs(currentUser.uid);
@@ -275,32 +290,54 @@ export function WatchPartyRoom({
       const targetSec = computeJoinPosition(state, nowMs, clockOffsetRef.current);
 
       if (video.readyState >= 1) {
+        const offset = audioCompatModeRef.current ? compatStartSecRef.current : 0;
+        const currentMoviePos = offset + video.currentTime;
         if (forceSeek || !initialSyncedRef.current) {
-          const clamped =
-            Number.isFinite(video.duration) && video.duration > 0
-              ? Math.min(video.duration - 0.1, Math.max(0, targetSec))
-              : Math.max(0, targetSec);
-          if (Math.abs(video.currentTime - clamped) > 0.35) {
-            video.currentTime = clamped;
+          if (audioCompatModeRef.current) {
+            const localTarget = Math.max(0, targetSec - offset);
+            if (targetSec < offset - 1 || localTarget > (Number.isFinite(video.duration) ? video.duration : 0) + 5) {
+              setCompatStartSec(Math.floor(targetSec));
+            } else if (Math.abs(video.currentTime - localTarget) > 0.35) {
+              video.currentTime = localTarget;
+            }
+            setDisplayTime(targetSec);
+          } else {
+            const clamped =
+              Number.isFinite(video.duration) && video.duration > 0
+                ? Math.min(video.duration - 0.1, Math.max(0, targetSec))
+                : Math.max(0, targetSec);
+            if (Math.abs(video.currentTime - clamped) > 0.35) {
+              video.currentTime = clamped;
+            }
+            setDisplayTime(clamped);
           }
-          setDisplayTime(clamped);
           video.playbackRate = state.playbackRate;
           initialSyncedRef.current = true;
           setDriftLabel('Synced');
         } else {
           const decision = evaluateDriftCorrection(
-            video.currentTime,
+            currentMoviePos,
             state,
             nowMs,
             clockOffsetRef.current
           );
           if (decision.action === 'hard_seek') {
-            const clamped =
-              Number.isFinite(video.duration) && video.duration > 0
-                ? Math.min(video.duration - 0.1, Math.max(0, decision.targetSec))
-                : Math.max(0, decision.targetSec);
-            video.currentTime = clamped;
-            setDisplayTime(clamped);
+            if (audioCompatModeRef.current) {
+              const localTarget = Math.max(0, decision.targetSec - offset);
+              if (decision.targetSec < offset - 1) {
+                setCompatStartSec(Math.floor(decision.targetSec));
+              } else {
+                video.currentTime = localTarget;
+              }
+              setDisplayTime(decision.targetSec);
+            } else {
+              const clamped =
+                Number.isFinite(video.duration) && video.duration > 0
+                  ? Math.min(video.duration - 0.1, Math.max(0, decision.targetSec))
+                  : Math.max(0, decision.targetSec);
+              video.currentTime = clamped;
+              setDisplayTime(clamped);
+            }
             video.playbackRate = state.playbackRate;
             setDriftLabel('Re-synced');
           } else if (decision.action === 'soft_rate') {
@@ -571,10 +608,12 @@ export function WatchPartyRoom({
       const video = videoRef.current;
       const pb = playbackRef.current;
       if (video && video.readyState >= 1) {
-        setDisplayTime(video.currentTime);
+        const movieTime =
+          (audioCompatModeRef.current ? compatStartSecRef.current : 0) + video.currentTime;
+        setDisplayTime(movieTime);
         syncVideoElement(pb, false);
 
-        // Runtime audio diagnostic check (missing track or unsupported codec)
+        // Runtime audio diagnostic check (missing track or unsupported codec -> auto-switch to AAC)
         const vExt = video as HTMLVideoElement & {
           audioTracks?: { length: number };
           mozHasAudio?: boolean;
@@ -591,9 +630,19 @@ export function WatchPartyRoom({
             typeof vExt.webkitAudioDecodedByteCount === 'number' &&
             vExt.webkitAudioDecodedByteCount === 0
           ) {
-            setAudioDiagnostic(
-              'Audio stream is not decoding in this browser (missing audio track or unsupported codec such as AC-3/DTS).'
-            );
+            if (!compatTriedRef.current) {
+              compatTriedRef.current = true;
+              const resumeAt = Math.max(0, Math.floor(movieTime));
+              initialSyncedRef.current = false;
+              setCompatStartSec(resumeAt);
+              setAudioCompatMode(true);
+              setBuffering(true);
+              setAudioDiagnostic('Switching to browser-compatible AAC audio...');
+            } else {
+              setAudioDiagnostic(
+                'No decodable audio track found in this video source.'
+              );
+            }
           } else if (
             typeof vExt.webkitAudioDecodedByteCount === 'number' &&
             vExt.webkitAudioDecodedByteCount > 0
@@ -1128,10 +1177,17 @@ export function WatchPartyRoom({
   const pendingParticipants = participants.filter((p) => p.status === 'pending');
   const effectiveDuration = videoDuration || room.movie.durationSec || 48;
 
+  const baseStreamPath = resolveProxiedPath(room.streamUrl);
+  const effectiveStreamUrl = useMemo(() => {
+    if (!audioCompatMode) return baseStreamPath;
+    const sep = baseStreamPath.includes('?') ? '&' : '?';
+    return `${baseStreamPath}${sep}audioCompat=aac&start=${Math.max(0, Math.floor(compatStartSec))}`;
+  }, [baseStreamPath, audioCompatMode, compatStartSec]);
+
   const sharedVideoNode = (
     <video
       ref={videoRef}
-      src={resolveProxiedPath(room.streamUrl)}
+      src={effectiveStreamUrl}
       poster={resolveProxiedPath(room.movie.backdropUrl)}
       playsInline
       preload="auto"
@@ -1139,7 +1195,7 @@ export function WatchPartyRoom({
       onLoadedMetadata={(e) => {
         const v = e.currentTarget;
         v.volume = volume;
-        if (Number.isFinite(v.duration) && v.duration > 0) {
+        if (!audioCompatMode && Number.isFinite(v.duration) && v.duration > 0) {
           setVideoDuration(v.duration);
         }
         inspectNativeAudioTracks(v);
@@ -1151,7 +1207,10 @@ export function WatchPartyRoom({
       onLoadedData={() => setBuffering(false)}
       onPlaying={() => setBuffering(false)}
       onTimeUpdate={(e) => {
-        setDisplayTime(e.currentTarget.currentTime);
+        setDisplayTime(
+          (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
+            e.currentTarget.currentTime
+        );
       }}
       onWaiting={() => setBuffering(true)}
       onError={() => {
@@ -1336,7 +1395,7 @@ export function WatchPartyRoom({
           <div className="relative aspect-video w-full bg-[#1C1917]">
             <video
               ref={videoRef}
-              src={resolveProxiedPath(room.streamUrl)}
+              src={effectiveStreamUrl}
               poster={resolveProxiedPath(room.movie.backdropUrl)}
               playsInline
               muted={muted}
@@ -1514,6 +1573,7 @@ export function WatchPartyRoom({
                   volume={volume}
                   muted={muted}
                   needsUnmutePrompt={needsUnmutePrompt}
+                  audioDiagnostic={audioDiagnostic}
                   buffering={buffering}
                   videoError={videoError}
                   participants={participants}

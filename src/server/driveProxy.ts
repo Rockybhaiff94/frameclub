@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 import type { Request, Response } from 'express';
 
@@ -538,4 +540,131 @@ export function streamLocalMediaFile(
   res.setHeader('Content-Length', String(fileSize));
   const stream = fs.createReadStream(resolved);
   attachTracking(stream);
+}
+
+const moduleRequire = createRequire(import.meta.url);
+
+export function resolveFfmpegBinary(): string | null {
+  const envPath = process.env.FFMPEG_PATH?.trim();
+  if (envPath && fs.existsSync(envPath)) return envPath;
+  try {
+    const staticPath = moduleRequire('ffmpeg-static') as string | null;
+    if (typeof staticPath === 'string' && staticPath && fs.existsSync(staticPath)) {
+      return staticPath;
+    }
+  } catch {
+    // ffmpeg-static may be excluded in serverless bundles
+  }
+  return null;
+}
+
+export type TranscodeSource =
+  | { type: 'drive'; driveFileId: string; accessToken: string }
+  | { type: 'remote'; url: string }
+  | { type: 'local'; filePath: string };
+
+/**
+ * Remuxes video (`-c:v copy`) and transcodes incompatible audio (e.g. AC-3 / E-AC-3 / DTS / FLAC)
+ * into browser-compatible stereo AAC inside fragmented MP4 (`video/mp4`) for Website & Discord Activity.
+ */
+export function streamTranscodedAacStream(
+  req: Request,
+  res: Response,
+  source: TranscodeSource,
+  startSec = 0,
+  context?: { movieId: number; roomId?: number }
+): boolean {
+  const ffmpegBin = resolveFfmpegBinary();
+  if (!ffmpegBin) return false;
+
+  if (activeStreams.size >= MAX_CONCURRENT_STREAMS) {
+    res.status(503).json({ error: 'Streaming capacity reached. Please retry in a moment.' });
+    return true;
+  }
+
+  const args: string[] = ['-hide_banner', '-loglevel', 'error'];
+  if (source.type === 'drive') {
+    args.push('-headers', `Authorization: Bearer ${source.accessToken}\r\n`);
+  }
+  if (Number.isFinite(startSec) && startSec > 0.5) {
+    args.push('-ss', String(Math.floor(startSec)));
+  }
+
+  const inputTarget =
+    source.type === 'drive'
+      ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(source.driveFileId)}?alt=media&supportsAllDrives=true`
+      : source.type === 'remote'
+        ? source.url
+        : source.filePath;
+
+  args.push(
+    '-i',
+    inputTarget,
+    '-map',
+    '0:v:0',
+    '-map',
+    '0:a:0?',
+    '-c:v',
+    'copy',
+    '-c:a',
+    'aac',
+    '-ac',
+    '2',
+    '-b:a',
+    '192k',
+    '-movflags',
+    'frag_keyframe+empty_moov+default_base_moof',
+    '-f',
+    'mp4',
+    'pipe:1'
+  );
+
+  res.status(200);
+  res.setHeader('Content-Type', 'video/mp4');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+
+  if (req.method === 'HEAD') {
+    res.end();
+    return true;
+  }
+
+  const proc = spawn(ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const streamId = `ff-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  const cleanup = () => {
+    activeStreams.delete(streamId);
+    if (!proc.killed) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // Ignore already-exited process
+      }
+    }
+  };
+
+  if (context) {
+    activeStreams.set(streamId, {
+      id: streamId,
+      movieId: context.movieId,
+      roomId: context.roomId,
+      abort: () => {
+        cleanup();
+        if (!res.writableEnded) res.end();
+      },
+    });
+  }
+
+  req.on('close', cleanup);
+  res.on('finish', cleanup);
+  proc.on('error', () => {
+    cleanup();
+    if (!res.headersSent) {
+      res.status(502).end();
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+  proc.stdout.pipe(res);
+  return true;
 }

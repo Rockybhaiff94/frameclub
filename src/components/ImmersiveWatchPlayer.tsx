@@ -76,6 +76,7 @@ interface ImmersiveWatchPlayerProps {
   volume: number;
   muted: boolean;
   needsUnmutePrompt: boolean;
+  audioDiagnostic?: string | null;
   buffering: boolean;
   videoError: string | null;
   participants: RoomParticipantInfo[];
@@ -130,6 +131,7 @@ export function ImmersiveWatchPlayer({
   volume,
   muted,
   needsUnmutePrompt,
+  audioDiagnostic,
   buffering,
   videoError,
   participants,
@@ -463,6 +465,16 @@ export function ImmersiveWatchPlayer({
             <Volume2 className="h-4 w-4" aria-hidden="true" />
             <span>Tap to Unmute Audio</span>
           </button>
+        </div>
+      )}
+
+      {/* Runtime Audio Diagnostic / Transcode Status */}
+      {audioDiagnostic && !videoError && (
+        <div
+          role="status"
+          className="pointer-events-none absolute left-5 top-20 z-30 max-w-sm rounded-xl border-2 border-[#09090B] bg-[#F4B83A]/95 px-3 py-1.5 text-[11px] font-bold text-[#1C1917] shadow-[2.5px_2.5px_0px_#09090B]"
+        >
+          {audioDiagnostic}
         </div>
       )}
 
