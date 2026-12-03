@@ -24,6 +24,8 @@ import {
   UserMinus,
   UserPlus,
   Users,
+  Volume,
+  Volume1,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -47,6 +49,12 @@ import {
 import { EmojiGlyph, RichEmojiText } from './RichEmojiText';
 import { ImmersiveWatchPlayer } from './ImmersiveWatchPlayer';
 import { MembersSidePanel } from './MembersSidePanel';
+import {
+  clampVolume,
+  getVolumeIconTier,
+  loadUserAudioPrefs,
+  saveUserAudioPrefs,
+} from '../lib/audioPrefs';
 import {
   openDiscordInviteDialog,
   resolveProxiedPath,
@@ -111,19 +119,16 @@ export function WatchPartyRoom({
     computeExpectedPosition(initialRoom.playback, Date.now())
   );
   const [videoDuration, setVideoDuration] = useState<number>(initialRoom.movie.durationSec || 0);
-  const [volume, setVolume] = useState<number>(() => {
-    if (typeof window === 'undefined') return 0.85;
-    const raw = window.localStorage.getItem(`fc_user_volume:${currentUser.uid}`);
-    const parsed = raw !== null ? Number.parseFloat(raw) : NaN;
-    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0.85;
-  });
-  const [muted, setMuted] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return window.localStorage.getItem(`fc_user_muted:${currentUser.uid}`) === '1';
-  });
-  const userExplicitlyMutedRef = useRef<boolean>(muted);
-  const volumeRef = useRef<number>(volume);
+  const initialAudioPrefs = useMemo(
+    () => loadUserAudioPrefs(currentUser.uid),
+    [currentUser.uid]
+  );
+  const [volume, setVolume] = useState<number>(initialAudioPrefs.volume);
+  const [muted, setMuted] = useState<boolean>(initialAudioPrefs.muted);
+  const userExplicitlyMutedRef = useRef<boolean>(initialAudioPrefs.muted);
+  const volumeRef = useRef<number>(initialAudioPrefs.volume);
   const [needsUnmutePrompt, setNeedsUnmutePrompt] = useState<boolean>(false);
+  const [audioDiagnostic, setAudioDiagnostic] = useState<string | null>(null);
   const [buffering, setBuffering] = useState<boolean>(true);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
@@ -183,10 +188,16 @@ export function WatchPartyRoom({
   }, [playback]);
 
   useEffect(() => {
+    const prefs = loadUserAudioPrefs(currentUser.uid);
+    userExplicitlyMutedRef.current = prefs.muted;
+    volumeRef.current = prefs.volume;
+    setVolume(prefs.volume);
+    setMuted(prefs.muted);
+  }, [currentUser.uid]);
+
+  useEffect(() => {
     volumeRef.current = volume;
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(`fc_user_volume:${currentUser.uid}`, String(volume));
-    }
+    saveUserAudioPrefs(currentUser.uid, { volume, muted });
     const video = videoRef.current;
     if (video) {
       video.volume = volume;
@@ -194,26 +205,24 @@ export function WatchPartyRoom({
     }
   }, [volume, muted, currentUser.uid]);
 
-  // Automatically restore unmuted audio on first user gesture if browser blocked unmuted autoplay
+  // Resume user-initiated unmuted playback on first interaction if browser blocked ungestured autoplay
   useEffect(() => {
     if (!needsUnmutePrompt) return;
-    const unlockAudio = () => {
+    const unlockPlaybackWithAudio = () => {
       const video = videoRef.current;
       if (!video) return;
-      if (!userExplicitlyMutedRef.current) {
-        const targetVol = volumeRef.current > 0 ? volumeRef.current : 0.85;
-        if (volumeRef.current === 0) setVolume(targetVol);
-        video.volume = targetVol;
-        video.muted = false;
-        setMuted(false);
+      video.volume = volumeRef.current;
+      video.muted = userExplicitlyMutedRef.current;
+      if (playbackRef.current.isPlaying && video.paused) {
+        void video.play().catch(() => {});
       }
       setNeedsUnmutePrompt(false);
     };
-    window.addEventListener('pointerdown', unlockAudio, { once: true, capture: true });
-    window.addEventListener('keydown', unlockAudio, { once: true, capture: true });
+    window.addEventListener('pointerdown', unlockPlaybackWithAudio, { once: true, capture: true });
+    window.addEventListener('keydown', unlockPlaybackWithAudio, { once: true, capture: true });
     return () => {
-      window.removeEventListener('pointerdown', unlockAudio, { capture: true });
-      window.removeEventListener('keydown', unlockAudio, { capture: true });
+      window.removeEventListener('pointerdown', unlockPlaybackWithAudio, { capture: true });
+      window.removeEventListener('keydown', unlockPlaybackWithAudio, { capture: true });
     };
   }, [needsUnmutePrompt]);
 
@@ -234,10 +243,7 @@ export function WatchPartyRoom({
         const video = videoRef.current;
         const nextMuted = !userExplicitlyMutedRef.current;
         userExplicitlyMutedRef.current = nextMuted;
-        if (typeof window !== 'undefined') {
-          window.localStorage.setItem(`fc_user_muted:${currentUser.uid}`, nextMuted ? '1' : '0');
-        }
-        const restoredVol = !nextMuted && volumeRef.current === 0 ? 0.85 : volumeRef.current;
+        const restoredVol = !nextMuted && volumeRef.current === 0 ? 1 : volumeRef.current;
         if (!nextMuted && volumeRef.current === 0) setVolume(restoredVol);
         if (video) {
           video.volume = restoredVol;
@@ -248,11 +254,8 @@ export function WatchPartyRoom({
       } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
         e.preventDefault();
         const delta = e.key === 'ArrowUp' ? 0.05 : -0.05;
-        const nextVol = Math.round(Math.min(1, Math.max(0, volumeRef.current + delta)) * 100) / 100;
+        const nextVol = clampVolume(volumeRef.current + delta);
         userExplicitlyMutedRef.current = nextVol === 0;
-        if (typeof window !== 'undefined') {
-          window.localStorage.setItem(`fc_user_muted:${currentUser.uid}`, nextVol === 0 ? '1' : '0');
-        }
         setVolume(nextVol);
         setMuted(nextVol === 0);
         if (nextVol > 0) setNeedsUnmutePrompt(false);
@@ -322,11 +325,9 @@ export function WatchPartyRoom({
               setNeedsUnmutePrompt(false);
             })
             .catch(() => {
-              // Browser autoplay policy blocked unmuted autoplay: mute & sync seamlessly
-              video.muted = true;
-              setMuted(true);
+              // Browser autoplay policy blocked unmuted autoplay: keep user's audio unmuted
+              // and prompt for user-initiated playback instead of muting as a workaround.
               setNeedsUnmutePrompt(true);
-              void video.play().catch(() => {});
             });
         }
       } else {
@@ -572,6 +573,34 @@ export function WatchPartyRoom({
       if (video && video.readyState >= 1) {
         setDisplayTime(video.currentTime);
         syncVideoElement(pb, false);
+
+        // Runtime audio diagnostic check (missing track or unsupported codec)
+        const vExt = video as HTMLVideoElement & {
+          audioTracks?: { length: number };
+          mozHasAudio?: boolean;
+          webkitAudioDecodedByteCount?: number;
+        };
+        if (video.readyState >= 2 && !video.paused && video.currentTime >= 2.0) {
+          if (vExt.audioTracks && vExt.audioTracks.length === 0) {
+            setAudioDiagnostic('No audio track detected in this video source.');
+          } else if (vExt.mozHasAudio === false) {
+            setAudioDiagnostic('No audio track detected in this video source.');
+          } else if (
+            !video.muted &&
+            video.volume > 0 &&
+            typeof vExt.webkitAudioDecodedByteCount === 'number' &&
+            vExt.webkitAudioDecodedByteCount === 0
+          ) {
+            setAudioDiagnostic(
+              'Audio stream is not decoding in this browser (missing audio track or unsupported codec such as AC-3/DTS).'
+            );
+          } else if (
+            typeof vExt.webkitAudioDecodedByteCount === 'number' &&
+            vExt.webkitAudioDecodedByteCount > 0
+          ) {
+            setAudioDiagnostic(null);
+          }
+        }
       } else {
         setDisplayTime(computeExpectedPosition(pb, Date.now() + clockOffsetRef.current));
       }
@@ -663,13 +692,16 @@ export function WatchPartyRoom({
 
   const handleTogglePlayPause = () => {
     const video = videoRef.current;
-    if (video && needsUnmutePrompt) {
-      const nextVol = volume > 0 ? volume : 0.85;
-      if (volume === 0) setVolume(nextVol);
-      video.volume = nextVol;
-      video.muted = false;
-      setMuted(false);
-      setNeedsUnmutePrompt(false);
+    if (video) {
+      video.volume = volumeRef.current;
+      video.muted = userExplicitlyMutedRef.current;
+      if (!playback.isPlaying && video.paused) {
+        // Trigger play() synchronously inside the user gesture so browser audio policy succeeds
+        void video
+          .play()
+          .then(() => setNeedsUnmutePrompt(false))
+          .catch(() => {});
+      }
     }
     const currentPos = video?.currentTime ?? displayTime;
     if (playback.isPlaying) {
@@ -695,11 +727,8 @@ export function WatchPartyRoom({
   };
 
   const handleVolumeChange = (nextVol: number) => {
-    const clamped = Math.min(1, Math.max(0, nextVol));
+    const clamped = clampVolume(nextVol);
     userExplicitlyMutedRef.current = clamped === 0;
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(`fc_user_muted:${currentUser.uid}`, clamped === 0 ? '1' : '0');
-    }
     setVolume(clamped);
     const video = videoRef.current;
     if (video) {
@@ -714,16 +743,16 @@ export function WatchPartyRoom({
     const video = videoRef.current;
     const nextMuted = !muted;
     userExplicitlyMutedRef.current = nextMuted;
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(`fc_user_muted:${currentUser.uid}`, nextMuted ? '1' : '0');
-    }
-    const restoredVol = !nextMuted && volume === 0 ? 0.85 : volume;
+    const restoredVol = !nextMuted && volume === 0 ? 1 : volume;
     if (!nextMuted && volume === 0) {
       setVolume(restoredVol);
     }
     if (video) {
       video.volume = restoredVol;
       video.muted = nextMuted;
+      if (playbackRef.current.isPlaying && video.paused) {
+        void video.play().catch(() => {});
+      }
     }
     setMuted(nextMuted);
     if (!nextMuted) setNeedsUnmutePrompt(false);
@@ -1313,7 +1342,10 @@ export function WatchPartyRoom({
               muted={muted}
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
+                v.volume = volumeRef.current;
+                v.muted = userExplicitlyMutedRef.current;
                 if (Number.isFinite(v.duration) && v.duration > 0) setVideoDuration(v.duration);
+                inspectNativeAudioTracks(v);
                 setBuffering(false);
                 syncVideoElement(playbackRef.current, true);
               }}
@@ -1557,17 +1589,35 @@ export function WatchPartyRoom({
                     </div>
                   )}
 
-                  {/* Unmute prompt when browser autoplay policy muted late-join playback */}
+                  {/* User-initiated playback prompt when browser blocks ungestured autoplay with audio */}
                   {needsUnmutePrompt && (
-                    <div className="absolute right-4 top-4">
+                    <div className="absolute right-4 top-4 z-20">
                       <button
                         type="button"
-                        onClick={handleToggleMute}
+                        onClick={() => {
+                          const v = videoRef.current;
+                          if (v) {
+                            v.volume = volumeRef.current;
+                            v.muted = userExplicitlyMutedRef.current;
+                            void v.play().catch(() => {});
+                          }
+                          setNeedsUnmutePrompt(false);
+                        }}
                         className="paper-btn-mustard inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold"
                       >
                         <Volume2 className="h-4 w-4" aria-hidden="true" />
-                        <span>Click to Unmute</span>
+                        <span>Click to Play with Audio</span>
                       </button>
+                    </div>
+                  )}
+
+                  {/* Runtime Audio Diagnostic Banner (missing track / unsupported codec) */}
+                  {audioDiagnostic && !videoError && (
+                    <div
+                      role="status"
+                      className="pointer-events-none absolute left-4 top-4 z-20 max-w-sm rounded-xl border-2 border-[#1C1917] bg-[#F4B83A]/95 px-3 py-1.5 text-[11px] font-bold text-[#1C1917] shadow-[2px_2px_0px_#1C1917]"
+                    >
+                      {audioDiagnostic}
                     </div>
                   )}
 
@@ -1673,11 +1723,15 @@ export function WatchPartyRoom({
                     <button
                       type="button"
                       onClick={handleToggleMute}
-                      aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+                      aria-label={muted || volume === 0 ? 'Unmute audio' : 'Mute audio'}
                       className="inline-flex h-9 w-9 items-center justify-center rounded-lg border-2 border-transparent text-[#1C1917] hover:border-[#1C1917] hover:bg-[#F3ECDE]"
                     >
-                      {muted || volume === 0 ? (
+                      {getVolumeIconTier(volume, muted) === 'muted' ? (
                         <VolumeX className="h-4 w-4" />
+                      ) : getVolumeIconTier(volume, muted) === 'low' ? (
+                        <Volume className="h-4 w-4" />
+                      ) : getVolumeIconTier(volume, muted) === 'medium' ? (
+                        <Volume1 className="h-4 w-4" />
                       ) : (
                         <Volume2 className="h-4 w-4" />
                       )}

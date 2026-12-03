@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { clampVolume, getVolumeIconTier } from './audioPrefs';
 import {
   createDriveSetupToken,
   createMovieToken,
@@ -948,4 +949,15 @@ test('revokeRoomStreamTickets invalidates only temporary stream tickets for the 
 
   assert.equal(verifyStreamTicket(roomATicket, 55), null);
   assert.ok(verifyStreamTicket(roomBTicket, 55));
+});
+
+test('audioPrefs clampVolume and getVolumeIconTier cover 0%, low, medium, and high tiers', () => {
+  assert.equal(clampVolume(1.5), 1);
+  assert.equal(clampVolume(-0.2), 0);
+  assert.equal(clampVolume(0.5), 0.5);
+  assert.equal(getVolumeIconTier(0, false), 'muted');
+  assert.equal(getVolumeIconTier(0.8, true), 'muted');
+  assert.equal(getVolumeIconTier(0.25, false), 'low');
+  assert.equal(getVolumeIconTier(0.5, false), 'medium');
+  assert.equal(getVolumeIconTier(1, false), 'high');
 });

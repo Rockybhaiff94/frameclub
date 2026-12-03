@@ -27,6 +27,8 @@ import {
   SmilePlus,
   Trash2,
   Users,
+  Volume,
+  Volume1,
   Volume2,
   VolumeX,
   X,
@@ -45,6 +47,7 @@ import { buildPersonalizedReactionBar, type UserEmojiPrefs } from '../lib/emojiP
 import { EmojiGlyph, RichEmojiText } from './RichEmojiText';
 import { EmojiPickerPopover } from './EmojiPickerPopover';
 import { MembersSidePanel } from './MembersSidePanel';
+import { getVolumeIconTier } from '../lib/audioPrefs';
 
 export interface FloatingReactionItem {
   id: string;
@@ -666,12 +669,16 @@ export function ImmersiveWatchPlayer({
               <button
                 type="button"
                 onClick={onToggleMute}
-                title={muted ? 'Unmute' : 'Mute'}
-                aria-label={muted ? 'Unmute' : 'Mute'}
+                title={muted || volume === 0 ? 'Unmute' : 'Mute'}
+                aria-label={muted || volume === 0 ? 'Unmute' : 'Mute'}
                 className={`${INK_BTN_DARK} w-10`}
               >
-                {muted || volume === 0 ? (
+                {getVolumeIconTier(volume, muted) === 'muted' ? (
                   <VolumeX className="h-4 w-4" aria-hidden="true" />
+                ) : getVolumeIconTier(volume, muted) === 'low' ? (
+                  <Volume className="h-4 w-4" aria-hidden="true" />
+                ) : getVolumeIconTier(volume, muted) === 'medium' ? (
+                  <Volume1 className="h-4 w-4" aria-hidden="true" />
                 ) : (
                   <Volume2 className="h-4 w-4" aria-hidden="true" />
                 )}
