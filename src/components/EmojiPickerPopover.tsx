@@ -62,7 +62,7 @@ export function EmojiPickerPopover({
       role="dialog"
       aria-label={title}
       onClick={(e) => e.stopPropagation()}
-      className="w-[310px] max-w-[92vw] overflow-hidden rounded-2xl border border-white/15 bg-[#121217]/95 text-white shadow-2xl backdrop-blur-xl"
+      className="w-[310px] max-w-[92vw] overflow-hidden rounded-2xl border-2 border-[#09090B] bg-[#16161C]/96 text-[#FFFDF8] shadow-[4px_4px_0px_#09090B] backdrop-blur-xl"
     >
       {/* Header */}
       <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">

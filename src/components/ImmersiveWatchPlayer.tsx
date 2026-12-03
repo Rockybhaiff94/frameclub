@@ -108,6 +108,12 @@ interface ImmersiveWatchPlayerProps {
   onRemoveReactionShortcut: (emoji: string) => void;
 }
 
+// Site-matching dark theater square-ish curved-round button & ink shadow tokens
+const INK_BTN_BASE =
+  'inline-flex h-10 items-center justify-center rounded-xl border-2 border-[#09090B] shadow-[2.5px_2.5px_0px_#09090B] transition-all duration-150 active:translate-x-[1px] active:translate-y-[1px] active:shadow-[1px_1px_0px_#09090B]';
+const INK_BTN_DARK = `${INK_BTN_BASE} bg-[#18181F]/90 text-[#FFFDF8] hover:bg-[#24242E]`;
+const INK_BTN_RED = `${INK_BTN_BASE} bg-[#E04332] text-[#FFFDF8] hover:bg-[#cb3727]`;
+
 export function ImmersiveWatchPlayer({
   room,
   currentUser,
@@ -182,7 +188,6 @@ export function ImmersiveWatchPlayer({
     [participants]
   );
 
-  // Track stage viewport dimensions + actual <video> intrinsic aspect ratio without stretching
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -231,7 +236,6 @@ export function ImmersiveWatchPlayer({
     return { width: `${targetW}px`, height: `${targetH}px` };
   }, [stageSize, videoRatio]);
 
-  // Auto-hide top & bottom overlays after 2.5s inactivity unless user is interacting with controls/menus
   const shouldKeepControlsVisible =
     isChatOpen ||
     isReactionBarOpen ||
@@ -258,7 +262,6 @@ export function ImmersiveWatchPlayer({
     };
   }, [wakeControls]);
 
-  // Lock body scroll when immersive overlay occupies full viewport
   useEffect(() => {
     if (!isFullscreenActive && !isDiscordActivity) return;
     const prevOverflow = document.body.style.overflow;
@@ -268,7 +271,6 @@ export function ImmersiveWatchPlayer({
     };
   }, [isDiscordActivity, isFullscreenActive]);
 
-  // Scroll full chat drawer cleanly when opened or new messages arrive
   useEffect(() => {
     if (isChatOpen) {
       setUnreadCount(0);
@@ -278,7 +280,6 @@ export function ImmersiveWatchPlayer({
     }
   }, [isChatOpen, messages.length]);
 
-  // Live transparent chat overlay: only surface NEW incoming non-deleted messages when sliding panel is closed
   useEffect(() => {
     if (messages.length === 0) return;
     const newest = messages.filter((m) => m.id > lastSeenMsgIdRef.current && !m.deletedAt);
@@ -357,7 +358,7 @@ export function ImmersiveWatchPlayer({
         if (isChatEmojiPickerOpen) setIsChatEmojiPickerOpen(false);
         if (showLanguageMenu) setShowLanguageMenu(false);
       }}
-      className="fixed inset-0 z-50 flex h-dvh w-screen select-none items-center justify-center overflow-hidden bg-black text-white"
+      className="fixed inset-0 z-50 flex h-dvh w-screen select-none items-center justify-center overflow-hidden bg-black text-[#FFFDF8]"
     >
       {/* Centered Aspect-Ratio Preserved Video Frame */}
       <div
@@ -368,7 +369,7 @@ export function ImmersiveWatchPlayer({
         {videoNode}
       </div>
 
-      {/* Floating Live Reactions (GPU-accelerated, non-blocking, shared across Web & Discord) */}
+      {/* Floating Live Reactions */}
       <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden" aria-hidden="true">
         {reactions.map((r) => (
           <div
@@ -377,19 +378,19 @@ export function ImmersiveWatchPlayer({
             style={{ left: `${r.leftPct}%` }}
           >
             <EmojiGlyph emoji={r.emoji} sizeClass="h-9 w-9 drop-shadow-lg" textClass="text-3xl drop-shadow-lg" />
-            <span className="mt-1 rounded-full bg-black/65 px-2 py-0.5 text-[10px] font-semibold text-white/95 backdrop-blur-xs">
+            <span className="mt-1 rounded-lg border border-black/60 bg-black/75 px-2 py-0.5 text-[10px] font-bold text-[#FFFDF8]">
               {r.authorName}
             </span>
           </div>
         ))}
       </div>
 
-      {/* Transparent Live-Stream Style Chat Overlay (Fullscreen / Immersive Only, Auto-Expires) */}
+      {/* Transparent Live Chat Overlay (Fullscreen / Immersive Only, Auto-Expires) */}
       {!isChatOpen && overlayMessages.length > 0 && (
         <div
           aria-live="polite"
-          className={`pointer-events-none absolute left-4 z-20 flex max-w-[min(440px,82vw)] flex-col gap-1.5 transition-all duration-300 ${
-            controlsVisible ? 'bottom-28' : 'bottom-6'
+          className={`pointer-events-none absolute left-4 z-20 flex max-w-[min(440px,80vw)] flex-col gap-1.5 transition-all duration-300 ${
+            controlsVisible ? 'bottom-24' : 'bottom-6'
           }`}
         >
           {overlayMessages.map((item) => (
@@ -404,7 +405,7 @@ export function ImmersiveWatchPlayer({
                 <img
                   src={resolveProxiedPath(item.authorAvatar)}
                   alt=""
-                  className="mt-0.5 h-5 w-5 shrink-0 rounded-full border border-white/25 object-cover"
+                  className="mt-0.5 h-5 w-5 shrink-0 rounded-lg border border-white/25 object-cover"
                 />
               )}
               <p className="min-w-0 break-words">
@@ -421,14 +422,14 @@ export function ImmersiveWatchPlayer({
       {/* Buffering Overlay */}
       {buffering && !videoError && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/35">
-          <div className="flex items-center gap-2.5 rounded-full border border-white/15 bg-black/75 px-4 py-2 text-xs font-semibold text-white backdrop-blur-md">
+          <div className="flex items-center gap-2.5 rounded-xl border-2 border-[#09090B] bg-[#18181F]/90 px-4 py-2 text-xs font-bold text-[#FFFDF8] shadow-[3px_3px_0px_#09090B] backdrop-blur-md">
             <Loader2 className="h-4 w-4 animate-spin text-[#E04332]" aria-hidden="true" />
-            <span>Synchronizing stream...</span>
+            <span>Synchronizing...</span>
           </div>
         </div>
       )}
 
-      {/* Unmute Prompt if Browser Autoplay Muted */}
+      {/* Unmute Prompt */}
       {needsUnmutePrompt && (
         <div className="absolute right-5 top-20 z-30">
           <button
@@ -437,10 +438,11 @@ export function ImmersiveWatchPlayer({
               e.stopPropagation();
               onToggleMute();
             }}
-            className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-[#E04332] px-4 py-2 text-xs font-bold text-white shadow-lg transition-transform hover:scale-105"
+            aria-label="Unmute audio"
+            className={`${INK_BTN_RED} gap-1.5 px-3.5 text-xs font-bold`}
           >
             <Volume2 className="h-4 w-4" aria-hidden="true" />
-            <span>Click to Unmute</span>
+            <span>Unmute</span>
           </button>
         </div>
       )}
@@ -449,37 +451,469 @@ export function ImmersiveWatchPlayer({
       {videoError && (
         <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/85 p-6 text-center">
           <ShieldAlert className="h-9 w-9 text-[#F4B83A]" aria-hidden="true" />
-          <p className="max-w-md text-sm text-white/90">{videoError}</p>
+          <p className="max-w-md text-sm text-[#FFFDF8]/90">{videoError}</p>
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
               onRetryStream();
             }}
-            className="inline-flex items-center gap-2 rounded-full bg-[#E04332] px-5 py-2 text-xs font-bold text-white transition-colors hover:bg-[#cb3727]"
+            className={`${INK_BTN_RED} gap-2 px-4 text-xs font-bold`}
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Retry Stream</span>
+            <span>Retry</span>
           </button>
         </div>
       )}
 
-      {/* Left-Side Sliding Translucent Chat Drawer */}
+      {/* Top Translucent Overlay (Icon-Forward Site Art Style; right controls tuck cleanly when Chat drawer is open) */}
+      <div
+        onClick={(e) => e.stopPropagation()}
+        onMouseEnter={() => setIsHoveringControls(true)}
+        onMouseLeave={() => setIsHoveringControls(false)}
+        className={`absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pb-8 pt-3.5 transition-opacity duration-300 ${
+          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onBack}
+            title={isDiscordActivity && !isFullscreenActive ? 'Leave room' : 'Exit fullscreen'}
+            aria-label={isDiscordActivity && !isFullscreenActive ? 'Leave room' : 'Exit fullscreen'}
+            className={`${INK_BTN_DARK} w-10 shrink-0`}
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          </button>
+          <div className="min-w-0">
+            <h1 className="truncate font-display text-sm font-bold text-[#FFFDF8] sm:text-base">
+              {room.movie.title}
+            </h1>
+            <p className="truncate text-[11px] text-white/70">
+              Hosted by <span className="font-semibold text-[#F4B83A]">{room.hostName}</span> ·{' '}
+              <span className="font-mono">{room.code}</span>
+            </p>
+          </div>
+        </div>
+
+        {/* Hidden smoothly when Right Chat Drawer slides over */}
+        <div
+          className={`flex shrink-0 items-center gap-2 transition-all duration-300 ${
+            isChatOpen ? 'pointer-events-none translate-x-6 opacity-0' : 'translate-x-0 opacity-100'
+          }`}
+        >
+          <span
+            title={`${joinedCount} watching`}
+            className="inline-flex h-10 items-center gap-1.5 rounded-xl border-2 border-[#09090B] bg-[#18181F]/90 px-3 text-xs font-bold text-[#FFFDF8] shadow-[2.5px_2.5px_0px_#09090B]"
+          >
+            <Users className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
+            <span className="tabular-nums">{joinedCount}</span>
+          </span>
+          <button
+            type="button"
+            onClick={onResync}
+            title="Resync stream"
+            aria-label="Resync stream"
+            className={`${INK_BTN_DARK} w-10`}
+          >
+            <RefreshCw className="h-4 w-4" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            title={isFullscreenActive ? 'Exit fullscreen' : 'Enter fullscreen'}
+            aria-label={isFullscreenActive ? 'Exit fullscreen' : 'Enter fullscreen'}
+            className={`${INK_BTN_DARK} w-10`}
+          >
+            {isFullscreenActive ? (
+              <Minimize2 className="h-4 w-4" aria-hidden="true" />
+            ) : (
+              <Maximize2 className="h-4 w-4" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Bottom Translucent Overlay (All Controls & Expandable Emoji Strip Inside Bottom Bar) */}
+      <div
+        onClick={(e) => e.stopPropagation()}
+        onMouseEnter={() => setIsHoveringControls(true)}
+        onMouseLeave={() => setIsHoveringControls(false)}
+        className={`absolute inset-x-0 bottom-0 z-30 flex flex-col gap-2.5 bg-gradient-to-t from-black/92 via-black/60 to-transparent px-4 pb-3.5 pt-10 transition-all duration-300 ${
+          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+        }`}
+      >
+        {/* Scrubber & Timestamps */}
+        <div
+          className={`flex items-center gap-3 transition-all duration-300 ${
+            isChatOpen ? 'pr-[340px] max-sm:pr-0 max-sm:opacity-0' : ''
+          }`}
+        >
+          <span className="w-12 text-right font-mono text-[11px] font-semibold text-[#FFFDF8]">
+            {formatTimecode(progressClamped)}
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={progressMax}
+            step={1}
+            value={progressClamped}
+            disabled={!isHost}
+            onChange={(e) => onSeekTo(Number(e.target.value))}
+            aria-label="Playback progress"
+            className="h-1.5 flex-1 cursor-pointer accent-[#E04332] disabled:cursor-default disabled:opacity-80"
+          />
+          <span className="w-12 font-mono text-[11px] font-semibold text-white/75">
+            {formatTimecode(progressMax)}
+          </span>
+        </div>
+
+        {/* Bottom Controls Row — Square-ish Curved-Round Site Art Style */}
+        <div className="flex items-center justify-between gap-2">
+          {/* Left Playback & Volume Cluster (always accessible) */}
+          <div className="flex shrink-0 items-center gap-2">
+            {isHost ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onPlayPause}
+                  title={playback.isPlaying ? 'Pause' : 'Play'}
+                  aria-label={playback.isPlaying ? 'Pause' : 'Play'}
+                  className={`${INK_BTN_RED} w-10`}
+                >
+                  {playback.isPlaying ? (
+                    <Pause className="h-4 w-4 fill-current" aria-hidden="true" />
+                  ) : (
+                    <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSeekRelative(-10)}
+                  title="Rewind 10s"
+                  aria-label="Rewind 10 seconds"
+                  className={`${INK_BTN_DARK} w-10`}
+                >
+                  <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSeekRelative(10)}
+                  title="Forward 10s"
+                  aria-label="Forward 10 seconds"
+                  className={`${INK_BTN_DARK} w-10`}
+                >
+                  <RotateCw className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </>
+            ) : (
+              <span
+                title={playback.isPlaying ? 'Playing (Host Sync)' : 'Paused by Host'}
+                className={`${INK_BTN_DARK} w-10 cursor-default`}
+              >
+                {playback.isPlaying ? (
+                  <Play className="h-4 w-4 fill-current text-[#E04332]" aria-hidden="true" />
+                ) : (
+                  <Pause className="h-4 w-4 text-[#F4B83A]" aria-hidden="true" />
+                )}
+              </span>
+            )}
+
+            {/* Volume Icon + Slider */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onToggleMute}
+                title={muted ? 'Unmute' : 'Mute'}
+                aria-label={muted ? 'Unmute' : 'Mute'}
+                className={`${INK_BTN_DARK} w-10`}
+              >
+                {muted || volume === 0 ? (
+                  <VolumeX className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={muted ? 0 : volume}
+                onChange={(e) => onVolumeChange(Number(e.target.value))}
+                aria-label="Volume"
+                className="hidden h-1.5 w-20 cursor-pointer accent-[#E04332] sm:block"
+              />
+            </div>
+          </div>
+
+          {/* Right Cluster: Smoothly hidden when Right-Side Chat Drawer is open */}
+          <div
+            className={`flex min-w-0 items-center justify-end gap-2 transition-all duration-300 ${
+              isChatOpen
+                ? 'pointer-events-none translate-x-8 opacity-0'
+                : 'translate-x-0 opacity-100'
+            }`}
+          >
+            {/* Speed & Language Pill — smoothly collapse when inline Emoji Strip expands */}
+            {!isReactionBarOpen && (
+              <div className="flex items-center gap-2">
+                {isHost ? (
+                  <select
+                    value={playback.playbackRate}
+                    onChange={(e) => onSpeedChange(Number(e.target.value))}
+                    aria-label="Playback speed"
+                    title="Playback speed"
+                    className="h-10 cursor-pointer rounded-xl border-2 border-[#09090B] bg-[#18181F]/90 px-2.5 text-xs font-bold text-[#FFFDF8] shadow-[2.5px_2.5px_0px_#09090B] focus:border-[#E04332] focus:outline-none"
+                  >
+                    {ALLOWED_PLAYBACK_RATES.map((rate) => (
+                      <option key={rate} value={rate} className="bg-[#18181F] text-white">
+                        {rate}x
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className={`${INK_BTN_DARK} px-2.5 text-xs font-bold`}>
+                    {playback.playbackRate}x
+                  </span>
+                )}
+
+                {/* Language Selector Pill */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setShowLanguageMenu((v) => !v)}
+                    aria-label="Audio language and subtitles"
+                    title={`Language: ${selectedLanguage}`}
+                    className="inline-flex h-10 items-center gap-1.5 rounded-full border-2 border-[#09090B] bg-[#18181F]/90 px-3.5 text-xs font-bold text-[#FFFDF8] shadow-[2.5px_2.5px_0px_#09090B] transition-colors hover:bg-[#24242E]"
+                  >
+                    <Languages className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
+                    <span className="hidden max-w-[96px] truncate sm:inline">
+                      {selectedLanguage}
+                    </span>
+                  </button>
+
+                  {showLanguageMenu && (
+                    <div className="absolute bottom-12 right-0 z-50 w-60 rounded-2xl border-2 border-[#09090B] bg-[#16161C]/96 p-2 text-xs text-[#FFFDF8] shadow-[4px_4px_0px_#09090B] backdrop-blur-xl">
+                      <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-white/50">
+                        Audio Tracks
+                      </p>
+                      {nativeAudioTracks.length > 0 ? (
+                        nativeAudioTracks.map((tr) => {
+                          const label = tr.language ? `${tr.label} (${tr.language})` : tr.label;
+                          const active = tr.enabled || selectedLanguage === tr.label;
+                          return (
+                            <button
+                              key={tr.index}
+                              type="button"
+                              onClick={() => {
+                                onSelectNativeAudioTrack(tr.index, label);
+                                setShowLanguageMenu(false);
+                              }}
+                              className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left ${
+                                active ? 'bg-[#E04332] font-bold text-white' : 'hover:bg-white/10'
+                              }`}
+                            >
+                              <span className="truncate">{label}</span>
+                              {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                            </button>
+                          );
+                        })
+                      ) : (
+                        (room.movie.audioTracks?.length
+                          ? room.movie.audioTracks
+                          : ['Original Stereo']
+                        ).map((langLabel) => {
+                          const active = selectedLanguage === langLabel;
+                          return (
+                            <button
+                              key={langLabel}
+                              type="button"
+                              onClick={() => {
+                                onSelectMovieAudioTrack(langLabel);
+                                setShowLanguageMenu(false);
+                              }}
+                              className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left ${
+                                active ? 'bg-[#E04332] font-bold text-white' : 'hover:bg-white/10'
+                              }`}
+                            >
+                              <span className="truncate">{langLabel}</span>
+                              {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                            </button>
+                          );
+                        })
+                      )}
+
+                      <div className="my-1.5 border-t border-white/10" />
+                      <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-white/50">
+                        Subtitles
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onToggleSubtitle(null);
+                          setShowLanguageMenu(false);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left ${
+                          customSubtitles.every((s) => !s.active)
+                            ? 'bg-white/15 font-semibold text-white'
+                            : 'text-white/75 hover:bg-white/10'
+                        }`}
+                      >
+                        <span>Off</span>
+                      </button>
+                      {customSubtitles.map((sub) => (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          onClick={() => {
+                            onToggleSubtitle(sub.id);
+                            setShowLanguageMenu(false);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left ${
+                            sub.active ? 'bg-[#E04332] font-bold text-white' : 'hover:bg-white/10'
+                          }`}
+                        >
+                          <span className="truncate">{sub.label}</span>
+                          {sub.active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                      ))}
+                      <label className="mt-1 flex cursor-pointer items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-semibold text-[#F4B83A] hover:bg-white/10">
+                        <Captions className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Load .VTT / .SRT</span>
+                        <input
+                          type="file"
+                          accept=".vtt,.srt,text/vtt"
+                          className="hidden"
+                          onChange={(e) => {
+                            onSubtitleUpload(e.target.files?.[0]);
+                            e.target.value = '';
+                            setShowLanguageMenu(false);
+                          }}
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Inline Expanding Bottom Emoji Strip (pops inside bottom bar & replaces speed/language while open) */}
+            {isReactionBarOpen && (
+              <div className="relative flex items-center gap-1.5 rounded-xl border-2 border-[#09090B] bg-[#18181F]/95 px-2 py-1 shadow-[2.5px_2.5px_0px_#09090B]">
+                <div className="no-scrollbar flex max-w-[44vw] items-center gap-1 overflow-x-auto sm:max-w-[340px]">
+                  {personalizedShortcuts.map((item) => (
+                    <div key={item.emoji} className="group relative flex shrink-0 items-center">
+                      <button
+                        type="button"
+                        onClick={() => onSendReaction(item.emoji)}
+                        title="Send live reaction"
+                        className="flex h-7 w-7 items-center justify-center rounded-lg transition-transform hover:scale-110 hover:bg-white/10 active:scale-95"
+                      >
+                        <EmojiGlyph emoji={item.emoji} sizeClass="h-5 w-5" textClass="text-lg" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveReactionShortcut(item.emoji);
+                        }}
+                        aria-label="Remove shortcut"
+                        className="absolute -right-1 -top-1 hidden h-3.5 w-3.5 items-center justify-center rounded-full bg-black text-[9px] text-white/80 hover:text-[#E04332] group-hover:flex"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setIsReactionPickerOpen((v) => !v)}
+                  aria-label="Open full reaction emoji picker"
+                  title="More emojis & favorites"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/15 bg-white/10 text-white transition-colors hover:bg-[#E04332]"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+
+                {isReactionPickerOpen && (
+                  <div className="absolute bottom-12 right-0 z-50">
+                    <EmojiPickerPopover
+                      prefs={emojiPrefs}
+                      serverEmojis={serverEmojis}
+                      loadingServerEmojis={loadingServerEmojis}
+                      title="Live Reactions"
+                      onSelect={(emoji) => {
+                        onSendReaction(emoji);
+                        setIsReactionPickerOpen(false);
+                      }}
+                      onToggleFavorite={onToggleFavoriteEmoji}
+                      onClose={() => setIsReactionPickerOpen(false)}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Emoji Bar Toggle Icon Button (Square-ish, Icon Only) */}
+            <button
+              type="button"
+              onClick={() => {
+                setIsReactionBarOpen((v) => !v);
+                setIsReactionPickerOpen(false);
+                setShowLanguageMenu(false);
+              }}
+              aria-label="Toggle live reactions"
+              title={isReactionBarOpen ? 'Collapse reactions' : 'Reactions'}
+              className={`${isReactionBarOpen ? INK_BTN_RED : INK_BTN_DARK} w-10 shrink-0`}
+            >
+              <SmilePlus className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            {/* Chat Drawer Toggle Icon Button (Square-ish, Icon Only) */}
+            <button
+              type="button"
+              onClick={() => {
+                setIsChatOpen((v) => !v);
+                setIsReactionBarOpen(false);
+                setIsReactionPickerOpen(false);
+                setShowLanguageMenu(false);
+              }}
+              aria-label="Toggle live chat panel"
+              title="Room Chat"
+              className={`relative ${isChatOpen ? INK_BTN_RED : INK_BTN_DARK} w-10 shrink-0`}
+            >
+              <MessageSquare className="h-4 w-4" aria-hidden="true" />
+              {unreadCount > 0 && !isChatOpen && (
+                <span className="absolute -right-1.5 -top-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full border border-[#09090B] bg-[#F4B83A] px-1 text-[10px] font-extrabold text-[#1C1917]">
+                  {unreadCount > 9 ? '9+' : unreadCount}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Right-Side Sliding Translucent Chat Drawer (Overlaps & Hides Right Controls Smoothly) */}
       <aside
         aria-label="Watch Party live chat"
         onClick={(e) => e.stopPropagation()}
         onMouseEnter={() => setIsHoveringControls(true)}
         onMouseLeave={() => setIsHoveringControls(false)}
-        className={`absolute inset-y-0 left-0 z-40 flex w-[340px] max-w-[88vw] flex-col border-r border-white/10 bg-[#0B0B0F]/82 backdrop-blur-xl transition-transform duration-300 ease-out ${
-          isChatOpen ? 'translate-x-0' : '-translate-x-full pointer-events-none'
+        className={`absolute inset-y-0 right-0 z-40 flex w-[340px] max-w-[88vw] flex-col border-l-2 border-[#09090B] bg-[#121218]/86 shadow-[-6px_0_24px_rgba(0,0,0,0.65)] backdrop-blur-xl transition-transform duration-300 ease-out ${
+          isChatOpen ? 'translate-x-0' : 'pointer-events-none translate-x-full'
         }`}
       >
-        <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-          <div>
-            <h2 className="text-sm font-bold text-white">Room Chat</h2>
-            <p className="text-[11px] text-white/55">
-              {room.code} · {joinedCount} watching
-            </p>
+        <div className="flex items-center justify-between border-b-2 border-[#09090B] bg-[#181820]/90 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <MessageSquare className="h-4 w-4 text-[#E04332]" aria-hidden="true" />
+            <div>
+              <h2 className="font-display text-sm font-bold text-[#FFFDF8]">Room Chat</h2>
+              <p className="text-[11px] text-white/60">
+                {room.code} · {joinedCount} watching
+              </p>
+            </div>
           </div>
           <button
             type="button"
@@ -488,7 +922,7 @@ export function ImmersiveWatchPlayer({
               setIsChatEmojiPickerOpen(false);
             }}
             aria-label="Close chat panel"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full text-white/70 transition-colors hover:bg-white/10 hover:text-white"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-xl border-2 border-[#09090B] bg-[#24242E] text-white/80 shadow-[2px_2px_0px_#09090B] transition-colors hover:bg-[#E04332] hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -514,10 +948,10 @@ export function ImmersiveWatchPlayer({
                     <img
                       src={resolveProxiedPath(msg.authorAvatar)}
                       alt=""
-                      className="mt-0.5 h-6 w-6 shrink-0 rounded-full border border-white/15 object-cover"
+                      className="mt-0.5 h-6 w-6 shrink-0 rounded-lg border border-[#09090B] object-cover"
                     />
                   ) : (
-                    <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/15 text-[10px] font-bold text-white">
+                    <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-[#09090B] bg-[#F4B83A] font-display text-[10px] font-extrabold text-[#1C1917]">
                       {msg.authorName.slice(0, 1).toUpperCase()}
                     </span>
                   )}
@@ -537,7 +971,7 @@ export function ImmersiveWatchPlayer({
                     </div>
                     <p
                       className={`mt-0.5 break-words leading-relaxed ${
-                        msg.deletedAt ? 'italic text-white/45' : 'text-white/90'
+                        msg.deletedAt ? 'italic text-white/45' : 'text-white/95'
                       }`}
                     >
                       <RichEmojiText text={msg.content} emojiSizeClass="h-5 w-5" />
@@ -550,9 +984,9 @@ export function ImmersiveWatchPlayer({
         </div>
 
         {/* Chat Composer + Emoji Picker */}
-        <div className="relative border-t border-white/10 p-3">
+        <div className="relative border-t-2 border-[#09090B] bg-[#181820]/90 p-3">
           {isChatEmojiPickerOpen && (
-            <div className="absolute bottom-16 left-3 z-50">
+            <div className="absolute bottom-16 right-3 z-50">
               <EmojiPickerPopover
                 prefs={emojiPrefs}
                 serverEmojis={serverEmojis}
@@ -576,11 +1010,7 @@ export function ImmersiveWatchPlayer({
               type="button"
               onClick={() => setIsChatEmojiPickerOpen((v) => !v)}
               aria-label="Open chat emoji picker"
-              className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-colors ${
-                isChatEmojiPickerOpen
-                  ? 'border-[#E04332] bg-[#E04332]/25 text-white'
-                  : 'border-white/15 bg-white/5 text-white/75 hover:bg-white/15 hover:text-white'
-              }`}
+              className={`${isChatEmojiPickerOpen ? INK_BTN_RED : INK_BTN_DARK} h-9 w-9 shrink-0`}
             >
               <SmilePlus className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -588,15 +1018,15 @@ export function ImmersiveWatchPlayer({
               type="text"
               value={chatDraft}
               onChange={(e) => setChatDraft(e.target.value)}
-              placeholder="Message room..."
+              placeholder="Message..."
               maxLength={400}
-              className="min-w-0 flex-1 rounded-xl border border-white/15 bg-white/10 px-3 py-2 text-xs text-white placeholder:text-white/45 focus:border-[#E04332] focus:outline-none"
+              className="min-w-0 flex-1 rounded-xl border-2 border-[#09090B] bg-[#0F0F14] px-3 py-2 text-xs text-[#FFFDF8] placeholder:text-white/45 focus:border-[#E04332] focus:outline-none"
             />
             <button
               type="submit"
               disabled={!chatDraft.trim() || chatSending}
               aria-label="Send chat message"
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#E04332] text-white transition-colors hover:bg-[#cb3727] disabled:opacity-45"
+              className={`${INK_BTN_RED} h-9 w-9 shrink-0 disabled:opacity-45`}
             >
               {chatSending ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -607,408 +1037,6 @@ export function ImmersiveWatchPlayer({
           </form>
         </div>
       </aside>
-
-      {/* Top Translucent Overlay */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        onMouseEnter={() => setIsHoveringControls(true)}
-        onMouseLeave={() => setIsHoveringControls(false)}
-        className={`absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pb-8 pt-3.5 transition-opacity duration-300 ${
-          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
-        }`}
-      >
-        <div className="flex min-w-0 items-center gap-3">
-          <button
-            type="button"
-            onClick={onBack}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-black/50 px-3.5 text-xs font-semibold text-white backdrop-blur-md transition-colors hover:bg-white/15"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{isDiscordActivity && !isFullscreenActive ? 'Leave' : 'Back'}</span>
-          </button>
-          <div className="min-w-0">
-            <h1 className="truncate text-sm font-bold text-white sm:text-base">
-              {room.movie.title}
-            </h1>
-            <p className="truncate text-[11px] text-white/70">
-              Hosted by <span className="font-semibold text-white">{room.hostName}</span> · Room{' '}
-              <span className="font-mono">{room.code}</span>
-            </p>
-          </div>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2">
-          <span className="hidden items-center gap-1.5 rounded-full border border-white/15 bg-black/50 px-3 py-1.5 text-[11px] font-semibold text-white/90 backdrop-blur-md sm:inline-flex">
-            <Users className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
-            <span>{joinedCount}</span>
-          </span>
-          <button
-            type="button"
-            onClick={onResync}
-            title="Resync stream"
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-black/50 px-3 text-xs font-semibold text-white/90 backdrop-blur-md transition-colors hover:bg-white/15"
-          >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Resync</span>
-          </button>
-          <button
-            type="button"
-            onClick={onToggleFullscreen}
-            aria-label={isFullscreenActive ? 'Exit fullscreen' : 'Enter fullscreen'}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-black/50 px-3.5 text-xs font-semibold text-white backdrop-blur-md transition-colors hover:bg-white/15"
-          >
-            {isFullscreenActive ? (
-              <>
-                <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">Exit Fullscreen</span>
-              </>
-            ) : (
-              <>
-                <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">Fullscreen</span>
-              </>
-            )}
-          </button>
-        </div>
-      </div>
-
-      {/* Bottom Translucent Overlay + Reaction Bar */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        onMouseEnter={() => setIsHoveringControls(true)}
-        onMouseLeave={() => setIsHoveringControls(false)}
-        className={`absolute inset-x-0 bottom-0 z-30 flex flex-col gap-2.5 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-4 pb-3.5 pt-10 transition-opacity duration-300 ${
-          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
-        }`}
-      >
-        {/* Dedicated Bottom Emoji Reaction Bar (Personalized Most-Used + Favorites + Server Emojis) */}
-        {isReactionBarOpen && (
-          <div className="relative flex items-center gap-1.5 self-end rounded-2xl border border-white/15 bg-[#121217]/88 px-2.5 py-1.5 backdrop-blur-xl">
-            <div className="no-scrollbar flex max-w-[70vw] items-center gap-1 overflow-x-auto">
-              {personalizedShortcuts.map((item) => (
-                <div key={item.emoji} className="group relative flex shrink-0 items-center">
-                  <button
-                    type="button"
-                    onClick={() => onSendReaction(item.emoji)}
-                    title="Send live reaction"
-                    className="flex h-9 w-9 items-center justify-center rounded-xl transition-transform hover:scale-110 hover:bg-white/10"
-                  >
-                    <EmojiGlyph emoji={item.emoji} sizeClass="h-6 w-6" textClass="text-xl" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveReactionShortcut(item.emoji);
-                    }}
-                    aria-label="Remove shortcut"
-                    className="absolute -right-1 -top-1 hidden h-4 w-4 items-center justify-center rounded-full bg-black/85 text-[9px] text-white/75 hover:text-[#E04332] group-hover:flex"
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setIsReactionPickerOpen((v) => !v)}
-              aria-label="Open full reaction emoji picker"
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-white/10 text-white transition-colors hover:bg-[#E04332]"
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-            </button>
-
-            {isReactionPickerOpen && (
-              <div className="absolute bottom-12 right-0 z-50">
-                <EmojiPickerPopover
-                  prefs={emojiPrefs}
-                  serverEmojis={serverEmojis}
-                  loadingServerEmojis={loadingServerEmojis}
-                  title="Live Reactions"
-                  onSelect={(emoji) => {
-                    onSendReaction(emoji);
-                    setIsReactionPickerOpen(false);
-                  }}
-                  onToggleFavorite={onToggleFavoriteEmoji}
-                  onClose={() => setIsReactionPickerOpen(false)}
-                />
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Scrubber & Timestamps */}
-        <div className="flex items-center gap-3">
-          <span className="w-14 text-right font-mono text-[11px] font-medium text-white/90">
-            {formatTimecode(progressClamped)}
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={progressMax}
-            step={1}
-            value={progressClamped}
-            disabled={!isHost}
-            onChange={(e) => onSeekTo(Number(e.target.value))}
-            aria-label="Playback progress"
-            className="h-1.5 flex-1 cursor-pointer accent-[#E04332] disabled:cursor-default disabled:opacity-80"
-          />
-          <span className="w-14 font-mono text-[11px] font-medium text-white/70">
-            {formatTimecode(progressMax)}
-          </span>
-        </div>
-
-        {/* Controls Row */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 sm:gap-2">
-            {isHost ? (
-              <>
-                <button
-                  type="button"
-                  onClick={onPlayPause}
-                  aria-label={playback.isPlaying ? 'Pause' : 'Play'}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#E04332] px-4 text-xs font-bold text-white transition-colors hover:bg-[#cb3727]"
-                >
-                  {playback.isPlaying ? (
-                    <Pause className="h-4 w-4 fill-current" aria-hidden="true" />
-                  ) : (
-                    <Play className="h-4 w-4 fill-current" aria-hidden="true" />
-                  )}
-                  <span className="hidden sm:inline">
-                    {playback.isPlaying ? 'Pause' : 'Play'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSeekRelative(-10)}
-                  aria-label="Rewind 10 seconds"
-                  className="inline-flex h-9 items-center gap-1 rounded-full bg-white/10 px-2.5 text-xs font-semibold text-white transition-colors hover:bg-white/20"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>10s</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSeekRelative(10)}
-                  aria-label="Forward 10 seconds"
-                  className="inline-flex h-9 items-center gap-1 rounded-full bg-white/10 px-2.5 text-xs font-semibold text-white transition-colors hover:bg-white/20"
-                >
-                  <span>10s</span>
-                  <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </>
-            ) : (
-              <span className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3 text-[11px] font-semibold text-white/85">
-                {playback.isPlaying ? (
-                  <Play className="h-3.5 w-3.5 fill-current text-[#E04332]" />
-                ) : (
-                  <Pause className="h-3.5 w-3.5 text-[#F4B83A]" />
-                )}
-                <span>{playback.isPlaying ? 'Playing (Host Sync)' : 'Paused by Host'}</span>
-              </span>
-            )}
-
-            {/* Volume & Mute */}
-            <div className="flex items-center gap-1.5 pl-1">
-              <button
-                type="button"
-                onClick={onToggleMute}
-                aria-label={muted ? 'Unmute' : 'Mute'}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20"
-              >
-                {muted || volume === 0 ? (
-                  <VolumeX className="h-4 w-4" aria-hidden="true" />
-                ) : (
-                  <Volume2 className="h-4 w-4" aria-hidden="true" />
-                )}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={muted ? 0 : volume}
-                onChange={(e) => onVolumeChange(Number(e.target.value))}
-                aria-label="Volume"
-                className="hidden h-1.5 w-20 cursor-pointer accent-[#E04332] sm:block"
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 sm:gap-2">
-            {/* Speed Selector */}
-            {isHost ? (
-              <select
-                value={playback.playbackRate}
-                onChange={(e) => onSpeedChange(Number(e.target.value))}
-                aria-label="Playback speed"
-                className="h-9 rounded-full border border-white/15 bg-black/70 px-3 text-xs font-semibold text-white focus:border-[#E04332] focus:outline-none"
-              >
-                {ALLOWED_PLAYBACK_RATES.map((rate) => (
-                  <option key={rate} value={rate}>
-                    {rate}x
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <span className="inline-flex h-9 items-center rounded-full border border-white/15 bg-black/50 px-3 text-xs font-semibold text-white/80">
-                {playback.playbackRate}x
-              </span>
-            )}
-
-            {/* Audio Language & Subtitles */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setShowLanguageMenu((v) => !v)}
-                aria-label="Audio track and subtitles"
-                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-black/60 px-3 text-xs font-semibold text-white transition-colors hover:bg-white/15"
-              >
-                <Languages className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
-                <span className="hidden max-w-[90px] truncate md:inline">{selectedLanguage}</span>
-              </button>
-
-              {showLanguageMenu && (
-                <div className="absolute bottom-11 right-0 z-50 w-60 rounded-2xl border border-white/15 bg-[#121217]/95 p-2 text-xs text-white shadow-2xl backdrop-blur-xl">
-                  <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-white/50">
-                    Audio Tracks
-                  </p>
-                  {nativeAudioTracks.length > 0 ? (
-                    nativeAudioTracks.map((tr) => {
-                      const label = tr.language ? `${tr.label} (${tr.language})` : tr.label;
-                      const active = tr.enabled || selectedLanguage === tr.label;
-                      return (
-                        <button
-                          key={tr.index}
-                          type="button"
-                          onClick={() => {
-                            onSelectNativeAudioTrack(tr.index, label);
-                            setShowLanguageMenu(false);
-                          }}
-                          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left ${
-                            active ? 'bg-[#E04332] font-bold text-white' : 'hover:bg-white/10'
-                          }`}
-                        >
-                          <span className="truncate">{label}</span>
-                          {active && <Check className="h-3.5 w-3.5 shrink-0" />}
-                        </button>
-                      );
-                    })
-                  ) : (
-                    (room.movie.audioTracks?.length
-                      ? room.movie.audioTracks
-                      : ['Original Stereo']
-                    ).map((langLabel) => {
-                      const active = selectedLanguage === langLabel;
-                      return (
-                        <button
-                          key={langLabel}
-                          type="button"
-                          onClick={() => {
-                            onSelectMovieAudioTrack(langLabel);
-                            setShowLanguageMenu(false);
-                          }}
-                          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left ${
-                            active ? 'bg-[#E04332] font-bold text-white' : 'hover:bg-white/10'
-                          }`}
-                        >
-                          <span className="truncate">{langLabel}</span>
-                          {active && <Check className="h-3.5 w-3.5 shrink-0" />}
-                        </button>
-                      );
-                    })
-                  )}
-
-                  <div className="my-1.5 border-t border-white/10" />
-                  <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-white/50">
-                    Subtitles
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onToggleSubtitle(null);
-                      setShowLanguageMenu(false);
-                    }}
-                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left ${
-                      customSubtitles.every((s) => !s.active)
-                        ? 'bg-white/15 font-semibold text-white'
-                        : 'hover:bg-white/10 text-white/75'
-                    }`}
-                  >
-                    <span>Off</span>
-                  </button>
-                  {customSubtitles.map((sub) => (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      onClick={() => {
-                        onToggleSubtitle(sub.id);
-                        setShowLanguageMenu(false);
-                      }}
-                      className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left ${
-                        sub.active ? 'bg-[#E04332] font-bold text-white' : 'hover:bg-white/10'
-                      }`}
-                    >
-                      <span className="truncate">{sub.label}</span>
-                      {sub.active && <Check className="h-3.5 w-3.5 shrink-0" />}
-                    </button>
-                  ))}
-                  <label className="mt-1 flex cursor-pointer items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-semibold text-[#F4B83A] hover:bg-white/10">
-                    <Captions className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Load .VTT / .SRT</span>
-                    <input
-                      type="file"
-                      accept=".vtt,.srt,text/vtt"
-                      className="hidden"
-                      onChange={(e) => {
-                        onSubtitleUpload(e.target.files?.[0]);
-                        e.target.value = '';
-                        setShowLanguageMenu(false);
-                      }}
-                    />
-                  </label>
-                </div>
-              )}
-            </div>
-
-            {/* Live Reactions Toggle */}
-            <button
-              type="button"
-              onClick={() => setIsReactionBarOpen((v) => !v)}
-              aria-label="Toggle live reactions"
-              className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors ${
-                isReactionBarOpen
-                  ? 'border-[#E04332] bg-[#E04332] text-white'
-                  : 'border-white/15 bg-black/60 text-white hover:bg-white/15'
-              }`}
-            >
-              <SmilePlus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">React</span>
-            </button>
-
-            {/* Sliding Left Chat Panel Toggle */}
-            <button
-              type="button"
-              onClick={() => setIsChatOpen((v) => !v)}
-              aria-label="Toggle live chat panel"
-              className={`relative inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold transition-colors ${
-                isChatOpen
-                  ? 'border-[#E04332] bg-[#E04332] text-white'
-                  : 'border-white/15 bg-black/60 text-white hover:bg-white/15'
-              }`}
-            >
-              <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Chat</span>
-              {unreadCount > 0 && !isChatOpen && (
-                <span className="ml-0.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#F4B83A] px-1 text-[10px] font-extrabold text-[#1C1917]">
-                  {unreadCount > 9 ? '9+' : unreadCount}
-                </span>
-              )}
-            </button>
-          </div>
-        </div>
-      </div>
     </div>
   );
 }
