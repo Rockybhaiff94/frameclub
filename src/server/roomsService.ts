@@ -48,11 +48,19 @@ export class CatalogFetchError extends Error {
   }
 }
 
-async function syncFallbackMoviesFromSupabase(correlationId?: string): Promise<void> {
+async function syncFallbackMoviesFromSupabase(
+  correlationId?: string,
+  allowMissingTableForCatalog = false
+): Promise<void> {
   const res = await sbListActivePublishedMoviesResult(correlationId);
   if (!res.ok) {
+    if (allowMissingTableForCatalog && res.code === 'PGRST205') {
+      return;
+    }
     throw new CatalogFetchError(
-      'Unable to load published movies from Supabase right now.',
+      res.code === 'PGRST205'
+        ? 'Database table public.wp_published_movies is missing (PGRST205). Run supabase/user_schema.sql in Supabase SQL Editor.'
+        : 'Unable to load published movies from Supabase right now.',
       res.status >= 500 ? res.status : 503,
       res.code ?? 'CATALOG_FETCH_FAILED'
     );
@@ -96,7 +104,9 @@ export async function getPublishedMoviesForUser(
       const ownerRes = await sbListPublishedMoviesForOwnerResult(userUid, correlationId);
       if (!ownerRes.ok) {
         throw new CatalogFetchError(
-          'Unable to reach database for your published movies.',
+          ownerRes.code === 'PGRST205'
+            ? 'Database table public.wp_published_movies is missing (PGRST205). Run supabase/user_schema.sql in Supabase SQL Editor.'
+            : 'Unable to reach database for your published movies.',
           ownerRes.status >= 500 ? ownerRes.status : 503,
           ownerRes.code ?? 'CATALOG_FETCH_FAILED'
         );
@@ -151,7 +161,7 @@ export async function getMovieCatalogForUser(
   wsHub: WatchPartyWsHub
 ): Promise<MovieItem[]> {
   if (isUsingFallbackStore()) {
-    await syncFallbackMoviesFromSupabase();
+    await syncFallbackMoviesFromSupabase(undefined, true);
     const list = fallbackStore.getMovieCatalogForUser(userId, wsHub);
     if (isSupabaseUsersConfigured()) {
       const connectedUids = await sbListConnectedGoogleOwnerUids();

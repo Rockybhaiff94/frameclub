@@ -2200,9 +2200,12 @@ export async function createApp() {
           });
 
           if (!commitRes.ok) {
-            res.status(commitRes.status >= 500 ? commitRes.status : 500).json({
-              code: 'PUBLISH_PERSISTENCE_FAILED',
-              error: 'Unable to commit published movie to database. Please retry.',
+            const isMissingTable = commitRes.code === 'PGRST205';
+            res.status(isMissingTable ? 503 : commitRes.status >= 500 ? commitRes.status : 500).json({
+              code: isMissingTable ? 'PGRST205' : 'PUBLISH_PERSISTENCE_FAILED',
+              error: isMissingTable
+                ? 'Database table public.wp_published_movies is missing (PGRST205). Run supabase/user_schema.sql in Supabase SQL Editor.'
+                : 'Unable to commit published movie to database. Please retry.',
               correlationId,
             });
             return;
