@@ -106,6 +106,23 @@ export function selectDeterministicReplacementHost(
   return eligible[0];
 }
 
+/**
+ * Randomly picks the next room host from remaining eligible connected participants:
+ * 1. Must not be the outgoing host.
+ * 2. Must have status === 'joined' and online === true.
+ */
+export function selectRandomEligibleReplacementHost(
+  participants: EligibleParticipant[],
+  outgoingHostUserId: number
+): EligibleParticipant | null {
+  const eligible = participants.filter(
+    (p) => p.userId !== outgoingHostUserId && p.status === 'joined' && p.online
+  );
+  if (eligible.length === 0) return null;
+  const idx = Math.floor(Math.random() * eligible.length);
+  return eligible[idx] ?? eligible[0];
+}
+
 export interface MovieAccessInput {
   visibility: 'public' | 'unlisted' | 'private';
   publisherUserId: number;

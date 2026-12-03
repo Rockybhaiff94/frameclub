@@ -13,6 +13,7 @@ import {
   hashPassword,
   isSafeMediaUrl,
   isValidReactionEmoji,
+  revokeRoomStreamTickets,
   SlidingWindowRateLimiter,
   verifyDiscordSignature,
   verifyDriveSetupToken,
@@ -934,4 +935,17 @@ test('Personalized emoji prefs prioritize favorites and most-used emojis and all
   assert.equal(bar[0].isFavorite, true);
   assert.equal(bar[1].emoji, '🥳');
   assert.equal(bar.some((b) => b.emoji === '🍿'), false);
+});
+
+test('revokeRoomStreamTickets invalidates only temporary stream tickets for the ended room', () => {
+  const roomATicket = createStreamTicket({ movieId: 55, userId: 1, roomId: 9001 });
+  const roomBTicket = createStreamTicket({ movieId: 55, userId: 1, roomId: 9002 });
+
+  assert.ok(verifyStreamTicket(roomATicket, 55));
+  assert.ok(verifyStreamTicket(roomBTicket, 55));
+
+  revokeRoomStreamTickets(9001);
+
+  assert.equal(verifyStreamTicket(roomATicket, 55), null);
+  assert.ok(verifyStreamTicket(roomBTicket, 55));
 });

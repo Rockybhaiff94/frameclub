@@ -92,6 +92,21 @@ export function createStreamTicket(
   return `${encoded}.${sig}`;
 }
 
+const revokedRoomStreams = new Map<number, number>();
+
+/**
+ * Revokes temporary stream tickets bound to a closed watch party room
+ * without invalidating user sessions or OAuth links.
+ */
+export function revokeRoomStreamTickets(roomId: number, ttlSeconds = 600): void {
+  if (!Number.isFinite(roomId)) return;
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const [id, until] of revokedRoomStreams.entries()) {
+    if (until < nowSec) revokedRoomStreams.delete(id);
+  }
+  revokedRoomStreams.set(roomId, nowSec + ttlSeconds);
+}
+
 export function verifyStreamTicket(
   ticket: string,
   expectedMovieId: number,
@@ -116,6 +131,10 @@ export function verifyStreamTicket(
     if (typeof parsed.movieId !== 'number' || typeof parsed.userId !== 'number') return null;
     if (parsed.movieId !== expectedMovieId) return null;
     if (typeof parsed.exp !== 'number' || parsed.exp < nowSec) return null;
+    if (typeof parsed.roomId === 'number') {
+      const revokedUntil = revokedRoomStreams.get(parsed.roomId);
+      if (revokedUntil && revokedUntil >= nowSec) return null;
+    }
     return parsed;
   } catch {
     return null;

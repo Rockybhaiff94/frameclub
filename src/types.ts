@@ -24,6 +24,7 @@ export interface UserProfile {
   discordUsername: string | null;
   discordUserId?: string | null;
   dmAuthorized?: boolean;
+  customMusicPreference?: string | null;
 }
 
 export interface MovieItem {

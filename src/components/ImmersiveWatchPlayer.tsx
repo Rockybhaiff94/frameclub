@@ -44,6 +44,7 @@ import { resolveProxiedPath } from '../lib/discord';
 import { buildPersonalizedReactionBar, type UserEmojiPrefs } from '../lib/emojiPrefs';
 import { EmojiGlyph, RichEmojiText } from './RichEmojiText';
 import { EmojiPickerPopover } from './EmojiPickerPopover';
+import { MembersSidePanel } from './MembersSidePanel';
 
 export interface FloatingReactionItem {
   id: string;
@@ -86,7 +87,7 @@ interface ImmersiveWatchPlayerProps {
   chatSending?: boolean;
   chatError?: string | null;
   overlayDurationMs?: number;
-  videoNode: ReactNode;
+  videoNode?: ReactNode;
   onBack: () => void;
   onToggleFullscreen: () => void;
   onResync: () => void;
@@ -171,6 +172,7 @@ export function ImmersiveWatchPlayer({
 
   const [controlsVisible, setControlsVisible] = useState(true);
   const [isChatOpen, setIsChatOpen] = useState(false);
+  const [isMembersOpen, setIsMembersOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [isReactionBarOpen, setIsReactionBarOpen] = useState(false);
   const [isReactionPickerOpen, setIsReactionPickerOpen] = useState(false);
@@ -197,7 +199,7 @@ export function ImmersiveWatchPlayer({
       if (rect.width > 0 && rect.height > 0) {
         setStageSize({ w: rect.width, h: rect.height });
       }
-      const video = el.querySelector('video');
+      const video = el.parentElement?.querySelector('video') ?? el.querySelector('video');
       if (video && video.videoWidth > 0 && video.videoHeight > 0) {
         setVideoRatio(video.videoWidth / video.videoHeight);
       }
@@ -207,7 +209,7 @@ export function ImmersiveWatchPlayer({
     const ro = new ResizeObserver(updateDims);
     ro.observe(el);
 
-    const video = el.querySelector('video');
+    const video = el.parentElement?.querySelector('video') ?? el.querySelector('video');
     video?.addEventListener('loadedmetadata', updateDims);
     video?.addEventListener('resize', updateDims);
     window.addEventListener('resize', updateDims);
@@ -238,6 +240,7 @@ export function ImmersiveWatchPlayer({
 
   const shouldKeepControlsVisible =
     isChatOpen ||
+    isMembersOpen ||
     isReactionBarOpen ||
     isReactionPickerOpen ||
     isChatEmojiPickerOpen ||
@@ -251,7 +254,7 @@ export function ImmersiveWatchPlayer({
     if (!shouldKeepControlsVisible) {
       hideTimerRef.current = setTimeout(() => {
         setControlsVisible(false);
-      }, 2500);
+      }, 3500);
     }
   }, [shouldKeepControlsVisible]);
 
@@ -347,6 +350,11 @@ export function ImmersiveWatchPlayer({
   const progressMax = Math.max(videoDuration || room.movie.durationSec || 1, 1);
   const progressClamped = Math.min(progressMax, Math.max(0, displayTime));
 
+  const hostParticipant = useMemo(
+    () => participants.find((p) => p.userId === room.hostUserId) ?? null,
+    [participants, room.hostUserId]
+  );
+
   return (
     <div
       ref={stageRef}
@@ -358,16 +366,24 @@ export function ImmersiveWatchPlayer({
         if (isChatEmojiPickerOpen) setIsChatEmojiPickerOpen(false);
         if (showLanguageMenu) setShowLanguageMenu(false);
       }}
-      className="fixed inset-0 z-50 flex h-dvh w-screen select-none items-center justify-center overflow-hidden bg-black text-[#FFFDF8]"
+      className={
+        videoNode
+          ? 'fixed inset-0 z-50 flex h-dvh w-screen select-none items-center justify-center overflow-hidden bg-black text-[#FFFDF8]'
+          : 'pointer-events-auto absolute inset-0 z-20 select-none overflow-hidden text-[#FFFDF8]'
+      }
     >
-      {/* Centered Aspect-Ratio Preserved Video Frame */}
-      <div
-        style={fittedFrameStyle}
-        className="relative flex max-h-full max-w-full items-center justify-center bg-black"
-        onDoubleClick={onToggleFullscreen}
-      >
-        {videoNode}
-      </div>
+      {/* Centered Aspect-Ratio Preserved Video Frame (only when videoNode is passed directly) */}
+      {videoNode ? (
+        <div
+          style={fittedFrameStyle}
+          className="relative flex max-h-full max-w-full items-center justify-center bg-black"
+          onDoubleClick={onToggleFullscreen}
+        >
+          {videoNode}
+        </div>
+      ) : (
+        <div className="absolute inset-0" onDoubleClick={onToggleFullscreen} />
+      )}
 
       {/* Floating Live Reactions */}
       <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden" aria-hidden="true">
@@ -438,11 +454,11 @@ export function ImmersiveWatchPlayer({
               e.stopPropagation();
               onToggleMute();
             }}
-            aria-label="Unmute audio"
+            aria-label="Unmute movie audio"
             className={`${INK_BTN_RED} gap-1.5 px-3.5 text-xs font-bold`}
           >
             <Volume2 className="h-4 w-4" aria-hidden="true" />
-            <span>Unmute</span>
+            <span>Tap to Unmute Audio</span>
           </button>
         </div>
       )}
@@ -479,36 +495,62 @@ export function ImmersiveWatchPlayer({
           <button
             type="button"
             onClick={onBack}
-            title={isDiscordActivity && !isFullscreenActive ? 'Leave room' : 'Exit fullscreen'}
-            aria-label={isDiscordActivity && !isFullscreenActive ? 'Leave room' : 'Exit fullscreen'}
+            title="Exit immersive view"
+            aria-label="Exit immersive view"
             className={`${INK_BTN_DARK} w-10 shrink-0`}
           >
             <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           </button>
-          <div className="min-w-0">
-            <h1 className="truncate font-display text-sm font-bold text-[#FFFDF8] sm:text-base">
-              {room.movie.title}
-            </h1>
-            <p className="truncate text-[11px] text-white/70">
-              Hosted by <span className="font-semibold text-[#F4B83A]">{room.hostName}</span> ·{' '}
-              <span className="font-mono">{room.code}</span>
-            </p>
+          <div className="flex min-w-0 items-center gap-2.5">
+            {hostParticipant?.avatarUrl ? (
+              <img
+                src={resolveProxiedPath(hostParticipant.avatarUrl)}
+                alt={room.hostName}
+                className="h-9 w-9 shrink-0 rounded-xl border-2 border-[#09090B] object-cover shadow-[2px_2px_0px_#09090B]"
+              />
+            ) : (
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border-2 border-[#09090B] bg-[#24242E] font-display text-xs font-bold text-[#F4B83A] shadow-[2px_2px_0px_#09090B]">
+                {room.hostName.slice(0, 2).toUpperCase()}
+              </div>
+            )}
+            <div className="min-w-0">
+              <h1 className="truncate font-display text-sm font-bold text-[#FFFDF8] sm:text-base">
+                {room.movie.title}{' '}
+                {room.movie.releaseYear ? (
+                  <span className="font-mono text-xs font-semibold text-white/65">
+                    ({room.movie.releaseYear})
+                  </span>
+                ) : null}
+              </h1>
+              <p className="truncate text-[11px] text-white/70">
+                Hosted by <span className="font-semibold text-[#F4B83A]">{room.hostName}</span> ·{' '}
+                <span className="font-mono">{room.code}</span>
+              </p>
+            </div>
           </div>
         </div>
 
-        {/* Hidden smoothly when Right Chat Drawer slides over */}
+        {/* Hidden smoothly when Right Chat or Members Drawer slides over */}
         <div
           className={`flex shrink-0 items-center gap-2 transition-all duration-300 ${
-            isChatOpen ? 'pointer-events-none translate-x-6 opacity-0' : 'translate-x-0 opacity-100'
+            isChatOpen || isMembersOpen
+              ? 'pointer-events-none translate-x-6 opacity-0'
+              : 'translate-x-0 opacity-100'
           }`}
         >
-          <span
-            title={`${joinedCount} watching`}
-            className="inline-flex h-10 items-center gap-1.5 rounded-xl border-2 border-[#09090B] bg-[#18181F]/90 px-3 text-xs font-bold text-[#FFFDF8] shadow-[2.5px_2.5px_0px_#09090B]"
+          <button
+            type="button"
+            onClick={() => {
+              setIsMembersOpen((v) => !v);
+              setIsChatOpen(false);
+            }}
+            title={`${joinedCount} watching — View Members`}
+            aria-label={`View ${joinedCount} members`}
+            className={`${isMembersOpen ? INK_BTN_RED : INK_BTN_DARK} gap-1.5 px-3 text-xs font-bold`}
           >
             <Users className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
             <span className="tabular-nums">{joinedCount}</span>
-          </span>
+          </button>
           <button
             type="button"
             onClick={onResync}
@@ -641,9 +683,12 @@ export function ImmersiveWatchPlayer({
                 step={0.05}
                 value={muted ? 0 : volume}
                 onChange={(e) => onVolumeChange(Number(e.target.value))}
-                aria-label="Volume"
-                className="hidden h-1.5 w-20 cursor-pointer accent-[#E04332] sm:block"
+                aria-label="Personal movie volume"
+                className="h-1.5 w-16 cursor-pointer accent-[#E04332] sm:w-20"
               />
+              <span className="hidden w-8 font-mono text-[11px] font-bold tabular-nums text-white/80 sm:inline">
+                {Math.round((muted ? 0 : volume) * 100)}%
+              </span>
             </div>
           </div>
 
@@ -871,11 +916,29 @@ export function ImmersiveWatchPlayer({
               <SmilePlus className="h-4 w-4" aria-hidden="true" />
             </button>
 
+            {/* Members Panel Toggle Icon Button */}
+            <button
+              type="button"
+              onClick={() => {
+                setIsMembersOpen((v) => !v);
+                setIsChatOpen(false);
+                setIsReactionBarOpen(false);
+                setIsReactionPickerOpen(false);
+                setShowLanguageMenu(false);
+              }}
+              aria-label="Toggle watching members panel"
+              title={`Watching Now (${joinedCount})`}
+              className={`relative ${isMembersOpen ? INK_BTN_RED : INK_BTN_DARK} w-10 shrink-0`}
+            >
+              <Users className="h-4 w-4" aria-hidden="true" />
+            </button>
+
             {/* Chat Drawer Toggle Icon Button (Square-ish, Icon Only) */}
             <button
               type="button"
               onClick={() => {
                 setIsChatOpen((v) => !v);
+                setIsMembersOpen(false);
                 setIsReactionBarOpen(false);
                 setIsReactionPickerOpen(false);
                 setShowLanguageMenu(false);
@@ -1037,6 +1100,16 @@ export function ImmersiveWatchPlayer({
           </form>
         </div>
       </aside>
+
+      <MembersSidePanel
+        open={isMembersOpen}
+        onClose={() => setIsMembersOpen(false)}
+        participants={participants}
+        hostUserId={room.hostUserId}
+        currentUserId={currentUser.id}
+        isPlaying={playback.isPlaying}
+        variant="dark"
+      />
     </div>
   );
 }

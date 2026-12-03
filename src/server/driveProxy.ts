@@ -276,7 +276,8 @@ export async function proxyGoogleDriveStream(
   if (contentLength) res.setHeader('Content-Length', contentLength);
   if (contentRange) res.setHeader('Content-Range', contentRange);
 
-  if (!upstream.body) {
+  if (!upstream.body || req.method === 'HEAD') {
+    await upstream.body?.cancel().catch(() => undefined);
     res.end();
     return;
   }

@@ -10,6 +10,7 @@ import {
   isMovieCompleted,
   sanitizeCustomRoomCode,
   selectDeterministicReplacementHost,
+  selectRandomEligibleReplacementHost,
 } from './sessionLifecycle';
 
 const SAMPLE_MOVIES: MovieItem[] = [
@@ -213,4 +214,28 @@ test('isMovieCompleted detects >= 90% playback completion cleanly', () => {
   assert.equal(isMovieCompleted(44, 48), true);
   assert.equal(isMovieCompleted(30, 48), false);
   assert.equal(isMovieCompleted(10, 0), false);
+});
+
+test('selectRandomEligibleReplacementHost excludes outgoing host, offline, and non-joined participants', () => {
+  const candidates = [
+    { userId: 1, displayName: 'Host', status: 'joined' as const, online: true, joinedAtMs: 100 },
+    { userId: 2, displayName: 'Offline', status: 'joined' as const, online: false, joinedAtMs: 200 },
+    { userId: 3, displayName: 'Left', status: 'left' as const, online: true, joinedAtMs: 300 },
+    { userId: 4, displayName: 'ViewerA', status: 'joined' as const, online: true, joinedAtMs: 400 },
+    { userId: 5, displayName: 'ViewerB', status: 'joined' as const, online: true, joinedAtMs: 500 },
+  ];
+  for (let i = 0; i < 10; i++) {
+    const picked = selectRandomEligibleReplacementHost(candidates, 1);
+    assert.ok(picked && (picked.userId === 4 || picked.userId === 5));
+  }
+  assert.equal(
+    selectRandomEligibleReplacementHost(
+      [
+        { userId: 1, displayName: 'Host', status: 'joined', online: true, joinedAtMs: 100 },
+        { userId: 2, displayName: 'Offline', status: 'joined', online: false, joinedAtMs: 200 },
+      ],
+      1
+    ),
+    null
+  );
 });

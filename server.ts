@@ -37,6 +37,7 @@ import {
   hashPassword,
   isSafeMediaUrl,
   isValidReactionEmoji,
+  revokeRoomStreamTickets,
   SlidingWindowRateLimiter,
   verifyDriveSetupToken,
   verifyMovieToken,
@@ -51,6 +52,7 @@ import {
   isMovieCompleted,
   sanitizeCustomRoomCode,
   selectDeterministicReplacementHost,
+  selectRandomEligibleReplacementHost,
 } from './src/lib/sessionLifecycle.ts';
 import { computeExpectedPosition } from './src/lib/syncEngine.ts';
 import {
@@ -87,7 +89,9 @@ import {
   sbDisconnectGoogleAccounts,
   sbMarkGoogleAccountExpired,
   sbSetDiscordDmAuthorized,
+  sbTouchUserLastSeen,
   sbUpdateUserDisplayName,
+  sbUpdateUserProfileFields,
   sbUpsertDiscordAccount,
   sbUpsertGoogleAccount,
 } from './src/server/supabaseUsers.ts';
@@ -395,6 +399,9 @@ export async function createApp() {
 
   app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
     try {
+      if (isSupabaseUsersConfigured()) {
+        void sbTouchUserLastSeen(req.authUser!.uid);
+      }
       const profile = await buildUserProfile(req.authUser!.id, req.authUser!.provider);
       res.json({ user: profile });
     } catch (error) {
@@ -407,13 +414,22 @@ export async function createApp() {
     try {
       const displayName =
         typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
+      const rawMusic =
+        typeof req.body?.customMusicPreference === 'string'
+          ? req.body.customMusicPreference.trim().slice(0, 120)
+          : req.body?.customMusicPreference === null
+            ? null
+            : undefined;
       if (displayName.length < 2 || displayName.length > 32) {
         res.status(400).json({ error: 'Display name must be between 2 and 32 characters.' });
         return;
       }
 
       if (isSupabaseUsersConfigured()) {
-        void sbUpdateUserDisplayName(req.authUser!.uid, displayName);
+        void sbUpdateUserProfileFields(req.authUser!.uid, {
+          displayName,
+          customMusicPreference: rawMusic,
+        });
       }
       if (isUsingFallbackStore()) {
         fallbackStore.updateUserDisplayName(req.authUser!.id, displayName);
@@ -4976,11 +4992,12 @@ export async function createApp() {
     }
   });
 
-  // Explicit Leave Session: removes leaving user, preserves room & playback, transfers host deterministically
+  // Explicit Leave Session: removes leaving user, preserves room & playback, transfers host deterministically or randomly
   app.post('/api/rooms/:code/leave', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const code = String(req.params.code).trim().toUpperCase();
       const userId = req.authUser!.id;
+      const selectionMode = req.body?.mode === 'random' ? 'random' : 'deterministic';
       const livePb = wsHub.getLivePlaybackSnapshot(code);
       const livePos = livePb ? computeExpectedPosition(livePb, Date.now()) : 0;
       const wasPlaying = livePb?.isPlaying ?? false;
@@ -4998,7 +5015,8 @@ export async function createApp() {
           onlineIds,
           livePos,
           wasPlaying,
-          'host_left'
+          'host_left',
+          selectionMode
         );
         await wsHub.notifyParticipantLeft(code, userId);
         if (outcome.wasHost && outcome.newHostUserId) {
@@ -5006,6 +5024,7 @@ export async function createApp() {
         }
         if (outcome.singleHostEnded && roomBeforeLeave) {
           cancelStreamsForRoom(roomBeforeLeave.id);
+          revokeRoomStreamTickets(roomBeforeLeave.id);
         }
         await syncRoomStateToSupabase(code);
         wsHub.broadcastLobbyRefresh();
@@ -5067,9 +5086,13 @@ export async function createApp() {
             ...p,
             online: p.online || p.status === 'joined',
           }));
+          const pickHost =
+            selectionMode === 'random'
+              ? selectRandomEligibleReplacementHost
+              : selectDeterministicReplacementHost;
           const replacement =
-            selectDeterministicReplacementHost(strictlyOnline, userId) ??
-            selectDeterministicReplacementHost(fallbackJoined, userId);
+            pickHost(strictlyOnline, userId) ??
+            pickHost(fallbackJoined, userId);
 
           if (replacement) {
             transferredHostUserId = replacement.userId;

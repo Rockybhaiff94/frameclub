@@ -16,6 +16,8 @@ export interface SbUserRow {
   avatar_url: string | null;
   role: string;
   dm_authorized: boolean;
+  custom_music_preference?: string | null;
+  last_seen_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -135,23 +137,74 @@ export async function sbUpsertUser(input: {
   avatarUrl?: string | null;
   dmAuthorized?: boolean;
 }): Promise<SbUserRow | null> {
+  const nowIso = new Date().toISOString();
   const payload: Record<string, unknown> = {
     uid: input.uid,
     username: input.username,
     display_name: input.displayName,
-    updated_at: new Date().toISOString(),
+    last_seen_at: nowIso,
+    updated_at: nowIso,
   };
   if (input.authUserId !== undefined) payload.auth_user_id = input.authUserId;
   if (input.email !== undefined) payload.email = input.email;
   if (input.avatarUrl !== undefined) payload.avatar_url = input.avatarUrl;
   if (input.dmAuthorized !== undefined) payload.dm_authorized = input.dmAuthorized;
 
-  const rows = await sbRequest<SbUserRow[]>('wp_users?on_conflict=uid', {
+  let res = await sbRequestDetailed<SbUserRow[]>('wp_users?on_conflict=uid', {
     method: 'POST',
     prefer: 'resolution=merge-duplicates,return=representation',
+    suppressNotFoundLog: true,
     body: JSON.stringify(payload),
   });
-  return rows?.[0] ?? null;
+  if (!res.ok) {
+    // Graceful fallback if last_seen_at column has not been migrated in Supabase yet
+    delete payload.last_seen_at;
+    res = await sbRequestDetailed<SbUserRow[]>('wp_users?on_conflict=uid', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=representation',
+      body: JSON.stringify(payload),
+    });
+  }
+  return res.ok ? (res.data?.[0] ?? null) : null;
+}
+
+const lastSeenTouchCache = new Map<string, number>();
+
+export async function sbTouchUserLastSeen(uid: string): Promise<void> {
+  if (!uid || !isSupabaseUsersConfigured()) return;
+  const now = Date.now();
+  const prev = lastSeenTouchCache.get(uid) ?? 0;
+  if (now - prev < 10 * 60 * 1000) return;
+  lastSeenTouchCache.set(uid, now);
+  const nowIso = new Date(now).toISOString();
+  await sbRequest(`wp_users?uid=eq.${encodeURIComponent(uid)}`, {
+    method: 'PATCH',
+    prefer: 'return=minimal',
+    suppressNotFoundLog: true,
+    body: JSON.stringify({
+      last_seen_at: nowIso,
+      updated_at: nowIso,
+    }),
+  });
+}
+
+export async function sbUpdateUserProfileFields(
+  uid: string,
+  fields: { displayName?: string; customMusicPreference?: string | null }
+): Promise<void> {
+  const payload: Record<string, unknown> = {
+    updated_at: new Date().toISOString(),
+  };
+  if (fields.displayName !== undefined) payload.display_name = fields.displayName;
+  if (fields.customMusicPreference !== undefined) {
+    payload.custom_music_preference = fields.customMusicPreference;
+  }
+  await sbRequest(`wp_users?uid=eq.${encodeURIComponent(uid)}`, {
+    method: 'PATCH',
+    prefer: 'return=minimal',
+    suppressNotFoundLog: true,
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function sbUpdateUserDisplayName(uid: string, displayName: string): Promise<void> {

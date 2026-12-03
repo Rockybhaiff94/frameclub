@@ -46,6 +46,7 @@ import {
 } from '../lib/emojiPrefs';
 import { EmojiGlyph, RichEmojiText } from './RichEmojiText';
 import { ImmersiveWatchPlayer } from './ImmersiveWatchPlayer';
+import { MembersSidePanel } from './MembersSidePanel';
 import {
   openDiscordInviteDialog,
   resolveProxiedPath,
@@ -110,13 +111,24 @@ export function WatchPartyRoom({
     computeExpectedPosition(initialRoom.playback, Date.now())
   );
   const [videoDuration, setVideoDuration] = useState<number>(initialRoom.movie.durationSec || 0);
-  const [volume, setVolume] = useState<number>(0.85);
-  const [muted, setMuted] = useState<boolean>(false);
+  const [volume, setVolume] = useState<number>(() => {
+    if (typeof window === 'undefined') return 0.85;
+    const raw = window.localStorage.getItem(`fc_user_volume:${currentUser.uid}`);
+    const parsed = raw !== null ? Number.parseFloat(raw) : NaN;
+    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0.85;
+  });
+  const [muted, setMuted] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.localStorage.getItem(`fc_user_muted:${currentUser.uid}`) === '1';
+  });
+  const userExplicitlyMutedRef = useRef<boolean>(muted);
+  const volumeRef = useRef<number>(volume);
   const [needsUnmutePrompt, setNeedsUnmutePrompt] = useState<boolean>(false);
   const [buffering, setBuffering] = useState<boolean>(true);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
-  const [immersiveMode, setImmersiveMode] = useState<boolean>(() => Boolean(discord.inDiscord));
+  const [immersiveMode, setImmersiveMode] = useState<boolean>(false);
+  const [showNormalMembersPanel, setShowNormalMembersPanel] = useState<boolean>(false);
   const [pipPreviewMode, setPipPreviewMode] = useState<boolean>(false);
   const [driftLabel, setDriftLabel] = useState<string>('Synced');
 
@@ -142,7 +154,9 @@ export function WatchPartyRoom({
   >([]);
   const [leavingRoom, setLeavingRoom] = useState<boolean>(false);
   const [showHostLeaveModal, setShowHostLeaveModal] = useState<boolean>(false);
+  const [showSoloLeaveModal, setShowSoloLeaveModal] = useState<boolean>(false);
   const [selectedNextHostId, setSelectedNextHostId] = useState<number>(0);
+  const [leaveError, setLeaveError] = useState<string | null>(null);
 
   // Invite & host settings UI state
   const [showInvitePanel, setShowInvitePanel] = useState<boolean>(false);
@@ -167,6 +181,86 @@ export function WatchPartyRoom({
   useEffect(() => {
     playbackRef.current = playback;
   }, [playback]);
+
+  useEffect(() => {
+    volumeRef.current = volume;
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(`fc_user_volume:${currentUser.uid}`, String(volume));
+    }
+    const video = videoRef.current;
+    if (video) {
+      video.volume = volume;
+      video.muted = muted;
+    }
+  }, [volume, muted, currentUser.uid]);
+
+  // Automatically restore unmuted audio on first user gesture if browser blocked unmuted autoplay
+  useEffect(() => {
+    if (!needsUnmutePrompt) return;
+    const unlockAudio = () => {
+      const video = videoRef.current;
+      if (!video) return;
+      if (!userExplicitlyMutedRef.current) {
+        const targetVol = volumeRef.current > 0 ? volumeRef.current : 0.85;
+        if (volumeRef.current === 0) setVolume(targetVol);
+        video.volume = targetVol;
+        video.muted = false;
+        setMuted(false);
+      }
+      setNeedsUnmutePrompt(false);
+    };
+    window.addEventListener('pointerdown', unlockAudio, { once: true, capture: true });
+    window.addEventListener('keydown', unlockAudio, { once: true, capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockAudio, { capture: true });
+      window.removeEventListener('keydown', unlockAudio, { capture: true });
+    };
+  }, [needsUnmutePrompt]);
+
+  // Keyboard shortcuts for personal audio (M = mute/unmute, ArrowUp/ArrowDown = +/-5% volume)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'm' || e.key === 'M') {
+        const video = videoRef.current;
+        const nextMuted = !userExplicitlyMutedRef.current;
+        userExplicitlyMutedRef.current = nextMuted;
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(`fc_user_muted:${currentUser.uid}`, nextMuted ? '1' : '0');
+        }
+        const restoredVol = !nextMuted && volumeRef.current === 0 ? 0.85 : volumeRef.current;
+        if (!nextMuted && volumeRef.current === 0) setVolume(restoredVol);
+        if (video) {
+          video.volume = restoredVol;
+          video.muted = nextMuted;
+        }
+        setMuted(nextMuted);
+        if (!nextMuted) setNeedsUnmutePrompt(false);
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        const delta = e.key === 'ArrowUp' ? 0.05 : -0.05;
+        const nextVol = Math.round(Math.min(1, Math.max(0, volumeRef.current + delta)) * 100) / 100;
+        userExplicitlyMutedRef.current = nextVol === 0;
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(`fc_user_muted:${currentUser.uid}`, nextVol === 0 ? '1' : '0');
+        }
+        setVolume(nextVol);
+        setMuted(nextVol === 0);
+        if (nextVol > 0) setNeedsUnmutePrompt(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [currentUser.uid]);
 
   // Synchronize <video> element with authoritative playback state
   const syncVideoElement = useCallback(
@@ -220,6 +314,8 @@ export function WatchPartyRoom({
 
       if (state.isPlaying) {
         if (video.paused) {
+          video.volume = volumeRef.current;
+          video.muted = userExplicitlyMutedRef.current;
           video
             .play()
             .then(() => {
@@ -566,7 +662,16 @@ export function WatchPartyRoom({
   };
 
   const handleTogglePlayPause = () => {
-    const currentPos = videoRef.current?.currentTime ?? displayTime;
+    const video = videoRef.current;
+    if (video && needsUnmutePrompt) {
+      const nextVol = volume > 0 ? volume : 0.85;
+      if (volume === 0) setVolume(nextVol);
+      video.volume = nextVol;
+      video.muted = false;
+      setMuted(false);
+      setNeedsUnmutePrompt(false);
+    }
+    const currentPos = video?.currentTime ?? displayTime;
     if (playback.isPlaying) {
       sendPlaybackCommand('pause', { positionSec: currentPos });
     } else {
@@ -590,21 +695,36 @@ export function WatchPartyRoom({
   };
 
   const handleVolumeChange = (nextVol: number) => {
-    setVolume(nextVol);
+    const clamped = Math.min(1, Math.max(0, nextVol));
+    userExplicitlyMutedRef.current = clamped === 0;
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(`fc_user_muted:${currentUser.uid}`, clamped === 0 ? '1' : '0');
+    }
+    setVolume(clamped);
     const video = videoRef.current;
     if (video) {
-      video.volume = nextVol;
-      video.muted = nextVol === 0;
-      setMuted(nextVol === 0);
-      if (nextVol > 0) setNeedsUnmutePrompt(false);
+      video.volume = clamped;
+      video.muted = clamped === 0;
     }
+    setMuted(clamped === 0);
+    if (clamped > 0) setNeedsUnmutePrompt(false);
   };
 
   const handleToggleMute = () => {
     const video = videoRef.current;
-    if (!video) return;
     const nextMuted = !muted;
-    video.muted = nextMuted;
+    userExplicitlyMutedRef.current = nextMuted;
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(`fc_user_muted:${currentUser.uid}`, nextMuted ? '1' : '0');
+    }
+    const restoredVol = !nextMuted && volume === 0 ? 0.85 : volume;
+    if (!nextMuted && volume === 0) {
+      setVolume(restoredVol);
+    }
+    if (video) {
+      video.volume = restoredVol;
+      video.muted = nextMuted;
+    }
     setMuted(nextMuted);
     if (!nextMuted) setNeedsUnmutePrompt(false);
   };
@@ -841,18 +961,29 @@ export function WatchPartyRoom({
     }
   };
 
-  const confirmLeaveNow = async (transferToUserId?: number) => {
+  const confirmLeaveNow = async (
+    options?: { transferToUserId?: number; mode?: 'deterministic' | 'random' }
+  ) => {
     if (leavingRoom) return;
     setLeavingRoom(true);
+    setLeaveError(null);
     try {
-      if (transferToUserId && isHost) {
-        await api.transferHost(room.code, transferToUserId).catch(() => {});
+      if (options?.transferToUserId && isHost) {
+        await api.transferHost(room.code, options.transferToUserId);
       }
-      await api.leaveRoom(room.code).catch(() => {});
-    } finally {
+      await api.leaveRoom(room.code, options?.mode ?? 'deterministic');
       setShowHostLeaveModal(false);
-      setLeavingRoom(false);
+      setShowSoloLeaveModal(false);
       onLeave();
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to transfer host and leave. Please try again.';
+      setLeaveError(msg);
+      onNotify(msg);
+    } finally {
+      setLeavingRoom(false);
     }
   };
 
@@ -861,8 +992,15 @@ export function WatchPartyRoom({
       (p) => p.status === 'joined' && p.userId !== currentUser.id
     );
     if (isHost && otherJoined.length > 0) {
-      setSelectedNextHostId(otherJoined[0].userId);
+      const preferredOnline = otherJoined.find((p) => p.online) ?? otherJoined[0];
+      setSelectedNextHostId(preferredOnline.userId);
+      setLeaveError(null);
       setShowHostLeaveModal(true);
+      return;
+    }
+    if (isHost && otherJoined.length === 0) {
+      setLeaveError(null);
+      setShowSoloLeaveModal(true);
       return;
     }
     await confirmLeaveNow();
@@ -882,6 +1020,13 @@ export function WatchPartyRoom({
       return;
     }
     const items: { index: number; label: string; language: string; enabled: boolean }[] = [];
+    let anyEnabled = false;
+    for (let i = 0; i < audioList.length; i++) {
+      if (audioList[i].enabled) anyEnabled = true;
+    }
+    if (!anyEnabled && audioList.length > 0) {
+      audioList[0].enabled = true;
+    }
     for (let i = 0; i < audioList.length; i++) {
       const tr = audioList[i];
       items.push({
@@ -1002,38 +1147,62 @@ export function WatchPartyRoom({
     </video>
   );
 
+  const eligibleHostCandidates = participants.filter(
+    (p) => p.status === 'joined' && p.userId !== currentUser.id
+  );
+
   const hostLeaveModal = showHostLeaveModal ? (
     <div
       role="dialog"
       aria-modal="true"
       aria-labelledby="host-leave-transfer-title"
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-[#1C1917]/70 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-[#1C1917]/75 p-4 backdrop-blur-xs"
     >
       <div className="paper-panel w-full max-w-md rounded-2xl p-6 text-[#1C1917]">
         <h2
           id="host-leave-transfer-title"
           className="font-display text-xl font-bold text-[#1C1917]"
         >
-          Transfer Host Before Leaving?
+          Leave Watch Party?
         </h2>
         <p className="mt-2 text-xs leading-relaxed text-[#57534E]">
-          Other viewers are still watching. Choose who should take over host controls so
-          playback continues uninterrupted after you leave.
+          Other viewers are still watching. Choose how you want to exit so playback continues
+          uninterrupted.
         </p>
 
-        <div className="mt-4 space-y-2">
-          {participants
-            .filter((p) => p.status === 'joined' && p.userId !== currentUser.id)
-            .map((p) => (
+        <div className="mt-4">
+          <p className="mb-2 text-[11px] font-bold uppercase tracking-wider text-[#57534E]">
+            Choose New Host
+          </p>
+          <div className="max-h-52 space-y-2 overflow-y-auto pr-1">
+            {eligibleHostCandidates.map((p) => (
               <label
                 key={p.userId}
-                className={`flex cursor-pointer items-center justify-between rounded-xl border-2 px-3 py-2 text-xs font-bold ${
+                className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border-2 px-3 py-2 text-xs font-bold ${
                   selectedNextHostId === p.userId
                     ? 'border-[#1C1917] bg-[#F4B83A]/40 text-[#1C1917]'
                     : 'border-[#1C1917]/20 bg-[#FAF6EE] text-[#1C1917]'
                 }`}
               >
-                <span>{p.displayName}</span>
+                <div className="flex min-w-0 items-center gap-2.5">
+                  {p.avatarUrl ? (
+                    <img
+                      src={resolveProxiedPath(p.avatarUrl)}
+                      alt={p.displayName}
+                      className="h-7 w-7 shrink-0 rounded-lg border border-[#1C1917] object-cover"
+                    />
+                  ) : (
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#1C1917] bg-[#F3ECDE] font-mono text-[10px] font-bold">
+                      {p.displayName.slice(0, 2).toUpperCase()}
+                    </span>
+                  )}
+                  <div className="min-w-0">
+                    <p className="truncate font-bold">{p.displayName}</p>
+                    <p className="text-[10px] font-semibold text-[#57534E]">
+                      {p.online ? 'Connected' : 'Reconnecting'}
+                    </p>
+                  </div>
+                </div>
                 <input
                   type="radio"
                   name="next-host"
@@ -1043,23 +1212,84 @@ export function WatchPartyRoom({
                 />
               </label>
             ))}
+          </div>
         </div>
+
+        {leaveError && (
+          <p className="mt-3 rounded-lg border border-[#E04332]/40 bg-[#E04332]/10 px-3 py-2 text-xs font-semibold text-[#B91C1C]">
+            {leaveError}
+          </p>
+        )}
+
+        <div className="mt-5 flex flex-col gap-2">
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={leavingRoom}
+              onClick={() => setShowHostLeaveModal(false)}
+              className="paper-btn-secondary flex-1 rounded-xl px-3 py-2 text-xs font-semibold disabled:opacity-60"
+            >
+              Continue Watching
+            </button>
+            <button
+              type="button"
+              disabled={leavingRoom || !selectedNextHostId}
+              onClick={() => void confirmLeaveNow({ transferToUserId: selectedNextHostId })}
+              className="paper-btn-primary flex-1 rounded-xl px-3 py-2 text-xs font-bold disabled:opacity-60"
+            >
+              {leavingRoom ? 'Transferring...' : 'Transfer & Leave'}
+            </button>
+          </div>
+          <button
+            type="button"
+            disabled={leavingRoom}
+            onClick={() => void confirmLeaveNow({ mode: 'random' })}
+            className="paper-btn-mustard w-full rounded-xl px-4 py-2 text-xs font-bold disabled:opacity-60"
+          >
+            {leavingRoom ? 'Transferring...' : 'Leave Instantly (Assign Random Host)'}
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : showSoloLeaveModal ? (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="solo-host-leave-title"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-[#1C1917]/75 p-4 backdrop-blur-xs"
+    >
+      <div className="paper-panel w-full max-w-md rounded-2xl p-6 text-[#1C1917]">
+        <h2 id="solo-host-leave-title" className="font-display text-xl font-bold text-[#1C1917]">
+          Leave Session?
+        </h2>
+        <p className="mt-2 text-xs leading-relaxed text-[#57534E]">
+          You are the only viewer in this room. Leaving will close the room, save your 7-day watch
+          checkpoint, and expire temporary room stream tokens while keeping your Frame Club account
+          and Google Drive connected.
+        </p>
+
+        {leaveError && (
+          <p className="mt-3 rounded-lg border border-[#E04332]/40 bg-[#E04332]/10 px-3 py-2 text-xs font-semibold text-[#B91C1C]">
+            {leaveError}
+          </p>
+        )}
 
         <div className="mt-5 flex flex-wrap justify-end gap-2.5">
           <button
             type="button"
-            onClick={() => setShowHostLeaveModal(false)}
+            disabled={leavingRoom}
+            onClick={() => setShowSoloLeaveModal(false)}
             className="paper-btn-secondary rounded-xl px-4 py-2 text-xs font-semibold"
           >
-            Stay in Room
+            Continue Watching
           </button>
           <button
             type="button"
             disabled={leavingRoom}
-            onClick={() => void confirmLeaveNow(selectedNextHostId || undefined)}
+            onClick={() => void confirmLeaveNow()}
             className="paper-btn-primary rounded-xl px-4 py-2 text-xs font-bold disabled:opacity-60"
           >
-            {leavingRoom ? 'Transferring...' : 'Transfer Host & Leave'}
+            {leavingRoom ? 'Leaving...' : 'Leave Session'}
           </button>
         </div>
       </div>
@@ -1134,78 +1364,6 @@ export function WatchPartyRoom({
           </div>
         </section>
       </div>
-    );
-  }
-
-  // Mode B: Dedicated Immersive Discord Activity View & Fullscreen Theater Mode
-  if (immersiveMode && !isCompactPip) {
-    return (
-      <>
-        <ImmersiveWatchPlayer
-          room={room}
-          currentUser={currentUser}
-          isHost={isHost}
-          isDiscordActivity={discord.inDiscord}
-          isFullscreenActive={immersiveMode}
-          playback={playback}
-          displayTime={displayTime}
-          videoDuration={effectiveDuration}
-          volume={volume}
-          muted={muted}
-          needsUnmutePrompt={needsUnmutePrompt}
-          buffering={buffering}
-          videoError={videoError}
-          participants={participants}
-          messages={messages}
-          reactions={reactions}
-          nativeAudioTracks={nativeAudioTracks}
-          selectedLanguage={selectedLanguage}
-          customSubtitles={customSubtitles}
-          serverEmojis={serverEmojis}
-          loadingServerEmojis={loadingServerEmojis}
-          emojiPrefs={emojiPrefs}
-          chatSending={chatSending}
-          chatError={chatError}
-          videoNode={sharedVideoNode}
-          onBack={() => {
-            if (discord.inDiscord) {
-              void handleLeaveRoomClick();
-            } else {
-              void handleFullscreen();
-            }
-          }}
-          onToggleFullscreen={() => void handleFullscreen()}
-          onResync={() => {
-            initialSyncedRef.current = false;
-            syncVideoElement(playbackRef.current, true);
-            onNotify('Resynchronized player to room timeline.');
-          }}
-          onRetryStream={() => {
-            const v = videoRef.current;
-            if (v) {
-              setVideoError(null);
-              setBuffering(true);
-              v.load();
-            }
-          }}
-          onPlayPause={handleTogglePlayPause}
-          onSeekRelative={handleSkip}
-          onSeekTo={handleSeek}
-          onSpeedChange={handleSpeedChange}
-          onVolumeChange={handleVolumeChange}
-          onToggleMute={handleToggleMute}
-          onSelectNativeAudioTrack={(idx, label) => handleSelectAudioTrack(label, idx)}
-          onSelectMovieAudioTrack={(label) => handleSelectAudioTrack(label)}
-          onToggleSubtitle={toggleSubtitleTrack}
-          onSubtitleUpload={(f) => void handleLoadSubtitleFile(f)}
-          onSendChat={sendChatText}
-          onDeleteMessage={handleDeleteMessage}
-          onSendReaction={handleReaction}
-          onToggleFavoriteEmoji={handleToggleFavoriteEmoji}
-          onRemoveReactionShortcut={handleRemoveReactionShortcut}
-        />
-        {hostLeaveModal}
-      </>
     );
   }
 
@@ -1294,71 +1452,148 @@ export function WatchPartyRoom({
         <div className="flex flex-col gap-4 lg:col-span-8">
           <div
             ref={playerContainerRef}
-            className="paper-panel relative overflow-hidden rounded-2xl bg-[#1C1917]"
+            className={
+              immersiveMode
+                ? 'fixed inset-0 z-50 flex h-dvh w-screen select-none items-center justify-center overflow-hidden bg-black text-[#FFFDF8]'
+                : 'paper-panel relative overflow-hidden rounded-2xl bg-[#1C1917]'
+            }
           >
-            <div className="relative aspect-video w-full bg-[#1C1917]">
+            <div
+              className={
+                immersiveMode
+                  ? 'relative flex h-full w-full items-center justify-center bg-black'
+                  : 'relative aspect-video w-full bg-[#1C1917]'
+              }
+              onDoubleClick={() => void handleFullscreen()}
+            >
               {sharedVideoNode}
 
-              {/* Floating Emoji Reactions */}
-              <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
-                {reactions.map((r) => (
-                  <div
-                    key={r.id}
-                    className="animate-reaction-float absolute bottom-16 flex flex-col items-center"
-                    style={{ left: `${r.leftPct}%` }}
-                  >
-                    <EmojiGlyph emoji={r.emoji} sizeClass="h-8 w-8 drop-shadow" textClass="text-2xl drop-shadow" />
-                    <span className="mt-0.5 rounded bg-[#1C1917]/80 px-1.5 py-0.5 text-[10px] font-semibold text-[#FFFDF8]">
-                      {r.authorName}
-                    </span>
-                  </div>
-                ))}
-              </div>
-
-              {/* Buffering Overlay */}
-              {buffering && !videoError && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#1C1917]/45">
-                  <div className="flex items-center gap-2 rounded-xl border-2 border-[#1C1917] bg-[#FFFDF8] px-4 py-2 text-xs font-bold text-[#1C1917] shadow-[3px_3px_0px_#1C1917]">
-                    <Loader2 className="h-4 w-4 animate-spin text-[#E04332]" aria-hidden="true" />
-                    <span>Synchronizing stream...</span>
-                  </div>
-                </div>
-              )}
-
-              {/* Unmute prompt when browser autoplay policy muted late-join playback */}
-              {needsUnmutePrompt && (
-                <div className="absolute right-4 top-4">
-                  <button
-                    type="button"
-                    onClick={handleToggleMute}
-                    className="paper-btn-mustard inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold"
-                  >
-                    <Volume2 className="h-4 w-4" aria-hidden="true" />
-                    <span>Click to Unmute</span>
-                  </button>
-                </div>
-              )}
-
-              {/* Video Error Overlay */}
-              {videoError && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1C1917]/88 p-6 text-center">
-                  <ShieldAlert className="h-8 w-8 text-[#F4B83A]" aria-hidden="true" />
-                  <p className="max-w-md text-sm text-[#FFFDF8]">{videoError}</p>
-                  <button
-                    type="button"
-                    onClick={() => {
+              {/* Immersive Theater Overlay (preserves the exact same <video> instance underneath) */}
+              {immersiveMode && (
+                <ImmersiveWatchPlayer
+                  room={room}
+                  currentUser={currentUser}
+                  isHost={isHost}
+                  isDiscordActivity={discord.inDiscord}
+                  isFullscreenActive={immersiveMode}
+                  playback={playback}
+                  displayTime={displayTime}
+                  videoDuration={effectiveDuration}
+                  volume={volume}
+                  muted={muted}
+                  needsUnmutePrompt={needsUnmutePrompt}
+                  buffering={buffering}
+                  videoError={videoError}
+                  participants={participants}
+                  messages={messages}
+                  reactions={reactions}
+                  nativeAudioTracks={nativeAudioTracks}
+                  selectedLanguage={selectedLanguage}
+                  customSubtitles={customSubtitles}
+                  serverEmojis={serverEmojis}
+                  loadingServerEmojis={loadingServerEmojis}
+                  emojiPrefs={emojiPrefs}
+                  chatSending={chatSending}
+                  chatError={chatError}
+                  onBack={() => void handleFullscreen()}
+                  onToggleFullscreen={() => void handleFullscreen()}
+                  onResync={() => {
+                    initialSyncedRef.current = false;
+                    syncVideoElement(playbackRef.current, true);
+                    onNotify('Resynchronized player to room timeline.');
+                  }}
+                  onRetryStream={() => {
+                    const v = videoRef.current;
+                    if (v) {
                       setVideoError(null);
-                      videoRef.current?.load();
-                    }}
-                    className="paper-btn-primary rounded-xl px-4 py-2 text-xs font-bold"
-                  >
-                    Retry Stream
-                  </button>
-                </div>
+                      setBuffering(true);
+                      v.load();
+                    }
+                  }}
+                  onPlayPause={handleTogglePlayPause}
+                  onSeekRelative={handleSkip}
+                  onSeekTo={handleSeek}
+                  onSpeedChange={handleSpeedChange}
+                  onVolumeChange={handleVolumeChange}
+                  onToggleMute={handleToggleMute}
+                  onSelectNativeAudioTrack={(idx, label) => handleSelectAudioTrack(label, idx)}
+                  onSelectMovieAudioTrack={(label) => handleSelectAudioTrack(label)}
+                  onToggleSubtitle={toggleSubtitleTrack}
+                  onSubtitleUpload={(f) => void handleLoadSubtitleFile(f)}
+                  onSendChat={sendChatText}
+                  onDeleteMessage={handleDeleteMessage}
+                  onSendReaction={handleReaction}
+                  onToggleFavoriteEmoji={handleToggleFavoriteEmoji}
+                  onRemoveReactionShortcut={handleRemoveReactionShortcut}
+                />
+              )}
+
+              {/* Normal Mode Overlays */}
+              {!immersiveMode && (
+                <>
+                  {/* Floating Emoji Reactions */}
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
+                    {reactions.map((r) => (
+                      <div
+                        key={r.id}
+                        className="animate-reaction-float absolute bottom-16 flex flex-col items-center"
+                        style={{ left: `${r.leftPct}%` }}
+                      >
+                        <EmojiGlyph emoji={r.emoji} sizeClass="h-8 w-8 drop-shadow" textClass="text-2xl drop-shadow" />
+                        <span className="mt-0.5 rounded bg-[#1C1917]/80 px-1.5 py-0.5 text-[10px] font-semibold text-[#FFFDF8]">
+                          {r.authorName}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Buffering Overlay */}
+                  {buffering && !videoError && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#1C1917]/45">
+                      <div className="flex items-center gap-2 rounded-xl border-2 border-[#1C1917] bg-[#FFFDF8] px-4 py-2 text-xs font-bold text-[#1C1917] shadow-[3px_3px_0px_#1C1917]">
+                        <Loader2 className="h-4 w-4 animate-spin text-[#E04332]" aria-hidden="true" />
+                        <span>Synchronizing stream...</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Unmute prompt when browser autoplay policy muted late-join playback */}
+                  {needsUnmutePrompt && (
+                    <div className="absolute right-4 top-4">
+                      <button
+                        type="button"
+                        onClick={handleToggleMute}
+                        className="paper-btn-mustard inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold"
+                      >
+                        <Volume2 className="h-4 w-4" aria-hidden="true" />
+                        <span>Click to Unmute</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Video Error Overlay */}
+                  {videoError && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#1C1917]/88 p-6 text-center">
+                      <ShieldAlert className="h-8 w-8 text-[#F4B83A]" aria-hidden="true" />
+                      <p className="max-w-md text-sm text-[#FFFDF8]">{videoError}</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVideoError(null);
+                          videoRef.current?.load();
+                        }}
+                        className="paper-btn-primary rounded-xl px-4 py-2 text-xs font-bold"
+                      >
+                        Retry Stream
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
-            {/* Paper-Inked Player Controls Bar */}
+            {/* Paper-Inked Player Controls Bar (Normal Watch Party View) */}
+            {!immersiveMode && (
             <div className="border-t-2 border-[#1C1917] bg-[#FFFDF8] px-4 py-3 text-[#1C1917]">
               {/* Timeline Scrubber */}
               <div className="mb-3 flex items-center gap-3">
@@ -1454,9 +1689,12 @@ export function WatchPartyRoom({
                       step={0.05}
                       value={muted ? 0 : volume}
                       onChange={(e) => handleVolumeChange(Number(e.target.value))}
-                      aria-label="Volume"
-                      className="cinema-range hidden w-20 sm:block"
+                      aria-label="Personal movie volume"
+                      className="cinema-range w-16 sm:w-24"
                     />
+                    <span className="w-8 font-mono text-[11px] font-semibold tabular-nums text-[#57534E]">
+                      {Math.round((muted ? 0 : volume) * 100)}%
+                    </span>
                   </div>
                 </div>
 
@@ -1616,6 +1854,21 @@ export function WatchPartyRoom({
 
                   <button
                     type="button"
+                    onClick={() => setShowNormalMembersPanel((v) => !v)}
+                    aria-label="Toggle watching members panel"
+                    title="Watching Now"
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-lg border-2 px-2.5 text-xs font-bold transition-colors ${
+                      showNormalMembersPanel
+                        ? 'border-[#1C1917] bg-[#F4B83A] text-[#1C1917]'
+                        : 'border-[#1C1917]/25 bg-[#FAF6EE] text-[#1C1917] hover:border-[#1C1917] hover:bg-[#F3ECDE]'
+                    }`}
+                  >
+                    <Users className="h-3.5 w-3.5 text-[#E04332]" aria-hidden="true" />
+                    <span className="hidden sm:inline">Members</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={handleFullscreen}
                     aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
                     className="inline-flex h-9 w-9 items-center justify-center rounded-lg border-2 border-transparent text-[#1C1917] hover:border-[#1C1917] hover:bg-[#F3ECDE]"
@@ -1625,6 +1878,7 @@ export function WatchPartyRoom({
                 </div>
               </div>
             </div>
+            )}
           </div>
 
           {/* Movie Synopsis & Quick Reactions Bar */}
@@ -2022,6 +2276,19 @@ export function WatchPartyRoom({
           )}
         </aside>
       </div>
+
+      {/* Normal Watch Party Members Side Panel */}
+      {!immersiveMode && (
+        <MembersSidePanel
+          open={showNormalMembersPanel}
+          onClose={() => setShowNormalMembersPanel(false)}
+          participants={participants}
+          hostUserId={room.hostUserId}
+          currentUserId={currentUser.id}
+          isPlaying={playback.isPlaying}
+          variant="light"
+        />
+      )}
 
       {/* Host Transfer Before Leaving Dialog */}
       {hostLeaveModal}

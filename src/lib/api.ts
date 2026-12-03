@@ -125,10 +125,10 @@ export const api = {
     return apiFetch<{ user: UserProfile }>('/api/auth/me');
   },
 
-  updateProfile(displayName: string) {
+  updateProfile(displayName: string, customMusicPreference?: string | null) {
     return apiFetch<{ user: UserProfile }>('/api/auth/profile', {
       method: 'PATCH',
-      body: JSON.stringify({ displayName }),
+      body: JSON.stringify({ displayName, customMusicPreference }),
     });
   },
 
@@ -457,7 +457,7 @@ export const api = {
     );
   },
 
-  leaveRoom(code: string) {
+  leaveRoom(code: string, mode: 'deterministic' | 'random' = 'deterministic') {
     return apiFetch<{
       ok: boolean;
       sessionPreserved: boolean;
@@ -466,6 +466,7 @@ export const api = {
       transferredHostName: string | null;
     }>(`/api/rooms/${encodeURIComponent(code)}/leave`, {
       method: 'POST',
+      body: JSON.stringify({ mode }),
     });
   },
 

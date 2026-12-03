@@ -19,6 +19,7 @@ import {
 import {
   isMovieCompleted,
   selectDeterministicReplacementHost,
+  selectRandomEligibleReplacementHost,
 } from '../lib/sessionLifecycle.ts';
 import { computeExpectedPosition } from '../lib/syncEngine.ts';
 import type {
@@ -1490,7 +1491,8 @@ class InMemoryFallbackStore {
     onlineUserIds: Set<number>,
     livePositionSec: number,
     wasPlaying: boolean,
-    reason: 'host_left' | 'host_disconnected' = 'host_left'
+    reason: 'host_left' | 'host_disconnected' = 'host_left',
+    selectionMode: 'deterministic' | 'random' = 'deterministic'
   ): {
     left: boolean;
     wasHost: boolean;
@@ -1541,9 +1543,13 @@ class InMemoryFallbackStore {
 
     // Prefer actively online WebSocket participants first; fallback to any joined participant
     const strictlyOnline = candidates.map((c) => ({ ...c, online: onlineUserIds.has(c.userId) }));
+    const pickHost =
+      selectionMode === 'random'
+        ? selectRandomEligibleReplacementHost
+        : selectDeterministicReplacementHost;
     const replacement =
-      selectDeterministicReplacementHost(strictlyOnline, userId) ??
-      selectDeterministicReplacementHost(candidates, userId);
+      pickHost(strictlyOnline, userId) ??
+      pickHost(candidates, userId);
 
     if (!replacement) {
       // Single host left with no remaining participants: cleanly end the room so it does not stay stuck open.

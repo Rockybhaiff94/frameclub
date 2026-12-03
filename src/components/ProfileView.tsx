@@ -33,6 +33,11 @@ export function ProfileView({
   onNotify,
 }: ProfileViewProps) {
   const [displayName, setDisplayName] = useState(currentUser.displayName);
+  const [customMusicPref, setCustomMusicPref] = useState(
+    () =>
+      currentUser.customMusicPreference ??
+      (typeof window !== 'undefined' ? window.localStorage.getItem('fc_custom_music_pref') ?? '' : '')
+  );
   const [saving, setSaving] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [sendingDm, setSendingDm] = useState(false);
@@ -74,9 +79,17 @@ export function ProfileView({
     }
     setSaving(true);
     try {
-      const res = await api.updateProfile(trimmed);
-      onProfileUpdated(res.user);
-      onNotify('Display name updated.');
+      const trimmedMusic = customMusicPref.trim();
+      if (typeof window !== 'undefined') {
+        if (trimmedMusic) {
+          window.localStorage.setItem('fc_custom_music_pref', trimmedMusic);
+        } else {
+          window.localStorage.removeItem('fc_custom_music_pref');
+        }
+      }
+      const res = await api.updateProfile(trimmed, trimmedMusic || null);
+      onProfileUpdated({ ...res.user, customMusicPreference: trimmedMusic || null });
+      onNotify('Profile preferences updated.');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to update display name.');
     } finally {
@@ -159,8 +172,8 @@ export function ProfileView({
           </div>
         </div>
 
-        <form onSubmit={handleSaveName} className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end">
-          <div className="flex-1">
+        <form onSubmit={handleSaveName} className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-end">
+          <div className="sm:col-span-5">
             <label htmlFor="profile-display-name" className="block text-xs font-bold text-[#1C1917]">
               Display Name in Watch Rooms &amp; Chat
             </label>
@@ -174,14 +187,30 @@ export function ProfileView({
               className="paper-input mt-1.5 w-full rounded-xl px-3 py-2 text-sm"
             />
           </div>
-          <button
-            type="submit"
-            disabled={saving}
-            className="paper-btn-primary inline-flex h-10 items-center justify-center gap-1.5 rounded-xl px-5 text-xs font-bold disabled:opacity-50 whitespace-nowrap"
-          >
-            <Check className="h-4 w-4" aria-hidden="true" />
-            <span>{saving ? 'Saving...' : 'Save Name'}</span>
-          </button>
+          <div className="sm:col-span-5">
+            <label htmlFor="profile-music-pref" className="block text-xs font-bold text-[#1C1917]">
+              Ambient Music Preference (Optional, never plays over movies)
+            </label>
+            <input
+              id="profile-music-pref"
+              type="text"
+              maxLength={120}
+              placeholder="e.g. Lo-Fi Cinema, Synthwave, Off"
+              value={customMusicPref}
+              onChange={(e) => setCustomMusicPref(e.target.value)}
+              className="paper-input mt-1.5 w-full rounded-xl px-3 py-2 text-sm"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <button
+              type="submit"
+              disabled={saving}
+              className="paper-btn-primary inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-bold disabled:opacity-50 whitespace-nowrap"
+            >
+              <Check className="h-4 w-4" aria-hidden="true" />
+              <span>{saving ? 'Saving...' : 'Save'}</span>
+            </button>
+          </div>
         </form>
       </section>
 
