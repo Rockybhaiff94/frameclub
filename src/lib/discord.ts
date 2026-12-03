@@ -84,12 +84,32 @@ export function buildDiscordAvatarUrl(userId: string, avatarHash?: string | null
   return `https://cdn.discordapp.com/avatars/${userId}/${avatarHash}.png?size=128`;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function resolveDiscordClientId(hostnameClientId: string | null): Promise<string | undefined> {
   const buildClientId = (import.meta.env.VITE_DISCORD_CLIENT_ID as string | undefined)?.trim();
   if (buildClientId) return buildClientId;
 
   try {
-    const resp = await fetch(resolveProxiedPath('/api/discord/config'));
+    const resp = await withTimeout(
+      fetch(resolveProxiedPath('/api/discord/config')),
+      6000,
+      'Discord config request timed out.'
+    );
     if (resp.ok) {
       const data = (await resp.json()) as { clientId?: string | null };
       if (typeof data.clientId === 'string' && data.clientId.trim()) {
@@ -152,36 +172,36 @@ export async function initializeDiscordActivity(handlers: {
   }
 
   try {
-    const discordSdk = new DiscordSDK(clientId);
+    const discordSdk = new DiscordSDK(clientId, { disableConsoleLogOverride: true });
     activeSdk = discordSdk;
-    await discordSdk.ready();
-
-    // Interactive PiP is supported on Discord Desktop; mobile requires explicit fallback.
-    const interactivePipSupported = env.platform !== 'mobile';
-    let interactivePipEnabled = false;
-    if (interactivePipSupported) {
-      try {
-        await discordSdk.commands.setConfig({ use_interactive_pip: true });
-        interactivePipEnabled = true;
-      } catch (pipErr) {
-        console.warn('Interactive PiP setConfig unsupported in this client:', pipErr);
-      }
-    }
+    await withTimeout(
+      discordSdk.ready(),
+      8000,
+      'Discord Activity handshake timed out. Verify your URL Mapping in Discord Developer Portal.'
+    );
 
     // Authorize through Discord Embedded App SDK -> exchange code securely on server
-    const { code } = await discordSdk.commands.authorize({
-      client_id: clientId,
-      response_type: 'code',
-      state: '',
-      prompt: 'none',
-      scope: ['identify'],
-    });
+    const { code } = await withTimeout(
+      discordSdk.commands.authorize({
+        client_id: clientId,
+        response_type: 'code',
+        state: '',
+        prompt: 'none',
+        scope: ['identify'],
+      }),
+      25000,
+      'Discord authorization timed out.'
+    );
 
-    const tokenRes = await fetch(resolveProxiedPath('/api/discord/token'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code }),
-    });
+    const tokenRes = await withTimeout(
+      fetch(resolveProxiedPath('/api/discord/token'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      }),
+      15000,
+      'Discord token exchange timed out.'
+    );
 
     if (!tokenRes.ok) {
       const errData = (await tokenRes.json().catch(() => ({}))) as { error?: string };
@@ -195,9 +215,29 @@ export async function initializeDiscordActivity(handlers: {
       sessionToken?: string;
     };
 
-    const authResult = await discordSdk.commands.authenticate({
-      access_token: tokenData.access_token,
-    });
+    const authResult = await withTimeout(
+      discordSdk.commands.authenticate({
+        access_token: tokenData.access_token,
+      }),
+      10000,
+      'Discord SDK authenticate timed out.'
+    );
+
+    // Interactive PiP is supported on Discord Desktop; configure after auth with a short timeout
+    const interactivePipSupported = env.platform !== 'mobile';
+    let interactivePipEnabled = false;
+    if (interactivePipSupported) {
+      try {
+        await withTimeout(
+          discordSdk.commands.setConfig({ use_interactive_pip: true }),
+          3000,
+          'setConfig timed out'
+        );
+        interactivePipEnabled = true;
+      } catch (pipErr) {
+        console.warn('Interactive PiP setConfig unsupported in this client:', pipErr);
+      }
+    }
 
     const user = authResult.user
       ? {
@@ -210,7 +250,11 @@ export async function initializeDiscordActivity(handlers: {
 
     let initialParticipants: DiscordParticipant[] = [];
     try {
-      const pRes = await discordSdk.commands.getInstanceConnectedParticipants();
+      const pRes = await withTimeout(
+        discordSdk.commands.getInstanceConnectedParticipants(),
+        3000,
+        'Participants fetch timed out'
+      );
       initialParticipants = (pRes.participants ?? []).map((p) => ({
         id: p.id,
         username: p.username,
@@ -221,8 +265,8 @@ export async function initializeDiscordActivity(handlers: {
       // Optional depending on client version
     }
 
-    try {
-      await discordSdk.subscribe(Events.ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE, (payload) => {
+    void discordSdk
+      .subscribe(Events.ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE, (payload) => {
         const list = (payload.participants ?? []).map((p) => ({
           id: p.id,
           username: p.username,
@@ -230,21 +274,17 @@ export async function initializeDiscordActivity(handlers: {
           avatar: p.avatar,
         }));
         handlers.onParticipantsUpdate?.(list);
-      });
-    } catch {
-      // Subscription unavailable on older clients
-    }
+      })
+      .catch(() => {});
 
-    try {
-      await discordSdk.subscribe(Events.ACTIVITY_LAYOUT_MODE_UPDATE, (payload) => {
+    void discordSdk
+      .subscribe(Events.ACTIVITY_LAYOUT_MODE_UPDATE, (payload) => {
         // Discord LayoutModeType: 0 = FOCUSED, 1 = PIP, 2 = GRID
         const mode: DiscordLayoutMode =
           payload.layout_mode === 1 ? 'pip' : payload.layout_mode === 2 ? 'grid' : 'focused';
         handlers.onLayoutModeUpdate?.(mode);
-      });
-    } catch {
-      // Layout mode event optional
-    }
+      })
+      .catch(() => {});
 
     return {
       sessionToken: tokenData.sessionToken,

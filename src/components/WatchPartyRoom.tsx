@@ -743,6 +743,8 @@ export function WatchPartyRoom({
                 syncVideoElement(playbackRef.current, true);
               }}
               onCanPlay={() => setBuffering(false)}
+              onLoadedData={() => setBuffering(false)}
+              onPlaying={() => setBuffering(false)}
               onWaiting={() => setBuffering(true)}
               className="h-full w-full object-contain"
             />
@@ -895,6 +897,8 @@ export function WatchPartyRoom({
                   syncVideoElement(playbackRef.current, true);
                 }}
                 onCanPlay={() => setBuffering(false)}
+                onLoadedData={() => setBuffering(false)}
+                onPlaying={() => setBuffering(false)}
                 onTimeUpdate={(e) => {
                   setDisplayTime(e.currentTarget.currentTime);
                 }}

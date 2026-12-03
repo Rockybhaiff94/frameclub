@@ -62,10 +62,23 @@ async function apiFetch<T>(
     headers.set('x-drive-access-token', driveAccessToken);
   }
 
-  const resp = await fetch(resolveProxiedPath(path), {
-    ...options,
-    headers,
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20_000);
+  let resp: Response;
+  try {
+    resp = await fetch(resolveProxiedPath(path), {
+      ...options,
+      headers,
+      signal: options.signal ?? controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new ApiError('Server request timed out. Please retry.', 504);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
 
   const text = await resp.text();
   let json: Record<string, unknown> = {};
