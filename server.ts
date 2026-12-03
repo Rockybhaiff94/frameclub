@@ -1895,7 +1895,9 @@ export async function createApp() {
           isSourceAvailable: !m.revokedAt,
         });
         if (!access.allowed) {
-          res.status(403).json({ error: access.reason ?? 'Access denied.' });
+          res.status(403).json({
+            error: 'reason' in access ? access.reason : 'Access denied.',
+          });
           return;
         }
         const details = fallbackStore.getMovieDetails(movieId, userId, wsHub);
@@ -1922,7 +1924,9 @@ export async function createApp() {
           isSourceAvailable: !m.revokedAt,
         });
         if (!access.allowed) {
-          res.status(403).json({ error: access.reason ?? 'Access denied.' });
+          res.status(403).json({
+            error: 'reason' in access ? access.reason : 'Access denied.',
+          });
           return;
         }
 
@@ -3345,12 +3349,16 @@ export async function createApp() {
           });
 
           await wsHub.notifyJoinRequestPending(room.code);
-          res.status(202).json({ status: 'pending', message: decision.reason, roomCode: room.code });
+          res.status(202).json({
+            status: 'pending',
+            message: 'reason' in decision ? decision.reason : 'Join request pending host approval.',
+            roomCode: room.code,
+          });
           return;
         }
 
         res.status(403).json({
-          error: decision.reason,
+          error: 'reason' in decision ? decision.reason : 'Access denied.',
           requiresPassword: Boolean(room.passwordHash),
           visibility: room.visibility,
         });
