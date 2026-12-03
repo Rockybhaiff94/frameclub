@@ -36,6 +36,7 @@ import {
   evaluateRoomAccess,
   hashPassword,
   isSafeMediaUrl,
+  isValidReactionEmoji,
   SlidingWindowRateLimiter,
   verifyDriveSetupToken,
   verifyMovieToken,
@@ -4606,6 +4607,100 @@ export async function createApp() {
 
   // HTTP sync & multiplayer fallback routes (used automatically when WebSockets are unavailable, e.g. Vercel serverless)
   const recentHttpReactions = new Map<string, { id: string; emoji: string; authorName: string; ts: number }[]>();
+  const guildEmojiCache = new Map<
+    string,
+    { expiresAt: number; emojis: Array<{ id: string; name: string; animated: boolean; markup: string; url: string }> }
+  >();
+
+  // Fetch custom static & animated server emojis for the active Discord Activity guild
+  app.get('/api/discord/emojis', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const botToken = process.env.DISCORD_BOT_TOKEN?.trim() || '';
+      if (!botToken) {
+        res.json({ emojis: [], source: 'bot_unconfigured', guildId: null });
+        return;
+      }
+
+      let guildId =
+        typeof req.query.guildId === 'string' && /^[0-9]{15,22}$/.test(req.query.guildId.trim())
+          ? req.query.guildId.trim()
+          : '';
+      const roomCode =
+        typeof req.query.roomCode === 'string' ? req.query.roomCode.trim().toUpperCase() : '';
+
+      // If client didn't supply guildId, resolve guild_id from the room's Discord channel if available
+      if (!guildId && roomCode) {
+        const memRoom = fallbackStore.rooms.get(roomCode);
+        const channelId = memRoom?.discordChannelId;
+        if (channelId && /^[0-9]{15,22}$/.test(channelId)) {
+          const chResp = await fetch(`https://discord.com/api/v10/channels/${channelId}`, {
+            headers: { Authorization: `Bot ${botToken}` },
+          }).catch(() => null);
+          if (chResp?.ok) {
+            const chJson = (await chResp.json().catch(() => ({}))) as { guild_id?: string };
+            if (chJson.guild_id && /^[0-9]{15,22}$/.test(chJson.guild_id)) {
+              guildId = chJson.guild_id;
+            }
+          }
+        }
+      }
+
+      if (!guildId) {
+        res.json({ emojis: [], source: 'no_guild_context', guildId: null });
+        return;
+      }
+
+      const cached = guildEmojiCache.get(guildId);
+      if (cached && cached.expiresAt > Date.now()) {
+        res.json({ emojis: cached.emojis, source: 'discord_guild_cache', guildId });
+        return;
+      }
+
+      const emojiResp = await fetch(`https://discord.com/api/v10/guilds/${guildId}/emojis`, {
+        headers: { Authorization: `Bot ${botToken}` },
+      });
+
+      if (!emojiResp.ok) {
+        // Respect missing guild membership / permissions cleanly without failing UI
+        res.json({ emojis: [], source: `discord_http_${emojiResp.status}`, guildId });
+        return;
+      }
+
+      const rawList = (await emojiResp.json()) as Array<{
+        id?: string;
+        name?: string;
+        animated?: boolean;
+        available?: boolean;
+      }>;
+
+      const emojis = (Array.isArray(rawList) ? rawList : [])
+        .filter((e) => e.id && e.name && e.available !== false)
+        .map((e) => {
+          const id = String(e.id);
+          const name = String(e.name);
+          const animated = Boolean(e.animated);
+          const ext = animated ? 'gif' : 'png';
+          const cdnUrl = `https://cdn.discordapp.com/emojis/${id}.${ext}?size=96&quality=lossless`;
+          return {
+            id,
+            name,
+            animated,
+            markup: animated ? `<a:${name}:${id}>` : `<:${name}:${id}>`,
+            url: `/api/media/image?url=${encodeURIComponent(cdnUrl)}`,
+          };
+        });
+
+      guildEmojiCache.set(guildId, {
+        emojis,
+        expiresAt: Date.now() + 5 * 60 * 1000,
+      });
+
+      res.json({ emojis, source: 'discord_guild', guildId });
+    } catch (error) {
+      console.error('GET /api/discord/emojis failed:', error);
+      res.json({ emojis: [], source: 'error', guildId: null });
+    }
+  });
 
   app.get('/api/rooms/:code/sync', requireAuth, async (req: AuthedRequest, res) => {
     try {
@@ -4864,9 +4959,8 @@ export async function createApp() {
     try {
       const code = String(req.params.code).trim().toUpperCase();
       const user = req.authUser!;
-      const allowed = ['🔥', '👏', '😂', '😮', '❤️', '🍿'];
-      const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji : '';
-      if (!allowed.includes(emoji)) {
+      const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji.trim() : '';
+      if (!isValidReactionEmoji(emoji)) {
         res.status(400).json({ error: 'Unsupported reaction emoji.' });
         return;
       }

@@ -16,7 +16,7 @@ import {
   type AuthoritativePlaybackState,
 } from '../lib/syncEngine.ts';
 import { selectDeterministicReplacementHost } from '../lib/sessionLifecycle.ts';
-import { SlidingWindowRateLimiter } from '../lib/security.ts';
+import { isValidReactionEmoji, SlidingWindowRateLimiter } from '../lib/security.ts';
 import { resolveBearerUser } from './auth.ts';
 import {
   fallbackStore,
@@ -937,9 +937,8 @@ export class WatchPartyWsHub {
 
     if (!this.chatLimiter.allow(`react:${client.userId}`)) return;
 
-    const allowed = ['🔥', '👏', '😂', '😮', '❤️', '🍿'];
-    const emoji = typeof msg.emoji === 'string' ? msg.emoji : '';
-    if (!allowed.includes(emoji)) return;
+    const emoji = typeof msg.emoji === 'string' ? msg.emoji.trim() : '';
+    if (!isValidReactionEmoji(emoji)) return;
 
     this.broadcastToRoom(roomCode, {
       type: 'chat:reaction',

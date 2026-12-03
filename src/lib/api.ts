@@ -1,5 +1,6 @@
 import type {
   ChatMessageItem,
+  DiscordCustomEmoji,
   DriveVideoItem,
   GoogleDriveAccountSummary,
   MovieCommentItem,
@@ -561,6 +562,16 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ emoji }),
       }
+    );
+  },
+
+  listDiscordEmojis(params: { guildId?: string | null; roomCode?: string | null }) {
+    const qs = new URLSearchParams();
+    if (params.guildId) qs.set('guildId', params.guildId);
+    if (params.roomCode) qs.set('roomCode', params.roomCode);
+    const query = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch<{ emojis: DiscordCustomEmoji[]; source: string; guildId: string | null }>(
+      `/api/discord/emojis${query}`
     );
   },
 };

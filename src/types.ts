@@ -188,4 +188,12 @@ export interface WatchRoomDetail extends WatchRoomSummary {
   myStatus: 'joined' | 'pending';
 }
 
+export interface DiscordCustomEmoji {
+  id: string;
+  name: string;
+  animated: boolean;
+  markup: string;
+  url: string;
+}
+
 export type NavSection = 'home' | 'discover' | 'live' | 'library' | 'watchlist' | 'profile';

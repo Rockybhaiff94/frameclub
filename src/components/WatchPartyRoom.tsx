@@ -29,12 +29,23 @@ import {
 } from 'lucide-react';
 import type {
   ChatMessageItem,
+  DiscordCustomEmoji,
   PlaybackSnapshot,
   RoomParticipantInfo,
   UserProfile,
   WatchRoomDetail,
 } from '../types';
 import { api, ApiError, getAuthToken } from '../lib/api';
+import {
+  loadUserEmojiPrefs,
+  recordEmojiUsage,
+  removeEmojiShortcut,
+  saveUserEmojiPrefs,
+  toggleFavoriteEmoji,
+  type UserEmojiPrefs,
+} from '../lib/emojiPrefs';
+import { EmojiGlyph, RichEmojiText } from './RichEmojiText';
+import { ImmersiveWatchPlayer } from './ImmersiveWatchPlayer';
 import {
   openDiscordInviteDialog,
   resolveProxiedPath,
@@ -105,8 +116,18 @@ export function WatchPartyRoom({
   const [buffering, setBuffering] = useState<boolean>(true);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [immersiveMode, setImmersiveMode] = useState<boolean>(() => Boolean(discord.inDiscord));
   const [pipPreviewMode, setPipPreviewMode] = useState<boolean>(false);
   const [driftLabel, setDriftLabel] = useState<string>('Synced');
+
+  // Discord server emojis & personalized user emoji shortcuts
+  const [serverEmojis, setServerEmojis] = useState<DiscordCustomEmoji[]>([]);
+  const [loadingServerEmojis, setLoadingServerEmojis] = useState<boolean>(false);
+  const [emojiPrefs, setEmojiPrefs] = useState<UserEmojiPrefs>(() =>
+    loadUserEmojiPrefs(currentUser.uid)
+  );
+  const [chatSending, setChatSending] = useState<boolean>(false);
+  const [chatError, setChatError] = useState<string | null>(null);
 
   // Language, audio track & subtitle selector state
   const [showLanguageMenu, setShowLanguageMenu] = useState<boolean>(false);
@@ -478,12 +499,41 @@ export function WatchPartyRoom({
   }, [messages.length]);
 
   useEffect(() => {
+    setEmojiPrefs(loadUserEmojiPrefs(currentUser.uid));
+  }, [currentUser.uid]);
+
+  useEffect(() => {
+    let active = true;
+    setLoadingServerEmojis(true);
+    void api
+      .listDiscordEmojis({ guildId: discord.guildId, roomCode: room.code })
+      .then((res) => {
+        if (active && Array.isArray(res.emojis)) {
+          setServerEmojis(res.emojis);
+        }
+      })
+      .catch(() => {
+        if (active) setServerEmojis([]);
+      })
+      .finally(() => {
+        if (active) setLoadingServerEmojis(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [discord.guildId, room.code]);
+
+  useEffect(() => {
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const nativeFs = Boolean(document.fullscreenElement);
+      setIsFullscreen(nativeFs);
+      if (!nativeFs && !discord.inDiscord) {
+        setImmersiveMode(false);
+      }
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
+  }, [discord.inDiscord]);
 
   const sendPlaybackCommand = (
     action: 'play' | 'pause' | 'seek' | 'rate',
@@ -560,43 +610,76 @@ export function WatchPartyRoom({
   };
 
   const handleFullscreen = async () => {
-    const container = playerContainerRef.current;
-    if (!container) return;
-    try {
+    if (immersiveMode || document.fullscreenElement) {
       if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else {
-        await container.requestFullscreen();
+        await document.exitFullscreen().catch(() => {});
       }
-    } catch {
-      onNotify('Fullscreen is restricted in this embedded frame.');
+      setIsFullscreen(false);
+      setImmersiveMode(false);
+      return;
+    }
+
+    setImmersiveMode(true);
+    const targetEl = playerContainerRef.current ?? document.documentElement;
+    if (typeof document !== 'undefined' && document.fullscreenEnabled && targetEl?.requestFullscreen) {
+      try {
+        await targetEl.requestFullscreen();
+        setIsFullscreen(true);
+      } catch {
+        // Embedded Discord iframe restricts native fullscreen — viewport-immersive mode remains active seamlessly
+      }
     }
   };
 
-  const handleSendChat = (e: FormEvent) => {
-    e.preventDefault();
-    const content = chatInput.trim();
+  const sendChatText = async (rawContent: string) => {
+    const content = rawContent.trim();
     if (!content) return;
+    setChatError(null);
+
+    const emojiMatches = content.match(/<a?:[a-zA-Z0-9_]{1,64}:[0-9]{15,22}>|\p{Extended_Pictographic}/gu);
+    if (emojiMatches) {
+      setEmojiPrefs((prev) => {
+        let next = prev;
+        for (const em of emojiMatches) next = recordEmojiUsage(next, em);
+        saveUserEmojiPrefs(currentUser.uid, next);
+        return next;
+      });
+    }
+
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'chat:send', content }));
       setChatInput('');
       return;
     }
+
+    setChatSending(true);
     setChatInput('');
-    void api
-      .sendRoomChat(room.code, content)
-      .then((res) => {
-        setMessages((prev) =>
-          prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]
-        );
-      })
-      .catch((err) => {
-        onNotify(err instanceof Error ? err.message : 'Unable to send chat message.');
-      });
+    try {
+      const res = await api.sendRoomChat(room.code, content);
+      setMessages((prev) =>
+        prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to send chat message.';
+      setChatError(msg);
+      onNotify(msg);
+    } finally {
+      setChatSending(false);
+    }
+  };
+
+  const handleSendChat = (e: FormEvent) => {
+    e.preventDefault();
+    void sendChatText(chatInput);
   };
 
   const handleReaction = (emoji: string) => {
+    setEmojiPrefs((prev) => {
+      const next = recordEmojiUsage(prev, emoji);
+      saveUserEmojiPrefs(currentUser.uid, next);
+      return next;
+    });
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'chat:reaction', emoji }));
@@ -618,6 +701,22 @@ export function WatchPartyRoom({
         }
       })
       .catch(() => {});
+  };
+
+  const handleToggleFavoriteEmoji = (emoji: string) => {
+    setEmojiPrefs((prev) => {
+      const next = toggleFavoriteEmoji(prev, emoji);
+      saveUserEmojiPrefs(currentUser.uid, next);
+      return next;
+    });
+  };
+
+  const handleRemoveReactionShortcut = (emoji: string) => {
+    setEmojiPrefs((prev) => {
+      const next = removeEmojiShortcut(prev, emoji);
+      saveUserEmojiPrefs(currentUser.uid, next);
+      return next;
+    });
   };
 
   const handleDeleteMessage = (messageId: number) => {
@@ -855,6 +954,118 @@ export function WatchPartyRoom({
   const pendingParticipants = participants.filter((p) => p.status === 'pending');
   const effectiveDuration = videoDuration || room.movie.durationSec || 48;
 
+  const sharedVideoNode = (
+    <video
+      ref={videoRef}
+      src={resolveProxiedPath(room.streamUrl)}
+      poster={resolveProxiedPath(room.movie.backdropUrl)}
+      playsInline
+      preload="auto"
+      muted={muted}
+      onLoadedMetadata={(e) => {
+        const v = e.currentTarget;
+        v.volume = volume;
+        if (Number.isFinite(v.duration) && v.duration > 0) {
+          setVideoDuration(v.duration);
+        }
+        inspectNativeAudioTracks(v);
+        setBuffering(false);
+        setVideoError(null);
+        syncVideoElement(playbackRef.current, true);
+      }}
+      onCanPlay={() => setBuffering(false)}
+      onLoadedData={() => setBuffering(false)}
+      onPlaying={() => setBuffering(false)}
+      onTimeUpdate={(e) => {
+        setDisplayTime(e.currentTarget.currentTime);
+      }}
+      onWaiting={() => setBuffering(true)}
+      onError={() => {
+        setBuffering(false);
+        setVideoError(
+          room.movie.sourceType === 'drive'
+            ? 'Unable to stream this Google Drive file. Verify the publisher still has Google Drive connected.'
+            : 'Video stream encountered an error. Click Resync to retry.'
+        );
+      }}
+      className="h-full w-full object-contain"
+    >
+      {customSubtitles.map((sub) => (
+        <track
+          key={sub.id}
+          kind="subtitles"
+          label={sub.label}
+          src={sub.src}
+          default={sub.active}
+        />
+      ))}
+    </video>
+  );
+
+  const hostLeaveModal = showHostLeaveModal ? (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="host-leave-transfer-title"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-[#1C1917]/70 p-4 backdrop-blur-xs"
+    >
+      <div className="paper-panel w-full max-w-md rounded-2xl p-6 text-[#1C1917]">
+        <h2
+          id="host-leave-transfer-title"
+          className="font-display text-xl font-bold text-[#1C1917]"
+        >
+          Transfer Host Before Leaving?
+        </h2>
+        <p className="mt-2 text-xs leading-relaxed text-[#57534E]">
+          Other viewers are still watching. Choose who should take over host controls so
+          playback continues uninterrupted after you leave.
+        </p>
+
+        <div className="mt-4 space-y-2">
+          {participants
+            .filter((p) => p.status === 'joined' && p.userId !== currentUser.id)
+            .map((p) => (
+              <label
+                key={p.userId}
+                className={`flex cursor-pointer items-center justify-between rounded-xl border-2 px-3 py-2 text-xs font-bold ${
+                  selectedNextHostId === p.userId
+                    ? 'border-[#1C1917] bg-[#F4B83A]/40 text-[#1C1917]'
+                    : 'border-[#1C1917]/20 bg-[#FAF6EE] text-[#1C1917]'
+                }`}
+              >
+                <span>{p.displayName}</span>
+                <input
+                  type="radio"
+                  name="next-host"
+                  checked={selectedNextHostId === p.userId}
+                  onChange={() => setSelectedNextHostId(p.userId)}
+                  className="accent-[#E04332]"
+                />
+              </label>
+            ))}
+        </div>
+
+        <div className="mt-5 flex flex-wrap justify-end gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShowHostLeaveModal(false)}
+            className="paper-btn-secondary rounded-xl px-4 py-2 text-xs font-semibold"
+          >
+            Stay in Room
+          </button>
+          <button
+            type="button"
+            disabled={leavingRoom}
+            onClick={() => void confirmLeaveNow(selectedNextHostId || undefined)}
+            className="paper-btn-primary rounded-xl px-4 py-2 text-xs font-bold disabled:opacity-60"
+          >
+            {leavingRoom ? 'Transferring...' : 'Transfer Host & Leave'}
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   // Compact Interactive Picture-in-Picture layout (Discord Desktop `use_interactive_pip: true` or PiP preview)
   if (isCompactPip) {
     return (
@@ -923,6 +1134,78 @@ export function WatchPartyRoom({
           </div>
         </section>
       </div>
+    );
+  }
+
+  // Mode B: Dedicated Immersive Discord Activity View & Fullscreen Theater Mode
+  if (immersiveMode && !isCompactPip) {
+    return (
+      <>
+        <ImmersiveWatchPlayer
+          room={room}
+          currentUser={currentUser}
+          isHost={isHost}
+          isDiscordActivity={discord.inDiscord}
+          isFullscreenActive={immersiveMode}
+          playback={playback}
+          displayTime={displayTime}
+          videoDuration={effectiveDuration}
+          volume={volume}
+          muted={muted}
+          needsUnmutePrompt={needsUnmutePrompt}
+          buffering={buffering}
+          videoError={videoError}
+          participants={participants}
+          messages={messages}
+          reactions={reactions}
+          nativeAudioTracks={nativeAudioTracks}
+          selectedLanguage={selectedLanguage}
+          customSubtitles={customSubtitles}
+          serverEmojis={serverEmojis}
+          loadingServerEmojis={loadingServerEmojis}
+          emojiPrefs={emojiPrefs}
+          chatSending={chatSending}
+          chatError={chatError}
+          videoNode={sharedVideoNode}
+          onBack={() => {
+            if (discord.inDiscord) {
+              void handleLeaveRoomClick();
+            } else {
+              void handleFullscreen();
+            }
+          }}
+          onToggleFullscreen={() => void handleFullscreen()}
+          onResync={() => {
+            initialSyncedRef.current = false;
+            syncVideoElement(playbackRef.current, true);
+            onNotify('Resynchronized player to room timeline.');
+          }}
+          onRetryStream={() => {
+            const v = videoRef.current;
+            if (v) {
+              setVideoError(null);
+              setBuffering(true);
+              v.load();
+            }
+          }}
+          onPlayPause={handleTogglePlayPause}
+          onSeekRelative={handleSkip}
+          onSeekTo={handleSeek}
+          onSpeedChange={handleSpeedChange}
+          onVolumeChange={handleVolumeChange}
+          onToggleMute={handleToggleMute}
+          onSelectNativeAudioTrack={(idx, label) => handleSelectAudioTrack(label, idx)}
+          onSelectMovieAudioTrack={(label) => handleSelectAudioTrack(label)}
+          onToggleSubtitle={toggleSubtitleTrack}
+          onSubtitleUpload={(f) => void handleLoadSubtitleFile(f)}
+          onSendChat={sendChatText}
+          onDeleteMessage={handleDeleteMessage}
+          onSendReaction={handleReaction}
+          onToggleFavoriteEmoji={handleToggleFavoriteEmoji}
+          onRemoveReactionShortcut={handleRemoveReactionShortcut}
+        />
+        {hostLeaveModal}
+      </>
     );
   }
 
@@ -1014,51 +1297,7 @@ export function WatchPartyRoom({
             className="paper-panel relative overflow-hidden rounded-2xl bg-[#1C1917]"
           >
             <div className="relative aspect-video w-full bg-[#1C1917]">
-              <video
-                ref={videoRef}
-                src={resolveProxiedPath(room.streamUrl)}
-                poster={resolveProxiedPath(room.movie.backdropUrl)}
-                playsInline
-                preload="auto"
-                muted={muted}
-                onLoadedMetadata={(e) => {
-                  const v = e.currentTarget;
-                  v.volume = volume;
-                  if (Number.isFinite(v.duration) && v.duration > 0) {
-                    setVideoDuration(v.duration);
-                  }
-                  inspectNativeAudioTracks(v);
-                  setBuffering(false);
-                  setVideoError(null);
-                  syncVideoElement(playbackRef.current, true);
-                }}
-                onCanPlay={() => setBuffering(false)}
-                onLoadedData={() => setBuffering(false)}
-                onPlaying={() => setBuffering(false)}
-                onTimeUpdate={(e) => {
-                  setDisplayTime(e.currentTarget.currentTime);
-                }}
-                onWaiting={() => setBuffering(true)}
-                onError={() => {
-                  setBuffering(false);
-                  setVideoError(
-                    room.movie.sourceType === 'drive'
-                      ? 'Unable to stream this Google Drive file. Verify the publisher still has Google Drive connected.'
-                      : 'Video stream encountered an error. Click Resync to retry.'
-                  );
-                }}
-                className="h-full w-full object-contain"
-              >
-                {customSubtitles.map((sub) => (
-                  <track
-                    key={sub.id}
-                    kind="subtitles"
-                    label={sub.label}
-                    src={sub.src}
-                    default={sub.active}
-                  />
-                ))}
-              </video>
+              {sharedVideoNode}
 
               {/* Floating Emoji Reactions */}
               <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
@@ -1068,7 +1307,7 @@ export function WatchPartyRoom({
                     className="animate-reaction-float absolute bottom-16 flex flex-col items-center"
                     style={{ left: `${r.leftPct}%` }}
                   >
-                    <span className="text-2xl drop-shadow">{r.emoji}</span>
+                    <EmojiGlyph emoji={r.emoji} sizeClass="h-8 w-8 drop-shadow" textClass="text-2xl drop-shadow" />
                     <span className="mt-0.5 rounded bg-[#1C1917]/80 px-1.5 py-0.5 text-[10px] font-semibold text-[#FFFDF8]">
                       {r.authorName}
                     </span>
@@ -1529,7 +1768,7 @@ export function WatchPartyRoom({
                                   : 'text-[#1C1917]'
                             }`}
                           >
-                            {msg.content}
+                            <RichEmojiText text={msg.content} emojiSizeClass="h-5 w-5" />
                           </p>
                         </div>
                       </div>
@@ -1785,69 +2024,7 @@ export function WatchPartyRoom({
       </div>
 
       {/* Host Transfer Before Leaving Dialog */}
-      {showHostLeaveModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="host-leave-transfer-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/60 p-4 backdrop-blur-xs"
-        >
-          <div className="paper-panel w-full max-w-md rounded-2xl p-6">
-            <h2
-              id="host-leave-transfer-title"
-              className="font-display text-xl font-bold text-[#1C1917]"
-            >
-              Transfer Host Before Leaving?
-            </h2>
-            <p className="mt-2 text-xs leading-relaxed text-[#57534E]">
-              Other viewers are still watching. Choose who should take over host controls so
-              playback continues uninterrupted after you leave.
-            </p>
-
-            <div className="mt-4 space-y-2">
-              {participants
-                .filter((p) => p.status === 'joined' && p.userId !== currentUser.id)
-                .map((p) => (
-                  <label
-                    key={p.userId}
-                    className={`flex cursor-pointer items-center justify-between rounded-xl border-2 px-3 py-2 text-xs font-bold ${
-                      selectedNextHostId === p.userId
-                        ? 'border-[#1C1917] bg-[#F4B83A]/40 text-[#1C1917]'
-                        : 'border-[#1C1917]/20 bg-[#FAF6EE] text-[#1C1917]'
-                    }`}
-                  >
-                    <span>{p.displayName}</span>
-                    <input
-                      type="radio"
-                      name="next-host"
-                      checked={selectedNextHostId === p.userId}
-                      onChange={() => setSelectedNextHostId(p.userId)}
-                      className="accent-[#E04332]"
-                    />
-                  </label>
-                ))}
-            </div>
-
-            <div className="mt-5 flex flex-wrap justify-end gap-2.5">
-              <button
-                type="button"
-                onClick={() => setShowHostLeaveModal(false)}
-                className="paper-btn-secondary rounded-xl px-4 py-2 text-xs font-semibold"
-              >
-                Stay in Room
-              </button>
-              <button
-                type="button"
-                disabled={leavingRoom}
-                onClick={() => void confirmLeaveNow(selectedNextHostId || undefined)}
-                className="paper-btn-primary rounded-xl px-4 py-2 text-xs font-bold disabled:opacity-60"
-              >
-                {leavingRoom ? 'Transferring...' : 'Transfer Host & Leave'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {hostLeaveModal}
     </div>
   );
 }

@@ -12,6 +12,7 @@ import {
   evaluateRoomAccess,
   hashPassword,
   isSafeMediaUrl,
+  isValidReactionEmoji,
   SlidingWindowRateLimiter,
   verifyDiscordSignature,
   verifyDriveSetupToken,
@@ -35,6 +36,13 @@ import {
 import { CatalogFetchError, getPublishedMoviesForUser } from '../server/roomsService';
 import type { WatchPartyWsHub } from '../server/wsHub';
 import { detectAudioLanguagesFromTitle } from './sessionLifecycle';
+import {
+  buildPersonalizedReactionBar,
+  recordEmojiUsage,
+  removeEmojiShortcut,
+  toggleFavoriteEmoji,
+  type UserEmojiPrefs,
+} from './emojiPrefs';
 
 test('AES-256-GCM encrypts and decrypts OAuth tokens cleanly and rejects tampering', () => {
   const token = 'ya29.a0AfB_test_google_drive_access_token';
@@ -889,4 +897,41 @@ test('Supabase publish coalesces concurrent writes and query failure throws Cata
     if (prevKey === undefined) delete process.env.SUPABASE_SECRET_KEY;
     else process.env.SUPABASE_SECRET_KEY = prevKey;
   }
+});
+
+test('isValidReactionEmoji supports standard Unicode and Discord static/animated custom emojis while rejecting XSS', () => {
+  assert.equal(isValidReactionEmoji('🔥'), true);
+  assert.equal(isValidReactionEmoji('🥳'), true);
+  assert.equal(isValidReactionEmoji('<:party_pop:123456789012345678>'), true);
+  assert.equal(isValidReactionEmoji('<a:hyper_dance:123456789012345678>'), true);
+
+  assert.equal(isValidReactionEmoji(''), false);
+  assert.equal(isValidReactionEmoji('<script>alert(1)</script>'), false);
+  assert.equal(isValidReactionEmoji('plain text'), false);
+});
+
+test('Personalized emoji prefs prioritize favorites and most-used emojis and allow shortcut removal', () => {
+  let prefs: UserEmojiPrefs = { usageCounts: {}, favorites: [], hiddenShortcuts: [] };
+  const customAnim = '<a:cinema_hype:123456789012345678>';
+
+  prefs = recordEmojiUsage(prefs, '🥳');
+  prefs = recordEmojiUsage(prefs, '🥳');
+  prefs = recordEmojiUsage(prefs, customAnim);
+  prefs = toggleFavoriteEmoji(prefs, customAnim);
+  prefs = removeEmojiShortcut(prefs, '🍿');
+
+  const bar = buildPersonalizedReactionBar(prefs, [
+    {
+      id: '123456789012345678',
+      name: 'cinema_hype',
+      animated: true,
+      markup: customAnim,
+      url: '/api/media/image?url=https%3A%2F%2Fcdn.discordapp.com%2Femojis%2F123456789012345678.gif',
+    },
+  ]);
+
+  assert.equal(bar[0].emoji, customAnim);
+  assert.equal(bar[0].isFavorite, true);
+  assert.equal(bar[1].emoji, '🥳');
+  assert.equal(bar.some((b) => b.emoji === '🍿'), false);
 });

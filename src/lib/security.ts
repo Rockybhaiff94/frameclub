@@ -522,3 +522,17 @@ export function verifyDiscordSignature(
     return false;
   }
 }
+
+const DISCORD_CUSTOM_EMOJI_RE = /^<a?:[a-zA-Z0-9_]{1,64}:[0-9]{15,22}>$/;
+
+/**
+ * Validates live reaction payloads: supports standard Unicode emoji clusters
+ * and Discord custom static/animated emoji markup (`<:name:id>` / `<a:name:id>`).
+ */
+export function isValidReactionEmoji(raw: string): boolean {
+  const emoji = raw.trim();
+  if (!emoji || emoji.length > 96) return false;
+  if (DISCORD_CUSTOM_EMOJI_RE.test(emoji)) return true;
+  if (emoji.includes('<') || emoji.includes('>') || emoji.length > 24) return false;
+  return /\p{Extended_Pictographic}|\p{Emoji_Presentation}/u.test(emoji);
+}
