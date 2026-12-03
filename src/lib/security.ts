@@ -296,3 +296,79 @@ export class SlidingWindowRateLimiter {
     return true;
   }
 }
+
+export interface DriveSetupTokenPayload {
+  uid: string;
+  userId?: number;
+  discordUserId?: string | null;
+  displayName?: string;
+  exp: number;
+}
+
+export function createDriveSetupToken(
+  payload: Omit<DriveSetupTokenPayload, 'exp'>,
+  ttlSeconds = 60 * 30
+): string {
+  const full: DriveSetupTokenPayload = {
+    ...payload,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(full)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`drive_setup.${encoded}`)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyDriveSetupToken(
+  token: string,
+  nowSec = Math.floor(Date.now() / 1000)
+): DriveSetupTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`drive_setup.${encoded}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as DriveSetupTokenPayload;
+    if (!parsed.uid || typeof parsed.exp !== 'number' || parsed.exp < nowSec) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies Discord's Ed25519 X-Signature-Ed25519 header over `timestamp + rawBody`.
+ */
+export function verifyDiscordSignature(
+  rawBody: Buffer,
+  signatureHex: string,
+  timestamp: string,
+  publicKeyHex: string
+): boolean {
+  if (!signatureHex || !timestamp || !publicKeyHex) return false;
+  try {
+    const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+    const pubKeyBytes = Buffer.from(publicKeyHex.trim(), 'hex');
+    if (pubKeyBytes.length !== 32) return false;
+    const keyObject = crypto.createPublicKey({
+      key: Buffer.concat([spkiPrefix, pubKeyBytes]),
+      format: 'der',
+      type: 'spki',
+    });
+    const message = Buffer.concat([Buffer.from(timestamp, 'utf8'), rawBody]);
+    const signature = Buffer.from(signatureHex.trim(), 'hex');
+    return crypto.verify(null, message, keyObject, signature);
+  } catch {
+    return false;
+  }
+}

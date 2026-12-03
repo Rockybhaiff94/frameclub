@@ -41,6 +41,7 @@ interface MemGoogleAccount {
   label: string;
   scope: string;
   encryptedAccessToken: string | null;
+  encryptedRefreshToken?: string | null;
   tokenExpiresAt: Date | null;
   driveConnected: boolean;
   status: 'connected' | 'expired' | 'disconnected';
@@ -55,6 +56,7 @@ interface MemDiscordAccount {
   avatarHash: string | null;
   encryptedAccessToken: string | null;
   tokenExpiresAt: Date | null;
+  dmAuthorized?: boolean;
   updatedAt: Date;
 }
 
@@ -449,14 +451,26 @@ class InMemoryFallbackStore {
     email: string,
     googleSub: string,
     encryptedAccessToken: string,
-    label?: string
+    label?: string,
+    options?: {
+      encryptedRefreshToken?: string | null;
+      expiresInSec?: number;
+      scope?: string;
+    }
   ): MemGoogleAccount {
     const list = this.googleAccounts.get(userId) ?? [];
     const existing = list.find((a) => a.email.toLowerCase() === email.toLowerCase());
+    const expiresAt = new Date(Date.now() + (options?.expiresInSec ?? 55 * 60) * 1000);
     if (existing) {
       existing.googleSub = googleSub;
       existing.encryptedAccessToken = encryptedAccessToken;
-      existing.tokenExpiresAt = new Date(Date.now() + 55 * 60_000);
+      if (options?.encryptedRefreshToken) {
+        existing.encryptedRefreshToken = options.encryptedRefreshToken;
+      }
+      if (options?.scope) {
+        existing.scope = options.scope;
+      }
+      existing.tokenExpiresAt = expiresAt;
       existing.driveConnected = true;
       existing.status = 'connected';
       if (label) existing.label = label;
@@ -469,9 +483,10 @@ class InMemoryFallbackStore {
       googleSub,
       email,
       label: label || (list.length === 0 ? 'Primary Drive' : `Drive #${list.length + 1}`),
-      scope: 'https://www.googleapis.com/auth/drive.readonly',
+      scope: options?.scope || 'https://www.googleapis.com/auth/drive.readonly',
       encryptedAccessToken,
-      tokenExpiresAt: new Date(Date.now() + 55 * 60_000),
+      encryptedRefreshToken: options?.encryptedRefreshToken ?? null,
+      tokenExpiresAt: expiresAt,
       driveConnected: true,
       status: 'connected',
       updatedAt: new Date(),
@@ -502,6 +517,7 @@ class InMemoryFallbackStore {
       acc.driveConnected = false;
       acc.status = 'disconnected';
       acc.encryptedAccessToken = null;
+      acc.encryptedRefreshToken = null;
       acc.updatedAt = new Date();
 
       for (const movie of this.movies.values()) {
@@ -522,9 +538,11 @@ class InMemoryFallbackStore {
     username: string;
     globalName: string | null;
     avatarHash: string | null;
-    encryptedAccessToken: string;
+    encryptedAccessToken: string | null;
     expiresInSec: number;
+    dmAuthorized?: boolean;
   }) {
+    const prev = this.discordAccounts.get(input.userId);
     this.discordAccounts.set(input.userId, {
       userId: input.userId,
       discordUserId: input.discordUserId,
@@ -533,8 +551,17 @@ class InMemoryFallbackStore {
       avatarHash: input.avatarHash,
       encryptedAccessToken: input.encryptedAccessToken,
       tokenExpiresAt: new Date(Date.now() + input.expiresInSec * 1000),
+      dmAuthorized: input.dmAuthorized ?? prev?.dmAuthorized ?? false,
       updatedAt: new Date(),
     });
+  }
+
+  public setDiscordDmAuthorized(userId: number, authorized: boolean) {
+    const acc = this.discordAccounts.get(userId);
+    if (acc) {
+      acc.dmAuthorized = authorized;
+      acc.updatedAt = new Date();
+    }
   }
 
   public buildUserProfile(
@@ -563,6 +590,8 @@ class InMemoryFallbackStore {
       driveAccounts: accounts,
       discordConnected: Boolean(dAcc),
       discordUsername: dAcc?.globalName ?? dAcc?.username ?? null,
+      discordUserId: dAcc?.discordUserId ?? null,
+      dmAuthorized: Boolean(dAcc?.dmAuthorized),
     };
   }
 

@@ -26,7 +26,7 @@ import {
 } from './lib/firebase';
 import { CreateRoomModal } from './components/CreateRoomModal';
 import { DiscoverView } from './components/DiscoverView';
-import { DriveLibraryView } from './components/DriveLibraryView';
+import { DriveLibraryView, type DriveDmRequestResult } from './components/DriveLibraryView';
 import { HomeView } from './components/HomeView';
 import { LiveRoomsView } from './components/LiveRoomsView';
 import { ProfileView } from './components/ProfileView';
@@ -294,7 +294,54 @@ export default function App() {
     }
   }, [notify]);
 
+  const handleRequestDriveSetupDm = async (): Promise<DriveDmRequestResult> => {
+    try {
+      const res = await api.requestDriveSetupDm();
+      if (res.sent) {
+        notify('Google Drive setup link sent to your Discord DMs.');
+      } else {
+        notify(res.error || 'Discord Bot DM authorization required.');
+      }
+      return res;
+    } catch (err) {
+      const maybeData =
+        err && typeof err === 'object' && 'data' in err
+          ? (err as { data?: Record<string, unknown> }).data
+          : undefined;
+      const fallbackResult: DriveDmRequestResult = {
+        sent: false,
+        dmAuthorized: false,
+        setupUrl:
+          typeof maybeData?.setupUrl === 'string'
+            ? maybeData.setupUrl
+            : `${window.location.origin}/drive-setup`,
+        authorizeBotUrl:
+          typeof maybeData?.authorizeBotUrl === 'string' ? maybeData.authorizeBotUrl : null,
+        error: err instanceof Error ? err.message : 'Unable to reach Discord Bot DM service.',
+      };
+      notify(fallbackResult.error || 'Authorize Discord first to receive Bot DMs.');
+      return fallbackResult;
+    }
+  };
+
   const handleConnectGoogleDrive = async () => {
+    if (discord.inDiscord) {
+      const dmRes = await handleRequestDriveSetupDm();
+      if (!dmRes.sent) {
+        window.open(dmRes.setupUrl, '_blank', 'noopener,noreferrer');
+      }
+      return;
+    }
+    try {
+      const oauth = await api.getGoogleAuthUrl();
+      if (oauth.googleOAuthConfigured) {
+        window.open(oauth.url, '_blank', 'noopener,noreferrer');
+        notify('Complete Google Drive sign-in in the opened tab.');
+        return;
+      }
+    } catch {
+      // Fallback to Firebase popup in standalone browser
+    }
     const result = await signInWithGoogleDrive();
     setAuthToken(result.idToken);
     setDriveAccessToken(result.driveAccessToken);
@@ -631,6 +678,7 @@ export default function App() {
             publishedMovies={publishedMovies}
             onConnectGoogleDrive={handleConnectGoogleDrive}
             onDisconnectGoogleDrive={handleDisconnectGoogleDrive}
+            onRequestDriveSetupDm={handleRequestDriveSetupDm}
             onMoviePublished={refreshCatalogAndRooms}
             onStartParty={(m) => handleOpenCreateModal(m)}
             onNotify={notify}
@@ -656,6 +704,7 @@ export default function App() {
             onProfileUpdated={(u) => setCurrentUser(u)}
             onConnectGoogleDrive={handleConnectGoogleDrive}
             onConnectDiscordPopup={handleConnectDiscordPopup}
+            onRequestDriveSetupDm={handleRequestDriveSetupDm}
             onRetryDiscordSdk={handleRetryDiscordSdk}
             onStartParty={(m) => handleOpenCreateModal(m)}
             onOpenWatchlist={() => {

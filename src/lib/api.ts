@@ -135,6 +135,28 @@ export const api = {
     return apiFetch<{ url: string; redirectUri: string }>('/api/discord/auth-url');
   },
 
+  getGoogleAuthUrl() {
+    return apiFetch<{ url: string; setupUrl: string; googleOAuthConfigured: boolean }>(
+      '/api/google/auth-url'
+    );
+  },
+
+  getBotAuthorizeUrl() {
+    return apiFetch<{ url: string }>('/api/discord/bot/auth-url');
+  },
+
+  requestDriveSetupDm() {
+    return apiFetch<{
+      sent: boolean;
+      dmAuthorized: boolean;
+      setupUrl: string;
+      authorizeBotUrl: string | null;
+      error?: string;
+    }>('/api/discord/bot/request-drive-dm', {
+      method: 'POST',
+    });
+  },
+
   listMovies() {
     return apiFetch<{ movies: MovieItem[] }>('/api/movies');
   },

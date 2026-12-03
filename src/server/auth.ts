@@ -11,6 +11,12 @@ import {
   isUsingFallbackStore,
   markDbFallbackActive,
 } from './fallbackStore.ts';
+import {
+  isSupabaseUsersConfigured,
+  sbGetUserByDiscordId,
+  sbGetUserByUid,
+  sbUpsertUser,
+} from './supabaseUsers.ts';
 
 export interface AuthedRequest extends Request {
   authUser?: {
@@ -24,6 +30,57 @@ export interface AuthedRequest extends Request {
   };
 }
 
+export async function hydrateUserFromSupabase(uid: string) {
+  if (!isSupabaseUsersConfigured()) return null;
+  const bundle = await sbGetUserByUid(uid);
+  if (!bundle) return null;
+
+  const localUser = fallbackStore.upsertUser({
+    uid: bundle.user.uid,
+    username: bundle.user.username,
+    displayName: bundle.user.display_name,
+    email: bundle.user.email,
+    avatarUrl: bundle.user.avatar_url,
+  });
+
+  if (bundle.discordAccount) {
+    fallbackStore.upsertDiscordAccount({
+      userId: localUser.id,
+      discordUserId: bundle.discordAccount.discord_user_id,
+      username: bundle.discordAccount.username,
+      globalName: bundle.discordAccount.global_name,
+      avatarHash: bundle.discordAccount.avatar_hash,
+      encryptedAccessToken: bundle.discordAccount.encrypted_access_token,
+      expiresInSec: 3600,
+      dmAuthorized: bundle.discordAccount.dm_authorized || bundle.user.dm_authorized,
+    });
+  }
+
+  for (const gAcc of bundle.googleAccounts) {
+    if (gAcc.drive_connected && gAcc.encrypted_access_token) {
+      fallbackStore.upsertGoogleAccount(
+        localUser.id,
+        gAcc.email,
+        gAcc.google_sub,
+        gAcc.encrypted_access_token,
+        gAcc.label,
+        {
+          encryptedRefreshToken: gAcc.encrypted_refresh_token,
+          scope: gAcc.scope,
+        }
+      );
+    }
+  }
+  return localUser;
+}
+
+export async function hydrateUserByDiscordIdFromSupabase(discordUserId: string) {
+  if (!isSupabaseUsersConfigured()) return null;
+  const bundle = await sbGetUserByDiscordId(discordUserId);
+  if (!bundle) return null;
+  return hydrateUserFromSupabase(bundle.user.uid);
+}
+
 export async function upsertUserRecord(input: {
   uid: string;
   username: string;
@@ -31,6 +88,9 @@ export async function upsertUserRecord(input: {
   email?: string | null;
   avatarUrl?: string | null;
 }) {
+  if (isSupabaseUsersConfigured()) {
+    void sbUpsertUser(input);
+  }
   if (isUsingFallbackStore()) {
     return fallbackStore.upsertUser(input);
   }
@@ -116,6 +176,8 @@ export async function buildUserProfile(
       driveAccounts,
       discordConnected: Boolean(dAcc),
       discordUsername: dAcc?.globalName ?? dAcc?.username ?? null,
+      discordUserId: dAcc?.discordUserId ?? null,
+      dmAuthorized: Boolean((dAcc as { dmAuthorized?: boolean } | undefined)?.dmAuthorized),
     };
   } catch (error) {
     if (isDbConnectionError(error)) {
@@ -133,8 +195,11 @@ export async function resolveBearerUser(rawToken: string): Promise<AuthedRequest
   // 1. Check Watch Party HMAC session token (Discord Activity / Guest Web Activity)
   const session = verifySessionToken(rawToken);
   if (session) {
-    const hydrateFallback = () => {
-      let u = fallbackStore.getUserById(session.userId);
+    const hydrateFallback = async () => {
+      let u = fallbackStore.getUserById(session.userId) ?? fallbackStore.usersByUid.get(session.uid) ?? null;
+      if (!u && session.uid) {
+        u = await hydrateUserFromSupabase(session.uid);
+      }
       if (!u && session.uid) {
         u = fallbackStore.upsertUser({
           uid: session.uid,

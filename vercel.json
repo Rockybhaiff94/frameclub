@@ -39,8 +39,10 @@
   "rewrites": [
     { "source": "/.proxy/api/(.*)", "destination": "/api/index" },
     { "source": "/.proxy/auth/(.*)", "destination": "/api/index" },
+    { "source": "/.proxy/drive-setup", "destination": "/api/index" },
     { "source": "/api/(.*)", "destination": "/api/index" },
     { "source": "/auth/(.*)", "destination": "/api/index" },
+    { "source": "/drive-setup", "destination": "/api/index" },
     { "source": "/.proxy/(.*)", "destination": "/$1" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]

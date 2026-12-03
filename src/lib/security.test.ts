@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import {
+  createDriveSetupToken,
   createSessionToken,
   createStreamTicket,
   decryptSecret,
@@ -9,10 +11,13 @@ import {
   hashPassword,
   isSafeMediaUrl,
   SlidingWindowRateLimiter,
+  verifyDiscordSignature,
+  verifyDriveSetupToken,
   verifyPassword,
   verifySessionToken,
   verifyStreamTicket,
 } from './security';
+import { buildDriveSetupComponentsV2, IS_COMPONENTS_V2 } from '../server/discordBot';
 
 test('AES-256-GCM encrypts and decrypts OAuth tokens cleanly and rejects tampering', () => {
   const token = 'ya29.a0AfB_test_google_drive_access_token';
@@ -115,4 +120,53 @@ test('rate limiter enforces max requests per sliding window', () => {
   assert.equal(limiter.allow('user:1', 1100), true);
   assert.equal(limiter.allow('user:1', 1200), false);
   assert.equal(limiter.allow('user:1', 2100), true);
+});
+
+test('drive setup tokens round-trip and reject expiry or tampering', () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const tok = createDriveSetupToken(
+    { uid: 'discord:123456', userId: 4, discordUserId: '123456', displayName: 'Ashish' },
+    120
+  );
+  const decoded = verifyDriveSetupToken(tok, nowSec + 10);
+  assert.equal(decoded?.uid, 'discord:123456');
+  assert.equal(decoded?.discordUserId, '123456');
+  assert.equal(verifyDriveSetupToken(`${tok}x`, nowSec + 10), null);
+  assert.equal(verifyDriveSetupToken(tok, nowSec + 200), null);
+});
+
+test('Ed25519 Discord interaction signature verification validates authentic requests', () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  const rawPubHex = Buffer.from(spki.subarray(spki.length - 32)).toString('hex');
+  const timestamp = '1796258120';
+  const rawBody = Buffer.from('{"type":1}', 'utf8');
+  const sigHex = crypto
+    .sign(null, Buffer.concat([Buffer.from(timestamp, 'utf8'), rawBody]), privateKey)
+    .toString('hex');
+
+  assert.equal(verifyDiscordSignature(rawBody, sigHex, timestamp, rawPubHex), true);
+  assert.equal(verifyDiscordSignature(Buffer.from('{"type":2}'), sigHex, timestamp, rawPubHex), false);
+});
+
+test('Components V2 DM builder produces valid IS_COMPONENTS_V2 container layout', () => {
+  const payload = buildDriveSetupComponentsV2({
+    displayName: 'Ashish',
+    discordUserId: '123456',
+    setupUrl: 'https://frameclub-ten.vercel.app/drive-setup?token=abc',
+    authorizeBotUrl: 'https://discord.com/oauth2/authorize?client_id=1576972673534402732',
+    appOrigin: 'https://frameclub-ten.vercel.app',
+    connectedEmails: ['ashish@example.com'],
+    dmAuthorized: true,
+  });
+
+  assert.equal(payload.flags, IS_COMPONENTS_V2);
+  assert.equal(payload.components.length, 1);
+  assert.equal(payload.components[0].type, 17);
+  const inner = payload.components[0].components as Array<{ type: number; components?: Array<{ type: number; style?: number }> }>;
+  assert.ok(inner.some((c) => c.type === 10));
+  assert.ok(inner.some((c) => c.type === 14));
+  const actionRows = inner.filter((c) => c.type === 1);
+  assert.equal(actionRows.length, 2);
+  assert.ok(actionRows.some((r) => (r.components ?? []).some((b) => b.type === 2 && b.style === 5)));
 });

@@ -27,6 +27,7 @@ import {
   watchRooms,
 } from './src/db/schema.ts';
 import {
+  createDriveSetupToken,
   createSessionToken,
   createStreamTicket,
   decryptSecret,
@@ -35,6 +36,7 @@ import {
   hashPassword,
   isSafeMediaUrl,
   SlidingWindowRateLimiter,
+  verifyDriveSetupToken,
   verifyPassword,
   verifyStreamTicket,
 } from './src/lib/security.ts';
@@ -47,11 +49,37 @@ import {
 import { computeExpectedPosition } from './src/lib/syncEngine.ts';
 import {
   buildUserProfile,
+  hydrateUserFromSupabase,
   optionalAuth,
   requireAuth,
   upsertUserRecord,
   type AuthedRequest,
 } from './src/server/auth.ts';
+import {
+  buildBotDmAuthorizeUrl,
+  handleDiscordInteraction,
+  isDiscordBotConfigured,
+  sendGoogleDriveSetupDm,
+  syncDiscordSlashCommands,
+  verifyInteractionRequest,
+} from './src/server/discordBot.ts';
+import {
+  buildGoogleOAuthAuthorizeUrl,
+  exchangeGoogleAuthCode,
+  fetchGoogleUserInfo,
+  isGoogleOAuthConfigured,
+  renderDriveSetupHtml,
+  resolvePublicAppOrigin,
+  resolveValidDriveAccessToken,
+} from './src/server/googleDriveOAuth.ts';
+import {
+  isSupabaseUsersConfigured,
+  sbDisconnectGoogleAccounts,
+  sbSetDiscordDmAuthorized,
+  sbUpdateUserDisplayName,
+  sbUpsertDiscordAccount,
+  sbUpsertGoogleAccount,
+} from './src/server/supabaseUsers.ts';
 import {
   cancelStreamsForMovie,
   cancelStreamsForRoom,
@@ -96,7 +124,14 @@ export async function createApp() {
   const app = express();
   app.set('trust proxy', 1);
 
-  app.use(express.json({ limit: '512kb' }));
+  app.use(
+    express.json({
+      limit: '512kb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
 
   // Strip Discord Activity `/.proxy` prefix transparently if forwarded intact
   app.use((req, _res, next) => {
@@ -152,7 +187,14 @@ export async function createApp() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      storage: isUsingFallbackStore() ? 'memory' : 'postgres',
+      storage: isSupabaseUsersConfigured()
+        ? 'supabase-users'
+        : isUsingFallbackStore()
+          ? 'memory'
+          : 'postgres',
+      supabaseUsersConfigured: isSupabaseUsersConfigured(),
+      googleOAuthConfigured: isGoogleOAuthConfigured(),
+      discordBotConfigured: isDiscordBotConfigured(),
       discordConfigured: Boolean(
         (process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID) &&
           process.env.DISCORD_CLIENT_SECRET
@@ -213,6 +255,19 @@ export async function createApp() {
 
       if (driveAccessToken && email) {
         const encrypted = encryptSecret(driveAccessToken);
+        if (isSupabaseUsersConfigured()) {
+          void sbUpsertGoogleAccount({
+            uid: user.uid,
+            username: user.username,
+            displayName: user.displayName,
+            email: user.email,
+            avatarUrl: user.avatarUrl,
+            driveEmail: email,
+            googleSub: user.uid,
+            label: label || undefined,
+            encryptedAccessToken: encrypted,
+          });
+        }
         if (isUsingFallbackStore()) {
           fallbackStore.upsertGoogleAccount(user.id, email, user.uid, encrypted, label || undefined);
         } else {
@@ -287,6 +342,9 @@ export async function createApp() {
         return;
       }
 
+      if (isSupabaseUsersConfigured()) {
+        void sbUpdateUserDisplayName(req.authUser!.uid, displayName);
+      }
       if (isUsingFallbackStore()) {
         fallbackStore.updateUserDisplayName(req.authUser!.id, displayName);
       } else {
@@ -394,6 +452,20 @@ export async function createApp() {
 
         const encryptedToken = encryptSecret(tokenData.access_token);
         const expiresInSec = tokenData.expires_in ?? 3600;
+        if (isSupabaseUsersConfigured()) {
+          void sbUpsertDiscordAccount({
+            uid: record.uid,
+            username: record.username,
+            displayName: record.displayName,
+            avatarUrl: record.avatarUrl,
+            discordUserId: dUser.id,
+            discordUsername: dUser.username,
+            globalName: dUser.global_name ?? null,
+            avatarHash: dUser.avatar ?? null,
+            encryptedAccessToken: encryptedToken,
+            expiresInSec,
+          });
+        }
         const persistDiscordFallback = () => {
           fallbackStore.upsertDiscordAccount({
             userId: record.id,
@@ -543,6 +615,20 @@ export async function createApp() {
 
       const encryptedToken = encryptSecret(tokenData.access_token);
       const expiresInSec = tokenData.expires_in ?? 3600;
+      if (isSupabaseUsersConfigured()) {
+        void sbUpsertDiscordAccount({
+          uid: record.uid,
+          username: record.username,
+          displayName: record.displayName,
+          avatarUrl: record.avatarUrl,
+          discordUserId: dUser.id,
+          discordUsername: dUser.username,
+          globalName: dUser.global_name ?? null,
+          avatarHash: dUser.avatar ?? null,
+          encryptedAccessToken: encryptedToken,
+          expiresInSec,
+        });
+      }
       const persistDiscordFallback = () => {
         fallbackStore.upsertDiscordAccount({
           userId: record.id,
@@ -617,6 +703,519 @@ export async function createApp() {
   });
 
   // ---------------------------------------------------------------------------
+  // 2B. DISCORD BOT INTERACTIONS, DM AUTHORIZATION & GOOGLE OAUTH2 SETUP PORTAL
+  // ---------------------------------------------------------------------------
+
+  app.get('/api/google/config', (_req, res) => {
+    res.json({
+      googleOAuthConfigured: isGoogleOAuthConfigured(),
+      discordBotConfigured: isDiscordBotConfigured(),
+      supabaseUsersConfigured: isSupabaseUsersConfigured(),
+    });
+  });
+
+  app.get('/api/discord/bot/auth-url', optionalAuth, (req: AuthedRequest, res) => {
+    const appOrigin = resolvePublicAppOrigin(req);
+    const url = buildBotDmAuthorizeUrl(appOrigin, req.authUser?.uid);
+    if (!url) {
+      res.status(503).json({ error: 'Discord Bot client ID is not configured yet.' });
+      return;
+    }
+    res.json({ url });
+  });
+
+  app.get(['/auth/discord/bot-callback', '/auth/discord/bot-callback/'], async (req, res) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const clientId = (process.env.DISCORD_CLIENT_ID || process.env.VITE_DISCORD_CLIENT_ID || '').trim();
+    const clientSecret = (process.env.DISCORD_CLIENT_SECRET || '').trim();
+    const appOrigin = resolvePublicAppOrigin(req);
+
+    if (!code || !clientId || !clientSecret) {
+      res.status(400).send('Discord Bot OAuth configuration incomplete.');
+      return;
+    }
+
+    try {
+      const tokenResp = await fetch('https://discord.com/api/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: `${appOrigin}/auth/discord/bot-callback`,
+        }),
+      });
+      if (!tokenResp.ok) {
+        res.status(401).send('Discord Bot authorization failed.');
+        return;
+      }
+      const tokenData = (await tokenResp.json()) as { access_token: string; expires_in?: number };
+      const userResp = await fetch('https://discord.com/api/users/@me', {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      });
+      if (!userResp.ok) {
+        res.status(401).send('Unable to verify Discord profile.');
+        return;
+      }
+      const dUser = (await userResp.json()) as {
+        id: string;
+        username: string;
+        global_name?: string | null;
+        avatar?: string | null;
+      };
+      const avatarUrl = dUser.avatar
+        ? `https://cdn.discordapp.com/avatars/${dUser.id}/${dUser.avatar}.png?size=128`
+        : null;
+      const uid = `discord:${dUser.id}`;
+      const record = await upsertUserRecord({
+        uid,
+        username: dUser.username,
+        displayName: dUser.global_name || dUser.username,
+        avatarUrl,
+      });
+
+      const encryptedToken = encryptSecret(tokenData.access_token);
+      const expiresInSec = tokenData.expires_in ?? 3600;
+      fallbackStore.upsertDiscordAccount({
+        userId: record.id,
+        discordUserId: dUser.id,
+        username: dUser.username,
+        globalName: dUser.global_name ?? null,
+        avatarHash: dUser.avatar ?? null,
+        encryptedAccessToken: encryptedToken,
+        expiresInSec,
+        dmAuthorized: true,
+      });
+
+      if (isSupabaseUsersConfigured()) {
+        await sbUpsertDiscordAccount({
+          uid: record.uid,
+          username: record.username,
+          displayName: record.displayName,
+          avatarUrl: record.avatarUrl,
+          discordUserId: dUser.id,
+          discordUsername: dUser.username,
+          globalName: dUser.global_name ?? null,
+          avatarHash: dUser.avatar ?? null,
+          encryptedAccessToken: encryptedToken,
+          expiresInSec,
+          dmAuthorized: true,
+        });
+      }
+
+      const dmResult = await sendGoogleDriveSetupDm({
+        discordUserId: dUser.id,
+        uid: record.uid,
+        userId: record.id,
+        displayName: record.displayName,
+        appOrigin,
+        noticeText: 'Direct Message authorization completed! Use the Google Drive button below to finish connecting your library.',
+      });
+
+      res.send(`<!doctype html><html><body style="background:#FBF7EE;color:#1C1917;font-family:Inter,sans-serif;padding:32px;">
+        <div style="max-width:560px;margin:0 auto;background:#FFFDF8;border:2px solid #1C1917;border-radius:18px;padding:24px;box-shadow:4px 4px 0 #1C1917;">
+          <h1 style="margin-top:0;">Watch Party Bot Authorized</h1>
+          <p>${
+            dmResult.sent
+              ? 'We just sent your interactive Google Drive Setup panel directly to your Discord DMs!'
+              : dmResult.error || 'Discord is still blocking DMs—open the setup page directly below or allow DMs from server members.'
+          }</p>
+          <p style="margin-top:18px;">
+            <a href="${dmResult.setupUrl}" style="display:inline-block;background:#E04332;color:#fff;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:700;border:2px solid #1C1917;">Continue to Google Drive Setup</a>
+          </p>
+        </div>
+      </body></html>`);
+    } catch (err) {
+      console.error('Bot callback error:', err);
+      res.status(500).send('Discord bot authorization callback error.');
+    }
+  });
+
+  app.post('/api/discord/bot/request-drive-dm', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const appOrigin = resolvePublicAppOrigin(req);
+
+      let dAcc = fallbackStore.discordAccounts.get(user.id);
+      if (!dAcc && user.uid.startsWith('discord:')) {
+        await hydrateUserFromSupabase(user.uid);
+        dAcc = fallbackStore.discordAccounts.get(user.id);
+      }
+
+      const discordUserId =
+        dAcc?.discordUserId ||
+        (user.uid.startsWith('discord:') ? user.uid.slice('discord:'.length) : '');
+
+      if (!discordUserId) {
+        const authorizeBotUrl = buildBotDmAuthorizeUrl(appOrigin, user.uid);
+        const setupToken = createDriveSetupToken({
+          uid: user.uid,
+          userId: user.id,
+          discordUserId: null,
+          displayName: user.displayName,
+        });
+        res.status(409).json({
+          code: 'DISCORD_NOT_LINKED',
+          dmAuthorized: false,
+          authorizeBotUrl,
+          setupUrl: `${appOrigin}/drive-setup?token=${encodeURIComponent(setupToken)}`,
+          error: 'Link your Discord account first so the Watch Party Bot can DM your Google Drive setup link.',
+        });
+        return;
+      }
+
+      const result = await sendGoogleDriveSetupDm({
+        discordUserId,
+        uid: user.uid,
+        userId: user.id,
+        displayName: user.displayName,
+        appOrigin,
+      });
+
+      res.json(result);
+    } catch (error) {
+      console.error('Request Drive DM failed:', error);
+      res.status(500).json({ error: 'Unable to send Discord Bot DM.' });
+    }
+  });
+
+  app.post('/api/discord/bot/sync-commands', async (_req, res) => {
+    const result = await syncDiscordSlashCommands();
+    res.status(result.ok ? 200 : 503).json(result);
+  });
+
+  app.post('/api/discord/interactions', async (req, res) => {
+    const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody;
+    const sig = typeof req.headers['x-signature-ed25519'] === 'string' ? req.headers['x-signature-ed25519'] : undefined;
+    const ts = typeof req.headers['x-signature-timestamp'] === 'string' ? req.headers['x-signature-timestamp'] : undefined;
+
+    if (!rawBody || !verifyInteractionRequest(rawBody, sig, ts)) {
+      res.status(401).send('Invalid request signature');
+      return;
+    }
+
+    try {
+      const appOrigin = resolvePublicAppOrigin(req);
+      const reply = await handleDiscordInteraction(req.body as Record<string, unknown>, appOrigin);
+      res.json(reply);
+    } catch (err) {
+      console.error('Discord interaction error:', err);
+      res.status(500).json({ error: 'Interaction handling failed.' });
+    }
+  });
+
+  app.get('/api/google/auth-url', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const appOrigin = resolvePublicAppOrigin(req);
+    const dAcc = fallbackStore.discordAccounts.get(user.id);
+    const setupToken = createDriveSetupToken({
+      uid: user.uid,
+      userId: user.id,
+      discordUserId:
+        dAcc?.discordUserId ??
+        (user.uid.startsWith('discord:') ? user.uid.slice('discord:'.length) : null),
+      displayName: user.displayName,
+    });
+    const setupUrl = `${appOrigin}/drive-setup?token=${encodeURIComponent(setupToken)}`;
+    const googleUrl = buildGoogleOAuthAuthorizeUrl(appOrigin, setupToken);
+    res.json({
+      url: googleUrl || setupUrl,
+      setupUrl,
+      googleOAuthConfigured: Boolean(googleUrl),
+    });
+  });
+
+  app.get('/drive-setup', async (req, res) => {
+    const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    const errMsg = typeof req.query.error === 'string' ? req.query.error : null;
+    const connected = req.query.connected === '1';
+    const payload = verifyDriveSetupToken(token);
+    const appOrigin = resolvePublicAppOrigin(req);
+
+    if (!payload) {
+      res.status(400).send('Invalid or expired Google Drive setup link. Request a fresh link from Watch Party or `/connect-drive`.');
+      return;
+    }
+
+    await hydrateUserFromSupabase(payload.uid);
+    const localUser = fallbackStore.usersByUid.get(payload.uid);
+    const connectedEmails = localUser
+      ? fallbackStore
+          .listGoogleAccounts(localUser.id)
+          .filter((a) => a.driveConnected)
+          .map((a) => a.email)
+      : [];
+
+    const html = renderDriveSetupHtml({
+      token,
+      payload,
+      appOrigin,
+      googleAuthorizeUrl: buildGoogleOAuthAuthorizeUrl(appOrigin, token),
+      connectedEmails,
+      errorMessage: errMsg,
+      connectedJustNow: connected,
+    });
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(html);
+  });
+
+  app.get(['/auth/google/callback', '/auth/google/callback/'], async (req, res) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const appOrigin = resolvePublicAppOrigin(req);
+    const payload = verifyDriveSetupToken(state);
+
+    if (!code || !payload) {
+      res.status(400).send('Google OAuth callback missing valid authorization state.');
+      return;
+    }
+
+    try {
+      const tokens = await exchangeGoogleAuthCode(code, appOrigin);
+      const profile = await fetchGoogleUserInfo(tokens.accessToken);
+      const userRecord = await upsertUserRecord({
+        uid: payload.uid,
+        username: payload.uid.replace(/[^a-z0-9_]/gi, '_').slice(0, 32) || 'member',
+        displayName: payload.displayName || profile.name || profile.email,
+        email: profile.email,
+      });
+
+      const encAccess = encryptSecret(tokens.accessToken);
+      const encRefresh = tokens.refreshToken ? encryptSecret(tokens.refreshToken) : null;
+
+      fallbackStore.upsertGoogleAccount(
+        userRecord.id,
+        profile.email,
+        profile.sub,
+        encAccess,
+        profile.name ? `${profile.name}'s Drive` : undefined,
+        {
+          encryptedRefreshToken: encRefresh,
+          expiresInSec: tokens.expiresInSec,
+          scope: tokens.scope,
+        }
+      );
+
+      if (isSupabaseUsersConfigured()) {
+        await sbUpsertGoogleAccount({
+          uid: userRecord.uid,
+          username: userRecord.username,
+          displayName: userRecord.displayName,
+          email: userRecord.email,
+          avatarUrl: userRecord.avatarUrl,
+          driveEmail: profile.email,
+          googleSub: profile.sub,
+          label: profile.name ? `${profile.name}'s Drive` : 'Primary Drive',
+          scope: tokens.scope,
+          encryptedAccessToken: encAccess,
+          encryptedRefreshToken: encRefresh,
+          expiresInSec: tokens.expiresInSec,
+        });
+      }
+
+      if (payload.discordUserId) {
+        void sendGoogleDriveSetupDm({
+          discordUserId: payload.discordUserId,
+          uid: userRecord.uid,
+          userId: userRecord.id,
+          displayName: userRecord.displayName,
+          appOrigin,
+          noticeText: `Connected Google Drive **${profile.email}**. Click **My Drive Videos** below to publish videos to Watch Party!`,
+        });
+      }
+
+      res.redirect(`${appOrigin}/drive-setup?token=${encodeURIComponent(state)}&connected=1`);
+    } catch (err) {
+      console.error('Google OAuth callback failed:', err);
+      const msg = err instanceof Error ? err.message : 'Google Drive authorization failed.';
+      res.redirect(
+        `${appOrigin}/drive-setup?token=${encodeURIComponent(state)}&error=${encodeURIComponent(msg)}`
+      );
+    }
+  });
+
+  app.post('/api/google/drive-setup/complete', async (req, res) => {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const driveAccessToken =
+      typeof req.body?.driveAccessToken === 'string' ? req.body.driveAccessToken.trim() : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const googleSub =
+      typeof req.body?.googleSub === 'string' ? req.body.googleSub.trim() : `google:${email}`;
+
+    const payload = verifyDriveSetupToken(token);
+    if (!payload || !driveAccessToken || !email) {
+      res.status(400).json({ error: 'Valid setup token, Google email, and Drive token required.' });
+      return;
+    }
+
+    const userRecord = await upsertUserRecord({
+      uid: payload.uid,
+      username: payload.uid.replace(/[^a-z0-9_]/gi, '_').slice(0, 32) || 'member',
+      displayName: payload.displayName || email.split('@')[0] || 'Member',
+      email,
+    });
+
+    const encAccess = encryptSecret(driveAccessToken);
+    fallbackStore.upsertGoogleAccount(userRecord.id, email, googleSub, encAccess);
+
+    if (isSupabaseUsersConfigured()) {
+      await sbUpsertGoogleAccount({
+        uid: userRecord.uid,
+        username: userRecord.username,
+        displayName: userRecord.displayName,
+        email: userRecord.email,
+        avatarUrl: userRecord.avatarUrl,
+        driveEmail: email,
+        googleSub,
+        encryptedAccessToken: encAccess,
+      });
+    }
+
+    if (payload.discordUserId) {
+      const appOrigin = resolvePublicAppOrigin(req);
+      void sendGoogleDriveSetupDm({
+        discordUserId: payload.discordUserId,
+        uid: userRecord.uid,
+        userId: userRecord.id,
+        displayName: userRecord.displayName,
+        appOrigin,
+        noticeText: `Connected Google Drive **${email}**! Click **My Drive Videos** below to publish directly.`,
+      });
+    }
+
+    res.json({ ok: true, email });
+  });
+
+  app.get('/api/google/drive-setup/files', async (req, res) => {
+    const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    const payload = verifyDriveSetupToken(token);
+    if (!payload) {
+      res.status(401).json({ error: 'Invalid or expired setup link.' });
+      return;
+    }
+
+    await hydrateUserFromSupabase(payload.uid);
+    const userRecord = fallbackStore.usersByUid.get(payload.uid);
+    if (!userRecord) {
+      res.status(404).json({ error: 'User profile not found.' });
+      return;
+    }
+
+    const resolved = await resolveValidDriveAccessToken(userRecord.id);
+    if (!resolved) {
+      res.status(401).json({ error: 'Connect a Google Drive account first.' });
+      return;
+    }
+
+    try {
+      const rawFiles = await listGoogleDriveVideos(resolved.accessToken, '');
+      const existingMovies = Array.from(fallbackStore.movies.values()).filter(
+        (m) => m.publisherUserId === userRecord.id && !m.revokedAt
+      );
+      const files = rawFiles.map((f) => {
+        const saved = fallbackStore.upsertDriveFile({
+          ownerUserId: userRecord.id,
+          googleAccountId: resolved.accountId,
+          driveFileId: f.id,
+          name: f.name,
+          mimeType: f.mimeType,
+          sizeBytes: f.size ?? '0',
+          durationSec: f.videoMediaMetadata?.durationMillis
+            ? Math.max(1, Math.round(Number(f.videoMediaMetadata.durationMillis) / 1000))
+            : 0,
+          thumbnailUrl: f.thumbnailLink ?? null,
+          driveCreatedTime: f.createdTime ?? null,
+          canDownload: f.capabilities?.canDownload !== false,
+          sharingAuthorized: false,
+        });
+        const published = existingMovies.find((m) => m.driveFileRecordId === saved.id);
+        return {
+          driveFileId: f.id,
+          name: f.name,
+          mimeType: f.mimeType,
+          sizeBytes: Number(f.size ?? 0),
+          publishedMovieId: published?.id ?? null,
+        };
+      });
+      res.json({ files });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to list Google Drive files.',
+      });
+    }
+  });
+
+  app.post('/api/google/drive-setup/publish', async (req, res) => {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const driveFileId =
+      typeof req.body?.driveFileId === 'string' ? req.body.driveFileId.trim() : '';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const genre = typeof req.body?.genre === 'string' ? req.body.genre.trim() : 'Independent';
+    const visibility =
+      req.body?.visibility === 'private' || req.body?.visibility === 'unlisted'
+        ? req.body.visibility
+        : 'public';
+
+    const payload = verifyDriveSetupToken(token);
+    if (!payload || !driveFileId || title.length < 2) {
+      res.status(400).json({ error: 'Valid setup token, Google Drive file, and title required.' });
+      return;
+    }
+
+    await hydrateUserFromSupabase(payload.uid);
+    const userRecord = fallbackStore.usersByUid.get(payload.uid);
+    if (!userRecord) {
+      res.status(404).json({ error: 'User profile not found.' });
+      return;
+    }
+
+    const resolved = await resolveValidDriveAccessToken(userRecord.id);
+    if (!resolved) {
+      res.status(401).json({ error: 'Connect Google Drive before publishing.' });
+      return;
+    }
+
+    try {
+      const meta = await fetchGoogleDriveFileMeta(resolved.accessToken, driveFileId);
+      if (meta.capabilities?.canDownload === false) {
+        res.status(403).json({ error: 'Google Drive restricts downloading this file.' });
+        return;
+      }
+      const { publishDriveFileInStore } = await import('./src/server/googleDriveOAuth.ts');
+      const movie = publishDriveFileInStore({
+        meta,
+        ownerUserId: userRecord.id,
+        publisherName: userRecord.displayName,
+        googleAccountId: resolved.accountId,
+        title,
+        description: `Uploaded from ${userRecord.displayName}'s Google Drive.`,
+        genre,
+        visibility,
+      });
+
+      if (payload.discordUserId) {
+        const appOrigin = resolvePublicAppOrigin(req);
+        void sendGoogleDriveSetupDm({
+          discordUserId: payload.discordUserId,
+          uid: userRecord.uid,
+          userId: userRecord.id,
+          displayName: userRecord.displayName,
+          appOrigin,
+          noticeText: `Published **${movie.title}** (${movie.visibility}) to Watch Party!`,
+        });
+      }
+
+      res.status(201).json({ movie });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to publish Google Drive video.',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
   // 3. GOOGLE DRIVE LIBRARY & PUBLISHING ROUTES
   // ---------------------------------------------------------------------------
 
@@ -648,6 +1247,19 @@ export async function createApp() {
       }
 
       const encrypted = encryptSecret(driveAccessToken);
+      if (isSupabaseUsersConfigured()) {
+        void sbUpsertGoogleAccount({
+          uid: user.uid,
+          username: user.username,
+          displayName: user.displayName,
+          email: user.email,
+          avatarUrl: user.avatarUrl,
+          driveEmail: email,
+          googleSub,
+          label: label || undefined,
+          encryptedAccessToken: encrypted,
+        });
+      }
       if (isUsingFallbackStore()) {
         fallbackStore.upsertGoogleAccount(user.id, email, googleSub, encrypted, label || undefined);
       } else {
@@ -704,6 +1316,11 @@ export async function createApp() {
         return;
       }
 
+      if (isSupabaseUsersConfigured()) {
+        const target = fallbackStore.googleAccountsById.get(accountId);
+        void sbDisconnectGoogleAccounts(req.authUser!.uid, target?.email);
+      }
+
       if (isUsingFallbackStore()) {
         const affected = fallbackStore.disconnectGoogleAccount(userId, accountId);
         for (const movieId of affected) {
@@ -750,6 +1367,9 @@ export async function createApp() {
   app.post('/api/drive/disconnect', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const userId = req.authUser!.id;
+      if (isSupabaseUsersConfigured()) {
+        void sbDisconnectGoogleAccounts(req.authUser!.uid);
+      }
       if (isUsingFallbackStore()) {
         const affected = fallbackStore.disconnectGoogleAccount(userId);
         for (const movieId of affected) cancelStreamsForMovie(movieId);
@@ -802,46 +1422,10 @@ export async function createApp() {
       let resolvedAccountId: number | null = Number.isFinite(accountIdParam) ? accountIdParam : null;
 
       if (!driveAccessToken) {
-        if (isUsingFallbackStore()) {
-          const list = fallbackStore.googleAccounts.get(userId) ?? [];
-          const picked =
-            (resolvedAccountId ? list.find((a) => a.id === resolvedAccountId) : null) ??
-            list.find((a) => a.driveConnected && a.encryptedAccessToken) ??
-            null;
-          if (picked?.driveConnected && picked.encryptedAccessToken) {
-            driveAccessToken = decryptSecret(picked.encryptedAccessToken) ?? '';
-            resolvedAccountId = picked.id;
-          }
-        } else {
-          try {
-            const accounts = await db
-              .select()
-              .from(googleAccounts)
-              .where(eq(googleAccounts.userId, userId));
-            const picked =
-              (resolvedAccountId ? accounts.find((a) => a.id === resolvedAccountId) : null) ??
-              accounts.find((a) => a.driveConnected && a.encryptedAccessToken) ??
-              null;
-            if (picked?.driveConnected && picked.encryptedAccessToken) {
-              driveAccessToken = decryptSecret(picked.encryptedAccessToken) ?? '';
-              resolvedAccountId = picked.id;
-            }
-          } catch (err) {
-            if (isDbConnectionError(err)) {
-              markDbFallbackActive();
-              const list = fallbackStore.googleAccounts.get(userId) ?? [];
-              const picked =
-                (resolvedAccountId ? list.find((a) => a.id === resolvedAccountId) : null) ??
-                list.find((a) => a.driveConnected && a.encryptedAccessToken) ??
-                null;
-              if (picked?.driveConnected && picked.encryptedAccessToken) {
-                driveAccessToken = decryptSecret(picked.encryptedAccessToken) ?? '';
-                resolvedAccountId = picked.id;
-              }
-            } else {
-              throw err;
-            }
-          }
+        const resolved = await resolveValidDriveAccessToken(userId, resolvedAccountId);
+        if (resolved) {
+          driveAccessToken = resolved.accessToken;
+          resolvedAccountId = resolved.accountId;
         }
       }
 
@@ -1013,29 +1597,10 @@ export async function createApp() {
       let resolvedAccountId = accountIdParam;
 
       if (!driveAccessToken) {
-        if (isUsingFallbackStore()) {
-          const list = fallbackStore.googleAccounts.get(user.id) ?? [];
-          const picked =
-            (resolvedAccountId ? list.find((a) => a.id === resolvedAccountId) : null) ??
-            list.find((a) => a.driveConnected && a.encryptedAccessToken) ??
-            null;
-          if (picked?.driveConnected && picked.encryptedAccessToken) {
-            driveAccessToken = decryptSecret(picked.encryptedAccessToken) ?? '';
-            resolvedAccountId = picked.id;
-          }
-        } else {
-          const accounts = await db
-            .select()
-            .from(googleAccounts)
-            .where(eq(googleAccounts.userId, user.id));
-          const picked =
-            (resolvedAccountId ? accounts.find((a) => a.id === resolvedAccountId) : null) ??
-            accounts.find((a) => a.driveConnected && a.encryptedAccessToken) ??
-            null;
-          if (picked?.driveConnected && picked.encryptedAccessToken) {
-            driveAccessToken = decryptSecret(picked.encryptedAccessToken) ?? '';
-            resolvedAccountId = picked.id;
-          }
+        const resolved = await resolveValidDriveAccessToken(user.id, resolvedAccountId);
+        if (resolved) {
+          driveAccessToken = resolved.accessToken;
+          resolvedAccountId = resolved.accountId;
         }
       }
       if (!driveAccessToken) {
@@ -2173,6 +2738,32 @@ export async function createApp() {
         const movie = fallbackStore.movies.get(movieId);
         if (!movie || movie.revokedAt) {
           res.status(404).json({ error: 'Movie not found or access revoked.' });
+          return;
+        }
+        if (movie.sourceType === 'drive' && movie.driveFileRecordId) {
+          const dFile = fallbackStore.driveFiles.get(movie.driveFileRecordId);
+          if (!dFile || !dFile.sharingAuthorized || !dFile.canDownload) {
+            res.status(403).json({ error: 'This Google Drive file is not authorized for streaming.' });
+            return;
+          }
+          const resolved = await resolveValidDriveAccessToken(
+            dFile.ownerUserId,
+            dFile.googleAccountId
+          );
+          if (!resolved) {
+            res.status(403).json({
+              error: 'Publisher Google Drive session is offline. Reconnect Google Drive to stream.',
+            });
+            return;
+          }
+          await proxyGoogleDriveStream(
+            req,
+            res,
+            resolved.accessToken,
+            dFile.driveFileId,
+            dFile.mimeType,
+            { movieId: movie.id, roomId: verified.roomId }
+          );
           return;
         }
         await streamOpenOrFallback(movie.id, movie.slug);
@@ -3715,6 +4306,15 @@ export async function createApp() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Watch Party server running on http://0.0.0.0:${PORT}`);
+    if (isDiscordBotConfigured()) {
+      void syncDiscordSlashCommands().then((r) => {
+        if (!r.ok) {
+          console.warn('Discord slash command sync skipped:', r.error);
+        } else {
+          console.log(`Discord bot registered ${r.count} slash commands.`);
+        }
+      });
+    }
   });
   return app;
 }

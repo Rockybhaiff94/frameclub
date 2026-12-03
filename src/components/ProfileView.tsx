@@ -3,6 +3,7 @@ import { Bookmark, Check, Cpu, Gamepad2, HardDrive, RefreshCw, Shield, User } fr
 import type { MovieItem, UserProfile } from '../types';
 import { resolveProxiedPath, type DiscordActivityContext } from '../lib/discord';
 import { api } from '../lib/api';
+import type { DriveDmRequestResult } from './DriveLibraryView';
 
 interface ProfileViewProps {
   currentUser: UserProfile;
@@ -11,6 +12,7 @@ interface ProfileViewProps {
   onProfileUpdated: (user: UserProfile) => void;
   onConnectGoogleDrive: () => Promise<void>;
   onConnectDiscordPopup: () => Promise<void>;
+  onRequestDriveSetupDm: () => Promise<DriveDmRequestResult>;
   onRetryDiscordSdk?: () => Promise<void>;
   onStartParty: (movie: MovieItem) => void;
   onOpenWatchlist: () => void;
@@ -24,6 +26,7 @@ export function ProfileView({
   onProfileUpdated,
   onConnectGoogleDrive,
   onConnectDiscordPopup,
+  onRequestDriveSetupDm,
   onRetryDiscordSdk,
   onStartParty,
   onOpenWatchlist,
@@ -32,6 +35,8 @@ export function ProfileView({
   const [displayName, setDisplayName] = useState(currentUser.displayName);
   const [saving, setSaving] = useState(false);
   const [retryingSdk, setRetryingSdk] = useState(false);
+  const [sendingDm, setSendingDm] = useState(false);
+  const [dmResult, setDmResult] = useState<DriveDmRequestResult | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
 
   const publishedCount = movies.filter((m) => m.publisherUserId === currentUser.id).length;
@@ -216,6 +221,14 @@ export function ProfileView({
                     : 'Not linked yet'}
               </dd>
             </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-[#57534E]">Bot DM Authorization</dt>
+              <dd className="font-semibold text-[#1C1917]">
+                {currentUser.dmAuthorized || dmResult?.dmAuthorized
+                  ? 'Authorized'
+                  : 'Required for Bot DMs'}
+              </dd>
+            </div>
           </dl>
 
           {discord.inDiscord && discord.sdkStatus !== 'connected' && onRetryDiscordSdk && (
@@ -271,13 +284,41 @@ export function ProfileView({
           </dl>
 
           {!currentUser.driveConnected && (
-            <button
-              type="button"
-              onClick={() => void onConnectGoogleDrive()}
-              className="paper-btn-mustard mt-4 w-full rounded-xl px-4 py-2 text-xs font-bold"
+            <div className="mt-4 flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={sendingDm}
+                onClick={async () => {
+                  setSendingDm(true);
+                  try {
+                    const res = await onRequestDriveSetupDm();
+                    setDmResult(res);
+                  } finally {
+                    setSendingDm(false);
+                  }
+                }}
+                className="paper-btn-primary w-full rounded-xl px-4 py-2 text-xs font-bold disabled:opacity-60"
+              >
+                {sendingDm ? 'Sending Discord Bot DM...' : 'Send Drive Setup Link in Bot DM'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void onConnectGoogleDrive()}
+                className="paper-btn-mustard w-full rounded-xl px-4 py-2 text-xs font-bold"
+              >
+                Connect Google Drive (Browser)
+              </button>
+            </div>
+          )}
+          {dmResult && !dmResult.dmAuthorized && dmResult.authorizeBotUrl && (
+            <a
+              href={dmResult.authorizeBotUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="paper-btn-secondary mt-2 inline-flex w-full items-center justify-center rounded-xl px-4 py-2 text-xs font-bold"
             >
-              Connect Google Drive
-            </button>
+              Authorize Discord Bot for Direct Messages
+            </a>
           )}
         </div>
       </section>

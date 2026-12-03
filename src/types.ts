@@ -21,6 +21,8 @@ export interface UserProfile {
   driveAccounts?: GoogleDriveAccountSummary[];
   discordConnected: boolean;
   discordUsername: string | null;
+  discordUserId?: string | null;
+  dmAuthorized?: boolean;
 }
 
 export interface MovieItem {
