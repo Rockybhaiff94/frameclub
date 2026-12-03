@@ -45,6 +45,7 @@ export interface MovieItem {
   mediaFormat?: string;
   qualityLabel?: string;
   unlistedToken?: string | null;
+  movieToken?: string;
   isFeatured: boolean;
   createdAt: string;
   isLiked: boolean;

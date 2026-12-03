@@ -173,6 +173,91 @@ export function verifySessionToken(
   }
 }
 
+export interface MovieRestoreTokenPayload {
+  id: number;
+  slug: string;
+  title: string;
+  description: string;
+  genre: string;
+  releaseYear: number;
+  durationSec: number;
+  posterUrl: string;
+  backdropUrl: string;
+  sourceType: 'drive' | 'open_cinema';
+  publisherUid: string;
+  publisherName: string;
+  visibility: 'public' | 'unlisted' | 'private';
+  unlistedToken: string;
+  mediaFormat: string;
+  qualityLabel: string;
+  driveFileId?: string;
+  mimeType?: string;
+  driveName?: string;
+  sizeBytes?: string;
+  customStreamUrl?: string;
+  exp: number;
+}
+
+/**
+ * Signs movie metadata so stateless serverless instances can re-hydrate published
+ * Drive or custom-URL movies across cold starts and multi-lambda room creation.
+ */
+export function createMovieToken(
+  payload: Omit<MovieRestoreTokenPayload, 'exp'>,
+  ttlSeconds = 60 * 60 * 24 * 7
+): string {
+  const full: MovieRestoreTokenPayload = {
+    ...payload,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(full)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`movie.${encoded}`)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyMovieToken(
+  token: string,
+  expectedMovieId?: number,
+  nowSec = Math.floor(Date.now() / 1000)
+): MovieRestoreTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`movie.${encoded}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf8')
+    ) as MovieRestoreTokenPayload;
+    if (
+      typeof parsed.id !== 'number' ||
+      !parsed.title ||
+      !parsed.publisherUid ||
+      (parsed.sourceType !== 'drive' && parsed.sourceType !== 'open_cinema') ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < nowSec
+    ) {
+      return null;
+    }
+    if (expectedMovieId !== undefined && parsed.id !== expectedMovieId) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');

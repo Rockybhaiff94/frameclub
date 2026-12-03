@@ -340,6 +340,7 @@ export const api = {
 
   createRoom(payload: {
     movieId: number;
+    movieToken?: string;
     name?: string;
     customCode?: string;
     visibility: 'public' | 'private';

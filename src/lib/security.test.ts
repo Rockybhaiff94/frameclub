@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {
   createDriveSetupToken,
+  createMovieToken,
   createSessionToken,
   createStreamTicket,
   decryptSecret,
@@ -13,6 +14,7 @@ import {
   SlidingWindowRateLimiter,
   verifyDiscordSignature,
   verifyDriveSetupToken,
+  verifyMovieToken,
   verifyPassword,
   verifySessionToken,
   verifyStreamTicket,
@@ -251,4 +253,63 @@ test('capByteRangeHeader clamps unbounded or oversized ranges for serverless str
   assert.equal(capByteRangeHeader('bytes=1000-2000', 3_500_000), 'bytes=1000-2000');
   assert.equal(capByteRangeHeader('bytes=1000-99999999', 3_500_000), 'bytes=1000-3500999');
   assert.equal(capByteRangeHeader('bytes=-512', 3_500_000), 'bytes=-512');
+});
+
+test('createMovieToken round-trips and restoreMovieFromToken restores Drive movie for room hosting', () => {
+  const token = createMovieToken({
+    id: 42,
+    slug: 'resident-evil-restore-test',
+    title: 'Resident Evil (2026)',
+    description: 'Drive test restore',
+    genre: 'Sci-Fi',
+    releaseYear: 2026,
+    durationSec: 5400,
+    posterUrl: '',
+    backdropUrl: '',
+    sourceType: 'drive',
+    publisherUid: 'discord:704548873145942076',
+    publisherName: 'Ashish',
+    visibility: 'private',
+    unlistedToken: 'abc123',
+    mediaFormat: 'MATROSKA',
+    qualityLabel: '1080p HD',
+    driveFileId: 'driveFile_restore_987654',
+    mimeType: 'video/x-matroska',
+    driveName: 'ResidentEvil.mkv',
+    sizeBytes: '987654321',
+  });
+
+  assert.equal(verifyMovieToken(`${token}tampered`, 42), null);
+  assert.equal(verifyMovieToken(token, 99), null);
+  const verified = verifyMovieToken(token, 42);
+  assert.ok(verified);
+
+  const restored = fallbackStore.restoreMovieFromToken(verified);
+  assert.equal(restored.id, 42);
+  assert.equal(restored.sourceType, 'drive');
+  assert.ok(restored.driveFileRecordId);
+
+  const dFile = fallbackStore.driveFiles.get(restored.driveFileRecordId!);
+  assert.equal(dFile?.driveFileId, 'driveFile_restore_987654');
+  assert.equal(dFile?.sharingAuthorized, true);
+  assert.equal(dFile?.canDownload, true);
+
+  const hostUser = fallbackStore.usersByUid.get('discord:704548873145942076');
+  assert.ok(hostUser);
+  const room = fallbackStore.createRoom({
+    code: 'RESTOR',
+    name: 'Restored Room',
+    movieId: restored.id,
+    host: hostUser,
+    visibility: 'private',
+    accessMode: 'invite_only',
+    password: '',
+    allowMemberInvites: true,
+    allowCallMembers: true,
+    allowedCallMemberIds: [],
+    discordInstanceId: null,
+    discordChannelId: null,
+  });
+  assert.ok(room);
+  assert.equal(room?.movieId, 42);
 });

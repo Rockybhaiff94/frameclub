@@ -30,6 +30,7 @@ interface CreateRoomModalProps {
   onClose: () => void;
   onCreate: (payload: {
     movieId: number;
+    movieToken?: string;
     name: string;
     customCode?: string;
     visibility: 'public' | 'private';
@@ -126,6 +127,7 @@ export function CreateRoomModal({
     try {
       await onCreate({
         movieId,
+        movieToken: selectedMovie.movieToken,
         name: name.trim() || `${selectedMovie.title} Watch Party`,
         customCode: sanitizedCode || undefined,
         visibility,

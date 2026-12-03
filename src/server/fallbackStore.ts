@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import {
+  createMovieToken,
   createStreamTicket,
   evaluateRoomAccess,
   hashPassword,
   verifyPassword,
+  type MovieRestoreTokenPayload,
   type StreamTicketPayload,
 } from '../lib/security.ts';
 import {
@@ -609,6 +611,35 @@ class InMemoryFallbackStore {
     const key = userId ? `${userId}:${m.id}` : '';
     const v = userId ? this.views.get(key) : undefined;
     const active = activeRoomByMovie?.get(m.id);
+    const owner = this.getUserById(m.publisherUserId);
+    const dFile = m.driveFileRecordId ? this.driveFiles.get(m.driveFileRecordId) : undefined;
+    const customStream = this.customStreamUrls.get(m.id);
+    const movieToken = owner?.uid
+      ? createMovieToken({
+          id: m.id,
+          slug: m.slug,
+          title: m.title,
+          description: m.description,
+          genre: m.genre,
+          releaseYear: m.releaseYear,
+          durationSec: m.durationSec,
+          posterUrl: m.posterUrl,
+          backdropUrl: m.backdropUrl,
+          sourceType: m.sourceType,
+          publisherUid: owner.uid,
+          publisherName: m.publisherName,
+          visibility: m.visibility,
+          unlistedToken: m.unlistedToken,
+          mediaFormat: m.mediaFormat,
+          qualityLabel: m.qualityLabel,
+          driveFileId: dFile?.driveFileId,
+          mimeType: dFile?.mimeType ?? customStream?.mimeType,
+          driveName: dFile?.name,
+          sizeBytes: dFile?.sizeBytes,
+          customStreamUrl: customStream?.url,
+        })
+      : undefined;
+
     return {
       id: m.id,
       slug: m.slug,
@@ -629,6 +660,7 @@ class InMemoryFallbackStore {
       mediaFormat: m.mediaFormat,
       qualityLabel: m.qualityLabel,
       unlistedToken: userId === m.publisherUserId ? m.unlistedToken : null,
+      movieToken,
       isFeatured: m.isFeatured,
       createdAt: m.createdAt.toISOString(),
       isLiked: userId ? this.likes.has(key) : false,
@@ -1530,6 +1562,81 @@ class InMemoryFallbackStore {
     };
     this.driveFiles.set(created.id, created);
     return created;
+  }
+
+  public restoreMovieFromToken(payload: MovieRestoreTokenPayload): MemMovie {
+    const existing = this.movies.get(payload.id);
+    if (existing) {
+      return existing;
+    }
+
+    const owner =
+      this.usersByUid.get(payload.publisherUid) ??
+      this.upsertUser({
+        uid: payload.publisherUid,
+        username: payload.publisherName.toLowerCase().replace(/[^a-z0-9_]/g, '') || 'publisher',
+        displayName: payload.publisherName,
+        email: null,
+        avatarUrl: null,
+      });
+
+    let driveFileRecordId: number | null = null;
+    if (payload.sourceType === 'drive' && payload.driveFileId) {
+      const driveRecord = this.upsertDriveFile({
+        ownerUserId: owner.id,
+        googleAccountId: null,
+        driveFileId: payload.driveFileId,
+        name: payload.driveName || payload.title,
+        mimeType: payload.mimeType || 'video/mp4',
+        sizeBytes: payload.sizeBytes || '0',
+        durationSec: payload.durationSec,
+        thumbnailUrl: null,
+        driveCreatedTime: null,
+        canDownload: true,
+        sharingAuthorized: true,
+      });
+      driveFileRecordId = driveRecord.id;
+    }
+
+    if (payload.customStreamUrl) {
+      this.customStreamUrls.set(payload.id, {
+        url: payload.customStreamUrl,
+        mimeType: payload.mimeType || 'video/mp4',
+      });
+    }
+
+    const restored: MemMovie = {
+      id: payload.id,
+      slug: payload.slug,
+      title: payload.title,
+      description: payload.description,
+      genre: payload.genre,
+      releaseYear: payload.releaseYear,
+      durationSec: payload.durationSec,
+      posterUrl: payload.posterUrl,
+      backdropUrl: payload.backdropUrl,
+      sourceType: payload.sourceType,
+      driveFileRecordId,
+      publisherUserId: owner.id,
+      publisherName: payload.publisherName,
+      visibility: payload.visibility,
+      unlistedToken: payload.unlistedToken || crypto.randomBytes(10).toString('base64url'),
+      sharingConsentConfirmed: true,
+      mediaFormat: payload.mediaFormat,
+      qualityLabel: payload.qualityLabel,
+      audioTracks: ['Original Stereo'],
+      subtitleTracks: [],
+      revokedAt: null,
+      viewsCount: 0,
+      likesCount: 0,
+      commentsCount: 0,
+      isFeatured: false,
+      createdAt: new Date(),
+    };
+
+    this.movies.set(restored.id, restored);
+    this.nextMovieId = Math.max(this.nextMovieId, restored.id + 1);
+    return restored;
   }
 
   public publishDriveMovie(

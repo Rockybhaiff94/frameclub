@@ -37,6 +37,7 @@ import {
   isSafeMediaUrl,
   SlidingWindowRateLimiter,
   verifyDriveSetupToken,
+  verifyMovieToken,
   verifyPassword,
   verifySessionToken,
   verifyStreamTicket,
@@ -2652,6 +2653,18 @@ export async function createApp() {
   });
 
   // Issue short-lived signed streaming ticket after enforcing movie & room access control
+  const resolveOrRestoreFallbackMovie = async (movieId: number, movieToken?: unknown) => {
+    let movie = fallbackStore.movies.get(movieId);
+    if (!movie && typeof movieToken === 'string' && movieToken.trim()) {
+      const verifiedMovie = verifyMovieToken(movieToken.trim(), movieId);
+      if (verifiedMovie) {
+        await hydrateUserFromSupabase(verifiedMovie.publisherUid);
+        movie = fallbackStore.restoreMovieFromToken(verifiedMovie);
+      }
+    }
+    return movie;
+  };
+
   app.post('/api/movies/:id/stream-ticket', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const movieId = Number.parseInt(String(req.params.id), 10);
@@ -2659,7 +2672,7 @@ export async function createApp() {
       const userId = req.authUser!.id;
 
       if (isUsingFallbackStore()) {
-        const movie = fallbackStore.movies.get(movieId);
+        const movie = await resolveOrRestoreFallbackMovie(movieId, req.body?.movieToken);
         if (!movie) {
           res.status(404).json({ error: 'Movie not found.' });
           return;
@@ -3084,8 +3097,8 @@ export async function createApp() {
         return;
       }
 
-      const createInFallback = () => {
-        const movie = fallbackStore.movies.get(movieId);
+      const createInFallback = async () => {
+        const movie = await resolveOrRestoreFallbackMovie(movieId, req.body?.movieToken);
         if (!movie || movie.revokedAt) {
           res.status(404).json({
             code: 'MOVIE_UNAVAILABLE',
@@ -3145,7 +3158,7 @@ export async function createApp() {
       };
 
       if (isUsingFallbackStore()) {
-        createInFallback();
+        await createInFallback();
         return;
       }
 
