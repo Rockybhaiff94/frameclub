@@ -229,7 +229,7 @@ export default function App() {
         }
 
         if (savedVerifiedUser) {
-          await refreshCatalogAndRooms();
+          void refreshCatalogAndRooms();
           // Sync SDK PiP / participants in background without blocking or re-prompting
           void initializeDiscordActivity({
             silentOnly: true,
@@ -303,7 +303,8 @@ export default function App() {
             }
           }
 
-          await refreshCatalogAndRooms();
+          // Run catalog fetch in parallel with boot completion so UI renders without waiting on extra queries
+          void refreshCatalogAndRooms();
         }
 
         // Support deep-linking into a watch party via ?room=WP-XXXX&invite=...
@@ -368,7 +369,8 @@ export default function App() {
               ? 'Signed in with Google.'
               : 'Discord account connected.'
           );
-          await refreshCatalogAndRooms();
+          // Run catalog fetch in parallel with boot completion so UI renders without waiting on extra queries
+          void refreshCatalogAndRooms();
         } catch {
           notify('Unable to load user profile after sign-in.');
         }
@@ -405,37 +407,47 @@ export default function App() {
     let closed = false;
     let opened = false;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}${resolveProxiedPath('/ws')}`);
+    const isVercelServerless =
+      typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app');
 
-    ws.onopen = () => {
-      opened = true;
-      ws.send(JSON.stringify({ type: 'auth', token, subscribeLobby: true }));
-    };
-    ws.onmessage = (event) => {
-      if (closed) return;
-      try {
-        const msg = JSON.parse(event.data as string) as { type?: string; roomCode?: string };
-        if (msg.type === 'lobby:updated') {
-          void api
-            .listLiveRooms()
-            .then((res) => setLiveRooms(res.rooms))
-            .catch(() => {});
-        } else if (msg.type === 'room:approved' && msg.roomCode) {
-          notify(`Host approved your join request for ${msg.roomCode}. Entering room...`);
-          void handleJoinRoom(msg.roomCode);
+    let ws: WebSocket | null = null;
+    if (isVercelServerless) {
+      pollTimer = setInterval(() => {
+        void refreshCatalogAndRooms();
+      }, 10_000);
+    } else {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${protocol}//${window.location.host}${resolveProxiedPath('/ws')}`);
+
+      ws.onopen = () => {
+        opened = true;
+        ws?.send(JSON.stringify({ type: 'auth', token, subscribeLobby: true }));
+      };
+      ws.onmessage = (event) => {
+        if (closed) return;
+        try {
+          const msg = JSON.parse(event.data as string) as { type?: string; roomCode?: string };
+          if (msg.type === 'lobby:updated') {
+            void api
+              .listLiveRooms()
+              .then((res) => setLiveRooms(res.rooms))
+              .catch(() => {});
+          } else if (msg.type === 'room:approved' && msg.roomCode) {
+            notify(`Host approved your join request for ${msg.roomCode}. Entering room...`);
+            void handleJoinRoom(msg.roomCode);
+          }
+        } catch {
+          // Ignore
         }
-      } catch {
-        // Ignore
-      }
-    };
-    ws.onclose = () => {
-      if (!closed && !opened && !pollTimer) {
-        pollTimer = setInterval(() => {
-          void refreshCatalogAndRooms();
-        }, 10_000);
-      }
-    };
+      };
+      ws.onclose = () => {
+        if (!closed && !opened && !pollTimer) {
+          pollTimer = setInterval(() => {
+            void refreshCatalogAndRooms();
+          }, 10_000);
+        }
+      };
+    }
 
     const onVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
@@ -450,7 +462,7 @@ export default function App() {
       if (pollTimer) clearInterval(pollTimer);
       window.removeEventListener('focus', onVisibilityOrFocus);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
-      ws.close();
+      ws?.close();
     };
   }, [activeRoom, currentUser, handleJoinRoom, notify, refreshCatalogAndRooms]);
 
@@ -667,44 +679,6 @@ export default function App() {
     await handleJoinRoom(passwordPrompt.roomCode, passwordInput.trim(), passwordPrompt.inviteToken);
   };
 
-  if (booting) {
-    return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#FAF6EE] px-6 text-center">
-        <div className="paper-panel flex flex-col items-center rounded-2xl px-8 py-7">
-          <Loader2 className="h-8 w-8 animate-spin text-[#E04332]" aria-hidden="true" />
-          <p className="mt-4 font-display text-xl font-bold tracking-tight text-[#1C1917]">
-            Watch Party
-          </p>
-          <p className="mt-1 text-xs text-[#57534E]">
-            Sketching screening rooms and syncing your Discord session...
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  if (bootError || !currentUser) {
-    return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#FAF6EE] px-6 text-center">
-        <div className="paper-panel max-w-md rounded-2xl p-8">
-          <p className="font-display text-xl font-bold text-[#1C1917]">
-            Unable to launch Watch Party
-          </p>
-          <p className="mt-2 text-sm text-[#57534E]">
-            {bootError ?? 'Session initialization failed.'}
-          </p>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="paper-btn-primary mt-5 rounded-xl px-5 py-2.5 text-sm font-bold"
-          >
-            Retry Connection
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   const handleMoviePublished = useCallback(
     async (committedMovie?: MovieItem) => {
       if (committedMovie) {
@@ -728,8 +702,8 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen text-[#1C1917]">
-      {/* Strict 3-Zone Top Bar Contract — Paper & Ink Edition (Sized for Discord Iframe) */}
+    <div className="min-h-screen bg-[#FAF6EE] text-[#1C1917]">
+      {/* Strict 3-Zone Top Bar Contract — Paper & Ink Edition (Persistent Shell Never Unmounts) */}
       <header className="sticky top-0 z-40 border-b-2 border-[#1C1917] bg-[#FAF6EE]/95 backdrop-blur-sm">
         <div className="mx-auto flex h-14 max-w-[1280px] items-center justify-between gap-4 px-3 sm:px-5 lg:px-6">
           {/* Zone 1: Single-line Hand-Inked Wordmark */}
@@ -781,46 +755,54 @@ export default function App() {
           <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
+              disabled={booting || !currentUser}
               onClick={() => handleOpenCreateModal()}
-              className="paper-btn-primary inline-flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold whitespace-nowrap shrink-0"
+              className="paper-btn-primary inline-flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold whitespace-nowrap shrink-0 disabled:opacity-60"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Host Party</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setActiveRoom(null);
-                setNav('profile');
-                window.scrollTo({ top: 0, behavior: 'instant' });
-              }}
-              aria-label={`Open profile for ${currentUser.displayName}`}
-              title={`${currentUser.displayName} (${
-                discord.inDiscord && discord.sdkStatus === 'connected'
-                  ? 'Discord SDK'
-                  : currentUser.provider
-              })`}
-              className={`inline-flex h-9 items-center gap-2 rounded-xl border-2 border-[#1C1917] bg-[#FFFDF8] p-1 pr-2.5 shadow-[2px_2px_0px_#1C1917] transition-colors hover:bg-[#F3ECDE] ${
-                !activeRoom && nav === 'profile' ? 'bg-[#F4B83A]/40' : ''
-              }`}
-            >
-              {currentUser.avatarUrl && !headerAvatarError ? (
-                <img
-                  src={resolveProxiedPath(currentUser.avatarUrl)}
-                  alt={currentUser.displayName}
-                  onError={() => setHeaderAvatarError(true)}
-                  className="h-6 w-6 rounded-lg border border-[#1C1917] object-cover"
-                />
-              ) : (
-                <span className="flex h-6 w-6 items-center justify-center rounded-lg border border-[#1C1917] bg-[#F4B83A] font-display text-xs font-extrabold text-[#1C1917]">
-                  {currentUser.displayName.slice(0, 1).toUpperCase()}
+            {currentUser ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveRoom(null);
+                  setNav('profile');
+                  window.scrollTo({ top: 0, behavior: 'instant' });
+                }}
+                aria-label={`Open profile for ${currentUser.displayName}`}
+                title={`${currentUser.displayName} (${
+                  discord.inDiscord && discord.sdkStatus === 'connected'
+                    ? 'Discord SDK'
+                    : currentUser.provider
+                })`}
+                className={`inline-flex h-9 items-center gap-2 rounded-xl border-2 border-[#1C1917] bg-[#FFFDF8] p-1 pr-2.5 shadow-[2px_2px_0px_#1C1917] transition-colors hover:bg-[#F3ECDE] ${
+                  !activeRoom && nav === 'profile' ? 'bg-[#F4B83A]/40' : ''
+                }`}
+              >
+                {currentUser.avatarUrl && !headerAvatarError ? (
+                  <img
+                    src={resolveProxiedPath(currentUser.avatarUrl)}
+                    alt={currentUser.displayName}
+                    onError={() => setHeaderAvatarError(true)}
+                    className="h-6 w-6 rounded-lg border border-[#1C1917] object-cover"
+                  />
+                ) : (
+                  <span className="flex h-6 w-6 items-center justify-center rounded-lg border border-[#1C1917] bg-[#F4B83A] font-display text-xs font-extrabold text-[#1C1917]">
+                    {currentUser.displayName.slice(0, 1).toUpperCase()}
+                  </span>
+                )}
+                <span className="hidden max-w-[96px] truncate text-xs font-bold text-[#1C1917] sm:inline">
+                  {currentUser.displayName}
                 </span>
-              )}
-              <span className="hidden max-w-[96px] truncate text-xs font-bold text-[#1C1917] sm:inline">
-                {currentUser.displayName}
-              </span>
-            </button>
+              </button>
+            ) : (
+              <div className="inline-flex h-9 items-center gap-2 rounded-xl border-2 border-[#1C1917] bg-[#FFFDF8] px-3 text-xs font-bold text-[#57534E]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E04332]" aria-hidden="true" />
+                <span className="hidden sm:inline">Syncing...</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -857,7 +839,37 @@ export default function App() {
 
       {/* Main Content */}
       <main>
-        {activeRoom ? (
+        {booting ? (
+          <div className="flex min-h-[65vh] flex-col items-center justify-center px-6 text-center">
+            <div className="paper-panel flex flex-col items-center rounded-2xl px-8 py-7">
+              <Loader2 className="h-8 w-8 animate-spin text-[#E04332]" aria-hidden="true" />
+              <p className="mt-4 font-display text-xl font-bold tracking-tight text-[#1C1917]">
+                Watch Party
+              </p>
+              <p className="mt-1 text-xs text-[#57534E]">
+                Sketching screening rooms and syncing your session...
+              </p>
+            </div>
+          </div>
+        ) : bootError || !currentUser ? (
+          <div className="flex min-h-[65vh] flex-col items-center justify-center px-6 text-center">
+            <div className="paper-panel max-w-md rounded-2xl p-8">
+              <p className="font-display text-xl font-bold text-[#1C1917]">
+                Unable to launch Watch Party
+              </p>
+              <p className="mt-2 text-sm text-[#57534E]">
+                {bootError ?? 'Session initialization failed.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="paper-btn-primary mt-5 rounded-xl px-5 py-2.5 text-sm font-bold"
+              >
+                Retry Connection
+              </button>
+            </div>
+          </div>
+        ) : activeRoom ? (
           <WatchPartyRoom
             key={activeRoom.code}
             initialRoom={activeRoom}
@@ -982,7 +994,7 @@ export default function App() {
       </main>
 
       {/* Create Watch Party Modal */}
-      {showCreateModal && (
+      {showCreateModal && currentUser && (
         <CreateRoomModal
           movies={movies}
           currentUser={currentUser}
