@@ -268,25 +268,12 @@ async function runDiscordSdkAuthFlow(
   context: DiscordActivityContext;
   sessionToken?: string;
 }> {
-  // Step 1: Attempt silent authorization first (succeeds immediately without UI if already authorized).
-  let code = '';
-  try {
-    const silentRes = await withTimeout(
-      discordSdk.commands.authorize({
-        client_id: clientId,
-        response_type: 'code',
-        prompt: 'none',
-        scope: ['identify'],
-      }),
-      6000,
-      'Silent authorization timed out.'
-    );
-    code = silentRes.code;
-  } catch (silentErr) {
-    if (handlers.silentOnly) {
-      throw silentErr;
-    }
-    // Step 2: First-time join — prompt once with identify + applications.commands (falling back to identify)
+  let sessionToken: string | undefined;
+  let user: DiscordActivityContext['user'] = null;
+
+  // When a verified session is already restored (`silentOnly`), never trigger Discord's OAuth authorize popup/RPC.
+  if (!handlers.silentOnly) {
+    let code = '';
     try {
       const firstRes = await withTimeout(
         discordSdk.commands.authorize({
@@ -298,7 +285,12 @@ async function runDiscordSdkAuthFlow(
         'Discord authorization timed out.'
       );
       code = firstRes.code;
-    } catch {
+    } catch (authErr) {
+      const msg = authErr instanceof Error ? authErr.message : String(authErr ?? '');
+      // Do not re-open an OAuth popup if the user explicitly closed/cancelled the authorization window
+      if (/cancel|closed|denied/i.test(msg)) {
+        throw authErr;
+      }
       const fallbackRes = await withTimeout(
         discordSdk.commands.authorize({
           client_id: clientId,
@@ -310,37 +302,47 @@ async function runDiscordSdkAuthFlow(
       );
       code = fallbackRes.code;
     }
-  }
 
-  const tokenRes = await withTimeout(
-    fetch(resolveProxiedPath('/api/discord/token'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code }),
-    }),
-    15000,
-    'Discord token exchange timed out.'
-  );
-
-  if (!tokenRes.ok) {
-    const errData = (await tokenRes.json().catch(() => ({}))) as { error?: string };
-    throw new Error(
-      errData.error || 'Failed to authenticate Discord Activity session with backend.'
+    const tokenRes = await withTimeout(
+      fetch(resolveProxiedPath('/api/discord/token'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      }),
+      15000,
+      'Discord token exchange timed out.'
     );
+
+    if (!tokenRes.ok) {
+      const errData = (await tokenRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(
+        errData.error || 'Failed to authenticate Discord Activity session with backend.'
+      );
+    }
+
+    const tokenData = (await tokenRes.json()) as {
+      access_token: string;
+      sessionToken?: string;
+    };
+    sessionToken = tokenData.sessionToken;
+
+    const authResult = await withTimeout(
+      discordSdk.commands.authenticate({
+        access_token: tokenData.access_token,
+      }),
+      10000,
+      'Discord SDK authenticate timed out.'
+    );
+
+    user = authResult.user
+      ? {
+          id: authResult.user.id,
+          username: authResult.user.username,
+          globalName: authResult.user.global_name ?? authResult.user.username,
+          avatarUrl: buildDiscordAvatarUrl(authResult.user.id, authResult.user.avatar),
+        }
+      : null;
   }
-
-  const tokenData = (await tokenRes.json()) as {
-    access_token: string;
-    sessionToken?: string;
-  };
-
-  const authResult = await withTimeout(
-    discordSdk.commands.authenticate({
-      access_token: tokenData.access_token,
-    }),
-    10000,
-    'Discord SDK authenticate timed out.'
-  );
 
   const interactivePipSupported = env.platform !== 'mobile';
   let interactivePipEnabled = false;
@@ -356,15 +358,6 @@ async function runDiscordSdkAuthFlow(
       console.warn('Interactive PiP setConfig unsupported in this client:', pipErr);
     }
   }
-
-  const user = authResult.user
-    ? {
-        id: authResult.user.id,
-        username: authResult.user.username,
-        globalName: authResult.user.global_name ?? authResult.user.username,
-        avatarUrl: buildDiscordAvatarUrl(authResult.user.id, authResult.user.avatar),
-      }
-    : null;
 
   let initialParticipants: DiscordParticipant[] = [];
   try {
@@ -404,7 +397,7 @@ async function runDiscordSdkAuthFlow(
     .catch(() => {});
 
   return {
-    sessionToken: tokenData.sessionToken,
+    sessionToken,
     context: {
       inDiscord: true,
       ready: true,
