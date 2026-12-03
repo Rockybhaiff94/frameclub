@@ -91,16 +91,21 @@ import {
   sbUpsertGoogleAccount,
 } from './src/server/supabaseUsers.ts';
 import {
+  computeDeterministicMovieId,
+  logPublishLifecycle,
   sbDeleteWatchHistoryItem,
   sbGetThumbnail,
   sbGetWatchRoom,
   sbListActivePublishedMovies,
+  sbListPublishedMoviesForOwnerResult,
   sbListWatchHistory,
+  sbPublishMovieIdempotent,
   sbSaveThumbnail,
   sbRevokePublishedMovie,
   sbUpsertPublishedMovie,
   sbUpsertWatchHistory,
   sbUpsertWatchRoom,
+  type SbPublishMovieOutcome,
 } from './src/server/supabaseState.ts';
 import { runWeeklyCleanup } from './src/server/cleanupJob.ts';
 import {
@@ -115,7 +120,9 @@ import {
 } from './src/server/driveProxy.ts';
 import {
   buildRoomDetail,
+  CatalogFetchError,
   getMovieCatalogForUser,
+  getPublishedMoviesForUser,
   listPublicLiveRooms,
 } from './src/server/roomsService.ts';
 import { ensureSeedData, OPEN_CINEMA_STREAM_MAP } from './src/server/seed.ts';
@@ -217,10 +224,14 @@ export async function createApp() {
   const persistPublishedMoviePointer = async (
     movie: ReturnType<typeof fallbackStore.publishDriveMovie>,
     publisherUid: string,
-    driveFileMeta: { id: string; mimeType: string; size?: string; googleAccountId: number | null }
-  ) => {
-    await sbUpsertPublishedMovie({
+    driveFileMeta: { id: string; mimeType: string; size?: string; googleAccountId: number | null },
+    correlationId?: string
+  ): Promise<SbPublishMovieOutcome> => {
+    return sbPublishMovieIdempotent({
+      correlationId: correlationId || crypto.randomUUID(),
+      ownerUserId: movie.publisherUserId,
       movieId: movie.id,
+      publicId: movie.slug,
       slug: movie.slug,
       publisherUid,
       publisherName: movie.publisherName,
@@ -1567,13 +1578,21 @@ export async function createApp() {
         visibility,
       });
       const createdMem = fallbackStore.movies.get(movie.id);
-      if (createdMem) {
-        await persistPublishedMoviePointer(createdMem, userRecord.uid, {
+      if (createdMem && isSupabaseUsersConfigured()) {
+        const persisted = await persistPublishedMoviePointer(createdMem, userRecord.uid, {
           id: meta.id,
           mimeType: meta.mimeType,
           size: meta.size,
           googleAccountId: resolved.accountId,
         });
+        if (!persisted.ok) {
+          res.status(502).json({
+            error: 'Unable to persist published movie to database. Please try again.',
+            code: 'PUBLISH_PERSISTENCE_FAILED',
+          });
+          return;
+        }
+        fallbackStore.hydratePublishedMovieRow(persisted.row);
       }
 
       if (payload.discordUserId) {
@@ -1967,10 +1986,19 @@ export async function createApp() {
   });
 
   app.post('/api/drive/publish', requireVerifiedAuth, async (req: AuthedRequest, res) => {
+    const correlationId = crypto.randomUUID();
+    const user = req.authUser!;
+    const requestedDriveFileId =
+      typeof req.body?.driveFileId === 'string' ? req.body.driveFileId.trim() : '';
+
+    logPublishLifecycle('movie_publish_requested', {
+      correlationId,
+      userId: user.uid,
+      driveFileId: requestedDriveFileId || null,
+    });
+
     try {
-      const user = req.authUser!;
-      const driveFileId =
-        typeof req.body?.driveFileId === 'string' ? req.body.driveFileId.trim() : '';
+      const driveFileId = requestedDriveFileId;
       const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
       const description =
         typeof req.body?.description === 'string' ? req.body.description.trim() : '';
@@ -1994,14 +2022,32 @@ export async function createApp() {
           : null;
 
       if (!driveFileId || !title || title.length < 2 || title.length > 120) {
+        logPublishLifecycle('movie_publish_failed', {
+          correlationId,
+          userId: user.uid,
+          driveFileId: driveFileId || null,
+          errorCode: 'INVALID_PAYLOAD',
+        });
         res.status(400).json({ error: 'Valid Google Drive file and title (2–120 chars) required.' });
         return;
       }
       if (!description || description.length < 10) {
+        logPublishLifecycle('movie_publish_failed', {
+          correlationId,
+          userId: user.uid,
+          driveFileId,
+          errorCode: 'INVALID_DESCRIPTION',
+        });
         res.status(400).json({ error: 'Please provide a brief movie description (at least 10 characters).' });
         return;
       }
       if (!sharingConsentConfirmed) {
+        logPublishLifecycle('movie_publish_failed', {
+          correlationId,
+          userId: user.uid,
+          driveFileId,
+          errorCode: 'CONSENT_REQUIRED',
+        });
         res.status(400).json({
           error: 'You must confirm you own or are legally authorized to share this video.',
         });
@@ -2029,6 +2075,12 @@ export async function createApp() {
       if (!driveAccessToken) {
         const existingProfile = await buildUserProfile(user.id, user.provider);
         const isExpired = existingProfile?.driveStatus === 'expired';
+        logPublishLifecycle('movie_publish_failed', {
+          correlationId,
+          userId: user.uid,
+          driveFileId,
+          errorCode: isExpired ? 'DRIVE_AUTH_EXPIRED' : 'DRIVE_NOT_CONNECTED',
+        });
         res.status(401).json({
           code: isExpired ? 'DRIVE_AUTH_EXPIRED' : 'DRIVE_NOT_CONNECTED',
           error: isExpired
@@ -2050,6 +2102,12 @@ export async function createApp() {
             if (isSupabaseUsersConfigured()) {
               await sbMarkGoogleAccountExpired(user.uid);
             }
+            logPublishLifecycle('movie_publish_failed', {
+              correlationId,
+              userId: user.uid,
+              driveFileId,
+              errorCode: 'DRIVE_AUTH_EXPIRED',
+            });
             res.status(401).json({
               code: 'DRIVE_AUTH_EXPIRED',
               error: 'Your Google Drive authorization has expired.',
@@ -2064,11 +2122,23 @@ export async function createApp() {
         }
       }
       if (meta.capabilities?.canDownload === false) {
+        logPublishLifecycle('movie_publish_failed', {
+          correlationId,
+          userId: user.uid,
+          driveFileId,
+          errorCode: 'DOWNLOAD_RESTRICTED',
+        });
         res.status(403).json({
           error: 'Google Drive restricts downloading this file, so it cannot be streamed.',
         });
         return;
       }
+
+      logPublishLifecycle('movie_publish_validated', {
+        correlationId,
+        userId: user.uid,
+        driveFileId: meta.id,
+      });
 
       const durationSec = meta.videoMediaMetadata?.durationMillis
         ? Math.max(1, Math.round(Number(meta.videoMediaMetadata.durationMillis) / 1000))
@@ -2094,6 +2164,7 @@ export async function createApp() {
         .slice(0, 48);
       const slug = `${slugBase || 'film'}-${crypto.randomBytes(3).toString('hex')}`;
       const unlistedToken = crypto.randomBytes(10).toString('base64url');
+      const canonicalMovieId = computeDeterministicMovieId(user.uid, meta.id);
 
       const detectedTracks =
         rawAudioTracks.length > 0
@@ -2101,6 +2172,52 @@ export async function createApp() {
           : detectAudioLanguagesFromTitle(`${title} ${meta.name}`);
 
       if (isUsingFallbackStore()) {
+        if (isSupabaseUsersConfigured()) {
+          // Authoritative commit to Supabase FIRST — never report 201 if persistence fails
+          const commitRes = await sbPublishMovieIdempotent({
+            correlationId,
+            ownerUserId: user.id,
+            movieId: canonicalMovieId,
+            publicId: slug,
+            slug,
+            publisherUid: user.uid,
+            publisherName: user.displayName,
+            driveFileId: meta.id,
+            googleAccountId: resolvedAccountId,
+            mimeType: meta.mimeType,
+            sizeBytes: meta.size ?? '0',
+            title,
+            description,
+            genre: genre.slice(0, 32) || 'Independent',
+            releaseYear: new Date().getFullYear(),
+            durationSec,
+            posterUrl: safePoster,
+            visibility,
+            unlistedToken,
+            mediaFormat,
+            qualityLabel,
+            audioTracks: detectedTracks,
+          });
+
+          if (!commitRes.ok) {
+            res.status(commitRes.status >= 500 ? commitRes.status : 500).json({
+              code: 'PUBLISH_PERSISTENCE_FAILED',
+              error: 'Unable to commit published movie to database. Please retry.',
+              correlationId,
+            });
+            return;
+          }
+
+          const canonicalMem = fallbackStore.hydratePublishedMovieRow(commitRes.row);
+          const statusCode = commitRes.action === 'already_exists' ? 200 : 201;
+          res.status(statusCode).json({
+            movie: fallbackStore.formatMovieItem(canonicalMem, user.id),
+            alreadyPublished: commitRes.action === 'already_exists',
+            correlationId,
+          });
+          return;
+        }
+
         const driveRecord = fallbackStore.upsertDriveFile({
           ownerUserId: user.id,
           googleAccountId: resolvedAccountId,
@@ -2115,6 +2232,7 @@ export async function createApp() {
           sharingAuthorized: true,
         });
         const created = fallbackStore.publishDriveMovie({
+          canonicalId: canonicalMovieId,
           slug,
           title,
           description,
@@ -2134,76 +2252,137 @@ export async function createApp() {
           audioTracks: detectedTracks,
           subtitleTracks: [],
         });
-        await persistPublishedMoviePointer(created, user.uid, {
-          id: meta.id,
-          mimeType: meta.mimeType,
-          size: meta.size,
-          googleAccountId: resolvedAccountId,
+        logPublishLifecycle('movie_publish_database_committed', {
+          correlationId,
+          userId: user.uid,
+          driveFileId: meta.id,
+          movieId: created.id,
+          publicationStatus: 'published',
         });
-        res.status(201).json({ movie: fallbackStore.formatMovieItem(created, user.id) });
+        res.status(201).json({ movie: fallbackStore.formatMovieItem(created, user.id), correlationId });
         return;
       }
 
-      const [driveRecord] = await db
-        .insert(driveFiles)
-        .values({
-          ownerUserId: user.id,
-          googleAccountId: resolvedAccountId,
-          driveFileId: meta.id,
-          name: meta.name,
-          mimeType: meta.mimeType,
-          sizeBytes: meta.size ?? '0',
-          durationSec,
-          thumbnailUrl: meta.thumbnailLink ?? null,
-          driveCreatedTime: meta.createdTime ?? null,
-          canDownload: true,
-          sharingAuthorized: true,
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: [driveFiles.ownerUserId, driveFiles.driveFileId],
-          set: {
-            googleAccountId: resolvedAccountId ?? undefined,
-            sharingAuthorized: true,
-            canDownload: true,
+      const txOutcome = await db.transaction(async (tx) => {
+        const [driveRecord] = await tx
+          .insert(driveFiles)
+          .values({
+            ownerUserId: user.id,
+            googleAccountId: resolvedAccountId,
+            driveFileId: meta.id,
+            name: meta.name,
+            mimeType: meta.mimeType,
+            sizeBytes: meta.size ?? '0',
             durationSec,
             thumbnailUrl: meta.thumbnailLink ?? null,
+            driveCreatedTime: meta.createdTime ?? null,
+            canDownload: true,
+            sharingAuthorized: true,
             updatedAt: new Date(),
-          },
-        })
-        .returning();
+          })
+          .onConflictDoUpdate({
+            target: [driveFiles.ownerUserId, driveFiles.driveFileId],
+            set: {
+              googleAccountId: resolvedAccountId ?? undefined,
+              sharingAuthorized: true,
+              canDownload: true,
+              durationSec,
+              thumbnailUrl: meta.thumbnailLink ?? null,
+              updatedAt: new Date(),
+            },
+          })
+          .returning();
 
-      const [createdMovie] = await db
-        .insert(movies)
-        .values({
-          slug,
-          title,
-          description,
-          genre: genre.slice(0, 32) || 'Independent',
-          releaseYear: new Date().getFullYear(),
-          durationSec,
-          posterUrl: safePoster,
-          backdropUrl: safePoster,
-          sourceType: 'drive',
-          driveFileRecordId: driveRecord.id,
-          publisherUserId: user.id,
-          publisherName: user.displayName,
-          visibility,
-          unlistedToken,
-          mediaFormat,
-          qualityLabel,
-          sharingConsentConfirmed: true,
-        })
-        .returning();
+        const [existingMovie] = await tx
+          .select()
+          .from(movies)
+          .where(and(eq(movies.publisherUserId, user.id), eq(movies.driveFileRecordId, driveRecord.id)))
+          .limit(1);
 
-      res.status(201).json({ movie: createdMovie });
+        if (existingMovie && !existingMovie.revokedAt) {
+          return { movie: existingMovie, action: 'already_exists' as const };
+        }
+        if (existingMovie && existingMovie.revokedAt) {
+          const [republished] = await tx
+            .update(movies)
+            .set({
+              title,
+              description,
+              genre: genre.slice(0, 32) || 'Independent',
+              posterUrl: safePoster,
+              backdropUrl: safePoster,
+              visibility,
+              revokedAt: null,
+            })
+            .where(eq(movies.id, existingMovie.id))
+            .returning();
+          return { movie: republished, action: 'republished' as const };
+        }
+
+        const [createdMovie] = await tx
+          .insert(movies)
+          .values({
+            slug,
+            title,
+            description,
+            genre: genre.slice(0, 32) || 'Independent',
+            releaseYear: new Date().getFullYear(),
+            durationSec,
+            posterUrl: safePoster,
+            backdropUrl: safePoster,
+            sourceType: 'drive',
+            driveFileRecordId: driveRecord.id,
+            publisherUserId: user.id,
+            publisherName: user.displayName,
+            visibility,
+            unlistedToken,
+            mediaFormat,
+            qualityLabel,
+            sharingConsentConfirmed: true,
+          })
+          .returning();
+
+        return { movie: createdMovie, action: 'created' as const };
+      });
+
+      if (txOutcome.action === 'already_exists') {
+        logPublishLifecycle('movie_publish_already_exists', {
+          correlationId,
+          userId: user.uid,
+          driveFileId: meta.id,
+          movieId: txOutcome.movie.id,
+          publicationStatus: 'published',
+        });
+      } else {
+        logPublishLifecycle('movie_publish_database_committed', {
+          correlationId,
+          userId: user.uid,
+          driveFileId: meta.id,
+          movieId: txOutcome.movie.id,
+          publicationStatus: 'published',
+        });
+      }
+
+      res
+        .status(txOutcome.action === 'already_exists' ? 200 : 201)
+        .json({
+          movie: txOutcome.movie,
+          alreadyPublished: txOutcome.action === 'already_exists',
+          correlationId,
+        });
     } catch (error) {
+      logPublishLifecycle('movie_publish_failed', {
+        correlationId,
+        userId: user.uid,
+        driveFileId: requestedDriveFileId || null,
+        errorCode: error instanceof Error ? error.message : 'PUBLISH_ERROR',
+      });
       if (error instanceof Error && error.message === 'DRIVE_AUTH_EXPIRED') {
         res.status(401).json({ error: 'Google Drive session expired. Please reconnect.' });
         return;
       }
       console.error('Publish movie failed:', error);
-      res.status(500).json({ error: 'Failed to publish movie from Google Drive.' });
+      res.status(500).json({ error: 'Failed to publish movie from Google Drive.', correlationId });
     }
   });
 
@@ -2211,12 +2390,55 @@ export async function createApp() {
   // 4. MOVIES, DISCOVERY, LIKES, VIEWS & SECURE STREAMING ROUTES
   // ---------------------------------------------------------------------------
 
+  // Authoritative owner-only endpoint for My Library Published Movies (separate from Drive file listing)
+  app.get('/api/movies/published', requireVerifiedAuth, async (req: AuthedRequest, res) => {
+    const correlationId = crypto.randomUUID();
+    try {
+      await ensureSeedData();
+      const moviesList = await getPublishedMoviesForUser(
+        req.authUser!.id,
+        req.authUser!.uid,
+        wsHub,
+        correlationId
+      );
+      res.json({
+        movies: moviesList,
+        totalCount: moviesList.length,
+        correlationId,
+      });
+    } catch (error) {
+      if (error instanceof CatalogFetchError) {
+        res.status(error.status).json({
+          code: error.code,
+          error: error.message,
+          correlationId,
+        });
+        return;
+      }
+      logPublishLifecycle('published_movies_fetch_failed', {
+        correlationId,
+        userId: req.authUser?.uid ?? null,
+        errorCode: error instanceof Error ? error.message : 'PUBLISHED_FETCH_ERROR',
+      });
+      console.error('GET /api/movies/published failed:', error);
+      res.status(503).json({
+        code: 'CATALOG_FETCH_FAILED',
+        error: 'Unable to fetch your published movies from database.',
+        correlationId,
+      });
+    }
+  });
+
   app.get('/api/movies', optionalAuth, async (req: AuthedRequest, res) => {
     try {
       await ensureSeedData();
       const list = await getMovieCatalogForUser(req.authUser?.id ?? null, wsHub);
       res.json({ movies: list });
     } catch (error) {
+      if (error instanceof CatalogFetchError) {
+        res.status(error.status).json({ code: error.code, error: error.message });
+        return;
+      }
       console.error('GET /api/movies failed:', error);
       res.status(500).json({ error: 'Unable to load movie catalog.' });
     }
@@ -2501,12 +2723,22 @@ export async function createApp() {
       const userId = req.authUser!.id;
 
       if (isUsingFallbackStore()) {
+        if (!fallbackStore.movies.has(movieId) && isSupabaseUsersConfigured()) {
+          const ownerRes = await sbListPublishedMoviesForOwnerResult(req.authUser!.uid);
+          if (ownerRes.ok) {
+            for (const row of ownerRes.rows) fallbackStore.hydratePublishedMovieRow(row);
+          }
+        }
+        const revokedRemote = await sbRevokePublishedMovie(movieId, req.authUser!.uid);
+        if (!revokedRemote) {
+          res.status(502).json({ error: 'Unable to update publication status in database.' });
+          return;
+        }
         const ok = fallbackStore.removeMovieFromLibrary(movieId, userId);
         if (!ok) {
           res.status(403).json({ error: 'Only the movie owner can remove this movie.' });
           return;
         }
-        await sbRevokePublishedMovie(movieId, req.authUser!.uid);
         cancelStreamsForMovie(movieId);
         await wsHub.notifyMovieRevoked(movieId);
         res.json({ ok: true, driveFilePreserved: true });

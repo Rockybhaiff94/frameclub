@@ -30,15 +30,34 @@ import {
   markDbFallbackActive,
 } from './fallbackStore.ts';
 import {
+  logPublishLifecycle,
   sbGetWatchRoom,
-  sbListActivePublishedMovies,
+  sbListActivePublishedMoviesResult,
   sbListActiveWatchRooms,
+  sbListPublishedMoviesForOwnerResult,
 } from './supabaseState.ts';
 import { isSupabaseUsersConfigured, sbListConnectedGoogleOwnerUids } from './supabaseUsers.ts';
 
-async function syncFallbackMoviesFromSupabase(): Promise<void> {
-  const rows = await sbListActivePublishedMovies();
-  for (const row of rows) {
+export class CatalogFetchError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  constructor(message: string, status = 503, code = 'CATALOG_FETCH_FAILED') {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function syncFallbackMoviesFromSupabase(correlationId?: string): Promise<void> {
+  const res = await sbListActivePublishedMoviesResult(correlationId);
+  if (!res.ok) {
+    throw new CatalogFetchError(
+      'Unable to load published movies from Supabase right now.',
+      res.status >= 500 ? res.status : 503,
+      res.code ?? 'CATALOG_FETCH_FAILED'
+    );
+  }
+  for (const row of res.rows) {
     fallbackStore.hydratePublishedMovieRow(row);
   }
 }
@@ -61,6 +80,72 @@ async function syncFallbackRoomsFromSupabase(wsHub: WatchPartyWsHub): Promise<vo
   }
 }
 
+export async function getPublishedMoviesForUser(
+  userId: number,
+  userUid: string,
+  wsHub: WatchPartyWsHub,
+  correlationId: string
+): Promise<MovieItem[]> {
+  logPublishLifecycle('published_movies_fetch_started', {
+    correlationId,
+    userId: userUid,
+  });
+
+  if (isUsingFallbackStore()) {
+    if (isSupabaseUsersConfigured()) {
+      const ownerRes = await sbListPublishedMoviesForOwnerResult(userUid, correlationId);
+      if (!ownerRes.ok) {
+        throw new CatalogFetchError(
+          'Unable to reach database for your published movies.',
+          ownerRes.status >= 500 ? ownerRes.status : 503,
+          ownerRes.code ?? 'CATALOG_FETCH_FAILED'
+        );
+      }
+      for (const row of ownerRes.rows) {
+        fallbackStore.hydratePublishedMovieRow(row);
+      }
+    }
+
+    let list = fallbackStore.getPublishedMoviesForOwner(userId, userUid, wsHub);
+    if (isSupabaseUsersConfigured()) {
+      const connectedUids = await sbListConnectedGoogleOwnerUids();
+      list = list.map((item) => ({
+        ...item,
+        playbackAvailable: item.sourceType !== 'drive' || connectedUids.has(item.publisherUid ?? userUid),
+      }));
+    }
+
+    logPublishLifecycle('published_movies_fetch_succeeded', {
+      correlationId,
+      userId: userUid,
+      queryCount: list.length,
+    });
+    logPublishLifecycle('published_movies_count_updated', {
+      correlationId,
+      userId: userUid,
+      queryCount: list.length,
+    });
+    return list;
+  }
+
+  // PostgreSQL/Drizzle mode
+  const allCatalog = await getMovieCatalogForUser(userId, wsHub);
+  const owned = allCatalog.filter(
+    (m) => m.sourceType === 'drive' && (m.publisherUserId === userId || m.publisherUid === userUid)
+  );
+  logPublishLifecycle('published_movies_fetch_succeeded', {
+    correlationId,
+    userId: userUid,
+    queryCount: owned.length,
+  });
+  logPublishLifecycle('published_movies_count_updated', {
+    correlationId,
+    userId: userUid,
+    queryCount: owned.length,
+  });
+  return owned;
+}
+
 export async function getMovieCatalogForUser(
   userId: number | null,
   wsHub: WatchPartyWsHub
@@ -73,10 +158,11 @@ export async function getMovieCatalogForUser(
       return list.map((item) => {
         if (item.sourceType !== 'drive') return item;
         const owner = fallbackStore.getUserById(item.publisherUserId);
-        if (!owner) return item;
+        const ownerUid = item.publisherUid ?? owner?.uid;
+        if (!ownerUid) return item;
         return {
           ...item,
-          playbackAvailable: connectedUids.has(owner.uid),
+          playbackAvailable: connectedUids.has(ownerUid),
         };
       });
     }

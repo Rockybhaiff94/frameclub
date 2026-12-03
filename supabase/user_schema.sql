@@ -80,6 +80,7 @@ create table if not exists public.wp_published_movies (
   movie_id bigint not null unique,
   public_id text unique,
   slug text not null unique,
+  owner_user_id bigint,
   publisher_uid text not null,
   publisher_name text not null,
   drive_file_id text not null,
@@ -97,6 +98,7 @@ create table if not exists public.wp_published_movies (
   price numeric(10,2) not null default 0,
   currency text not null default 'USD',
   publication_status text not null default 'published',
+  is_published boolean not null default true,
   unlisted_token text not null,
   media_format text not null default 'MP4',
   quality_label text not null default 'HD Stream',
@@ -109,16 +111,81 @@ create table if not exists public.wp_published_movies (
 );
 
 -- Safe idempotent migration if wp_published_movies was created previously
+alter table public.wp_published_movies add column if not exists owner_user_id bigint;
 alter table public.wp_published_movies add column if not exists public_id text;
 alter table public.wp_published_movies add column if not exists drive_connection_ref text;
 alter table public.wp_published_movies add column if not exists price numeric(10,2) not null default 0;
 alter table public.wp_published_movies add column if not exists currency text not null default 'USD';
 alter table public.wp_published_movies add column if not exists publication_status text not null default 'published';
+alter table public.wp_published_movies add column if not exists is_published boolean not null default true;
 alter table public.wp_published_movies alter column expires_at drop not null;
 alter table public.wp_published_movies alter column expires_at set default null;
 update public.wp_published_movies set expires_at = null where expires_at is not null;
 update public.wp_published_movies set public_id = slug where public_id is null;
+update public.wp_published_movies
+set is_published = (revoked_at is null and coalesce(publication_status, 'published') = 'published')
+where is_published is distinct from (revoked_at is null and coalesce(publication_status, 'published') = 'published');
 create unique index if not exists wp_published_movies_public_id_idx on public.wp_published_movies(public_id);
+
+-- Backfill owner_user_id from wp_users where missing
+update public.wp_published_movies m
+set owner_user_id = u.id
+from public.wp_users u
+where m.publisher_uid = u.uid
+  and m.owner_user_id is null;
+
+-- Safely consolidate any historical duplicate rows per (publisher_uid, drive_file_id)
+-- preserving canonical row, foreign-key/watch-room/history references, and public_id
+do $$
+declare
+  dup_group record;
+  v_canonical_id bigint;
+  v_canonical_movie_id bigint;
+begin
+  for dup_group in
+    select publisher_uid, drive_file_id
+    from public.wp_published_movies
+    group by publisher_uid, drive_file_id
+    having count(*) > 1
+  loop
+    select id, movie_id
+    into v_canonical_id, v_canonical_movie_id
+    from public.wp_published_movies
+    where publisher_uid = dup_group.publisher_uid
+      and drive_file_id = dup_group.drive_file_id
+    order by
+      (revoked_at is null and coalesce(publication_status, 'published') = 'published') desc,
+      created_at asc,
+      id asc
+    limit 1;
+
+    update public.wp_watch_rooms r
+    set movie_id = v_canonical_movie_id
+    where r.movie_id in (
+      select movie_id from public.wp_published_movies
+      where publisher_uid = dup_group.publisher_uid
+        and drive_file_id = dup_group.drive_file_id
+        and id <> v_canonical_id
+    );
+
+    update public.wp_watch_history h
+    set movie_id = v_canonical_movie_id
+    where h.movie_id in (
+      select movie_id from public.wp_published_movies
+      where publisher_uid = dup_group.publisher_uid
+        and drive_file_id = dup_group.drive_file_id
+        and id <> v_canonical_id
+    );
+
+    delete from public.wp_published_movies
+    where publisher_uid = dup_group.publisher_uid
+      and drive_file_id = dup_group.drive_file_id
+      and id <> v_canonical_id;
+  end loop;
+end $$;
+
+create unique index if not exists wp_published_movies_owner_file_unique_idx
+  on public.wp_published_movies(publisher_uid, drive_file_id);
 
 -- Uploaded movie thumbnails (served via /api/media/thumbnail/:id; published movie thumbnails persist)
 create table if not exists public.wp_thumbnails (
@@ -209,7 +276,22 @@ for select
 using (
   visibility = 'public'
   and publication_status = 'published'
+  and is_published = true
   and revoked_at is null
+);
+
+-- Authenticated publishers can always read their own published movies regardless of visibility or Drive state
+drop policy if exists "wp_published_movies_owner_select" on public.wp_published_movies;
+create policy "wp_published_movies_owner_select"
+on public.wp_published_movies
+for select
+to authenticated
+using (
+  exists (
+    select 1 from public.wp_users u
+    where u.uid = wp_published_movies.publisher_uid
+      and u.auth_user_id = (select auth.uid())
+  )
 );
 
 -- Authenticated users can read or delete ONLY their own temporary watch history

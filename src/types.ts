@@ -39,7 +39,9 @@ export interface MovieItem {
   backdropUrl: string;
   sourceType: 'drive' | 'open_cinema';
   publisherUserId: number;
+  publisherUid?: string;
   publisherName: string;
+  driveFileId?: string;
   visibility: 'public' | 'unlisted' | 'private';
   viewsCount: number;
   likesCount: number;
@@ -50,6 +52,7 @@ export interface MovieItem {
   movieToken?: string;
   audioTracks?: string[];
   publicationStatus?: 'published' | 'unpublished';
+  isPublished?: boolean;
   playbackAvailable?: boolean;
   price?: number;
   currency?: string;

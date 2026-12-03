@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ExternalLink,
   Film,
@@ -13,6 +14,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -34,10 +36,14 @@ export interface DriveDmRequestResult {
 interface DriveLibraryViewProps {
   currentUser: UserProfile;
   publishedMovies: MovieItem[];
+  publishedLoading?: boolean;
+  publishedError?: string | null;
   onConnectGoogleDrive: () => Promise<void>;
   onDisconnectGoogleDrive: () => Promise<void>;
   onRequestDriveSetupDm: () => Promise<DriveDmRequestResult>;
-  onMoviePublished: () => Promise<void>;
+  onRefreshPublished: () => Promise<void>;
+  onMoviePublished: (movie?: MovieItem) => Promise<void>;
+  onUnpublishMovie?: (movieId: number) => Promise<void>;
   onStartParty: (movie: MovieItem) => void;
   onNotify: (msg: string) => void;
 }
@@ -57,10 +63,14 @@ function formatFileSize(bytes: number): string {
 export function DriveLibraryView({
   currentUser,
   publishedMovies,
+  publishedLoading = false,
+  publishedError = null,
   onConnectGoogleDrive,
   onDisconnectGoogleDrive,
   onRequestDriveSetupDm,
+  onRefreshPublished,
   onMoviePublished,
+  onUnpublishMovie,
   onStartParty,
   onNotify,
 }: DriveLibraryViewProps) {
@@ -77,6 +87,9 @@ export function DriveLibraryView({
   const [dmState, setDmState] = useState<DriveDmRequestResult | null>(null);
   const [search, setSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [confirmUnpublishId, setConfirmUnpublishId] = useState<number | null>(null);
+  const [unpublishingId, setUnpublishingId] = useState<number | null>(null);
+  const filesReqSeqRef = useRef(0);
 
   // Publish modal state
   const [selectedFile, setSelectedFile] = useState<DriveVideoItem | null>(null);
@@ -93,15 +106,18 @@ export function DriveLibraryView({
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
 
   const loadFiles = useCallback(async (q = '', pageToken = '', append = false) => {
+    const seq = ++filesReqSeqRef.current;
     if (append) setLoadingMore(true);
     else setLoading(true);
     setError(null);
     try {
       const res = await api.listDriveFiles(q, pageToken);
+      if (seq !== filesReqSeqRef.current) return;
       setDriveAuthExpired(false);
       setNextPageToken(res.nextPageToken ?? null);
       setDriveFiles((prev) => (append ? [...prev, ...res.files] : res.files));
     } catch (err) {
+      if (seq !== filesReqSeqRef.current) return;
       if (err instanceof ApiError && err.code === 'DRIVE_AUTH_EXPIRED') {
         setDriveAuthExpired(true);
         if (!append) setDriveFiles([]);
@@ -116,8 +132,10 @@ export function DriveLibraryView({
         setError(err instanceof Error ? err.message : 'Unable to browse Google Drive videos.');
       }
     } finally {
-      if (append) setLoadingMore(false);
-      else setLoading(false);
+      if (seq === filesReqSeqRef.current) {
+        if (append) setLoadingMore(false);
+        else setLoading(false);
+      }
     }
   }, []);
 
@@ -130,6 +148,10 @@ export function DriveLibraryView({
       setNextPageToken(null);
     }
   }, [currentUser.driveConnected, currentUser.driveStatus, loadFiles]);
+
+  useEffect(() => {
+    void onRefreshPublished();
+  }, [onRefreshPublished]);
 
   const handleConnect = async () => {
     if (connecting) return;
@@ -212,7 +234,7 @@ export function DriveLibraryView({
 
   const handlePublish = async (e: FormEvent) => {
     e.preventDefault();
-    if (!selectedFile) return;
+    if (!selectedFile || publishing) return;
 
     if (title.trim().length < 2) {
       setPublishError('Enter a movie title (at least 2 characters).');
@@ -234,7 +256,7 @@ export function DriveLibraryView({
         .split(/[,+/|]+/)
         .map((s) => s.trim())
         .filter(Boolean);
-      await api.publishDriveMovie({
+      const publishedRes = await api.publishDriveMovie({
         driveFileId: selectedFile.driveFileId,
         title: title.trim(),
         description: description.trim(),
@@ -245,8 +267,12 @@ export function DriveLibraryView({
         sharingConsentConfirmed: true,
       });
       setSelectedFile(null);
-      await Promise.all([onMoviePublished(), loadFiles(search)]);
-      onNotify(`Published "${title.trim()}" to Watch Party.`);
+      await onMoviePublished(publishedRes.movie);
+      onNotify(
+        publishedRes.alreadyPublished
+          ? `"${publishedRes.movie.title}" is already published — showing existing record.`
+          : `Published "${publishedRes.movie.title}" to Watch Party.`
+      );
     } catch (err) {
       setPublishError(err instanceof Error ? err.message : 'Failed to publish movie.');
     } finally {
@@ -662,15 +688,58 @@ export function DriveLibraryView({
         )}
       </section>
 
-      {/* Your Published Movies */}
+      {/* Your Published Movies (Database Authoritative — Independent of Drive File Listing) */}
       <section className="space-y-4 border-t-2 border-dashed border-[#1C1917]/25 pt-8">
-        <h2 className="font-display text-2xl font-bold tracking-tight text-[#1C1917]">
-          Your Published Movies ({publishedMovies.length})
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-2xl font-bold tracking-tight text-[#1C1917]">
+              Your Published Movies ({publishedMovies.length})
+            </h2>
+            <p className="mt-0.5 text-xs text-[#57534E]">
+              Persisted in Supabase until you explicitly unpublish a movie.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={publishedLoading}
+            onClick={() => void onRefreshPublished()}
+            className="paper-btn-secondary inline-flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold disabled:opacity-60"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${publishedLoading ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span>{publishedLoading ? 'Refreshing...' : 'Refresh Published'}</span>
+          </button>
+        </div>
+
+        {publishedError && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-[#B45309] bg-[#FEF3C7] px-4 py-3 text-xs text-[#78350F]">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+              <span>{publishedError} Showing your last loaded list safely.</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void onRefreshPublished()}
+              className="rounded-lg border border-[#78350F] bg-[#FFFDF8] px-3 py-1 font-bold text-[#78350F] hover:bg-[#FDE68A]"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         {publishedMovies.length === 0 ? (
-          <p className="text-sm text-[#57534E]">
-            Movies you publish from Google Drive will appear here for one-click watch party hosting.
-          </p>
+          publishedLoading ? (
+            <div className="flex items-center gap-2 py-4 text-sm text-[#57534E]">
+              <Loader2 className="h-4 w-4 animate-spin text-[#E04332]" aria-hidden="true" />
+              <span>Loading your published movies...</span>
+            </div>
+          ) : (
+            <p className="text-sm text-[#57534E]">
+              Movies you publish from Google Drive will appear here for one-click watch party hosting.
+            </p>
+          )
         ) : (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {publishedMovies.map((movie) => (
@@ -693,31 +762,62 @@ export function DriveLibraryView({
                   <p className="mt-0.5 text-xs text-[#57534E]">
                     {movie.visibility} · {movie.viewsCount} views · {movie.likesCount} likes
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => onStartParty(movie)}
-                    className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-[#E04332] hover:text-[#1C1917]"
-                  >
-                    <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                    <span>Host Watch Party</span>
-                  </button>
+                  {movie.playbackAvailable === false && (
+                    <p className="mt-1 text-[11px] font-semibold text-[#B45309]">
+                      Reconnect Google Drive to stream
+                    </p>
+                  )}
+                  <div className="mt-2 flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => onStartParty(movie)}
+                      className="inline-flex items-center gap-1 text-xs font-bold text-[#E04332] hover:text-[#1C1917]"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                      <span>Host Watch Party</span>
+                    </button>
+                    {onUnpublishMovie && (
+                      confirmUnpublishId === movie.id ? (
+                        <span className="inline-flex items-center gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            disabled={unpublishingId === movie.id}
+                            onClick={async () => {
+                              setUnpublishingId(movie.id);
+                              try {
+                                await onUnpublishMovie(movie.id);
+                                setConfirmUnpublishId(null);
+                              } finally {
+                                setUnpublishingId(null);
+                              }
+                            }}
+                            className="font-bold text-[#B91C1C] underline"
+                          >
+                            {unpublishingId === movie.id ? 'Removing...' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmUnpublishId(null)}
+                            className="text-[#57534E] underline"
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUnpublishId(movie.id)}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#57534E] hover:text-[#B91C1C]"
+                        >
+                          <Trash2 className="h-3 w-3" aria-hidden="true" />
+                          <span>Unpublish</span>
+                        </button>
+                      )
+                    )}
+                  </div>
                 </div>
               </div>
             ))}
-          </div>
-        )}
-
-        {currentUser.driveConnected && nextPageToken && (
-          <div className="flex justify-center pt-2">
-            <button
-              type="button"
-              disabled={loadingMore}
-              onClick={() => void loadFiles(search, nextPageToken, true)}
-              className="paper-btn-secondary inline-flex items-center gap-2 rounded-xl px-5 py-2 text-xs font-bold disabled:opacity-60"
-            >
-              {loadingMore ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-              <span>{loadingMore ? 'Loading more...' : 'Load More Videos'}</span>
-            </button>
           </div>
         )}
       </section>

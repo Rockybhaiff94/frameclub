@@ -65,9 +65,15 @@ export default function App() {
 
   const [nav, setNav] = useState<NavSection>('home');
   const [movies, setMovies] = useState<MovieItem[]>([]);
+  const [publishedMovies, setPublishedMovies] = useState<MovieItem[]>([]);
+  const [publishedLoading, setPublishedLoading] = useState(false);
+  const [publishedError, setPublishedError] = useState<string | null>(null);
   const [liveRooms, setLiveRooms] = useState<WatchRoomSummary[]>([]);
   const [activeRoom, setActiveRoom] = useState<WatchRoomDetail | null>(null);
   const [headerAvatarError, setHeaderAvatarError] = useState(false);
+  const catalogSeqRef = useRef(0);
+  const publishedSeqRef = useRef(0);
+  const activeUserUidRef = useRef<string | null>(null);
 
   // Modals & notifications
   const [createModalMovieId, setCreateModalMovieId] = useState<number | null>(null);
@@ -87,15 +93,81 @@ export default function App() {
     toastTimerRef.current = setTimeout(() => setToast(null), 3800);
   }, []);
 
+  const deduplicateUiMovies = useCallback((items: MovieItem[]): MovieItem[] => {
+    const seenIds = new Set<number>();
+    const seenOwnerFile = new Set<string>();
+    const out: MovieItem[] = [];
+    for (const item of items) {
+      if (seenIds.has(item.id)) continue;
+      if (item.sourceType === 'drive' && item.driveFileId) {
+        const ownerKey = `${item.publisherUid ?? item.publisherUserId}::${item.driveFileId}`;
+        if (seenOwnerFile.has(ownerKey)) continue;
+        seenOwnerFile.add(ownerKey);
+      }
+      seenIds.add(item.id);
+      out.push(item);
+    }
+    return out;
+  }, []);
+
+  const refreshPublishedMovies = useCallback(async () => {
+    const uid = activeUserUidRef.current;
+    if (!uid || uid.startsWith('guest:')) {
+      return;
+    }
+    const seq = ++publishedSeqRef.current;
+    setPublishedLoading(true);
+    try {
+      const res = await api.listPublishedMovies();
+      // Ignore stale responses or user switches while preserving last valid list on mismatch
+      if (seq !== publishedSeqRef.current || activeUserUidRef.current !== uid) {
+        return;
+      }
+      setPublishedMovies(deduplicateUiMovies(res.movies));
+      setPublishedError(null);
+    } catch (err) {
+      if (seq === publishedSeqRef.current && activeUserUidRef.current === uid) {
+        setPublishedError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to refresh published movies right now.'
+        );
+      }
+    } finally {
+      if (seq === publishedSeqRef.current) {
+        setPublishedLoading(false);
+      }
+    }
+  }, [deduplicateUiMovies]);
+
   const refreshCatalogAndRooms = useCallback(async () => {
+    const seq = ++catalogSeqRef.current;
     try {
       const [mRes, rRes] = await Promise.all([api.listMovies(), api.listLiveRooms()]);
-      setMovies(mRes.movies);
+      if (seq !== catalogSeqRef.current) return;
+      setMovies(deduplicateUiMovies(mRes.movies));
       setLiveRooms(rRes.rooms);
     } catch (err) {
       console.error('Failed to refresh catalog/rooms:', err);
     }
-  }, []);
+  }, [deduplicateUiMovies]);
+
+  useEffect(() => {
+    const nextUid = currentUser?.uid ?? null;
+    const prevUid = activeUserUidRef.current;
+    activeUserUidRef.current = nextUid;
+    if (!nextUid || currentUser?.provider === 'guest') {
+      publishedSeqRef.current += 1;
+      setPublishedMovies([]);
+      setPublishedError(null);
+      return;
+    }
+    if (prevUid !== nextUid) {
+      setPublishedMovies([]);
+      setPublishedError(null);
+      void refreshPublishedMovies();
+    }
+  }, [currentUser?.uid, currentUser?.provider, refreshPublishedMovies]);
 
   const handleJoinRoom = useCallback(
     async (roomCode: string, password?: string, inviteToken?: string) => {
@@ -306,7 +378,7 @@ export default function App() {
         try {
           const me = await api.getMe();
           setCurrentUser(me.user);
-          await refreshCatalogAndRooms();
+          await Promise.all([refreshPublishedMovies(), refreshCatalogAndRooms()]);
           notify(`Google Drive connected (${typeof event.data.email === 'string' ? event.data.email : 'ready'}).`);
         } catch {
           notify('Google Drive connected. Click Refresh to load files.');
@@ -390,6 +462,9 @@ export default function App() {
     }
     setDriveAccessToken(null);
     saveDiscordSessionToken(null);
+    publishedSeqRef.current += 1;
+    setPublishedMovies([]);
+    setPublishedError(null);
     await signOutSupabase().catch(() => {});
     await signOutGoogle().catch(() => {});
     const guest = await api.createGuestSession();
@@ -506,7 +581,7 @@ export default function App() {
       const me = await api.getMe();
       setCurrentUser(me.user);
     }
-    await refreshCatalogAndRooms();
+    await Promise.all([refreshPublishedMovies(), refreshCatalogAndRooms()]);
     notify('Google Drive disconnected. Your Frame Club account remains signed in.');
   };
 
@@ -630,7 +705,27 @@ export default function App() {
     );
   }
 
-  const publishedMovies = movies.filter((m) => m.publisherUserId === currentUser.id);
+  const handleMoviePublished = useCallback(
+    async (committedMovie?: MovieItem) => {
+      if (committedMovie) {
+        setPublishedMovies((prev) => deduplicateUiMovies([committedMovie, ...prev]));
+        setMovies((prev) => deduplicateUiMovies([committedMovie, ...prev]));
+      }
+      await Promise.all([refreshPublishedMovies(), refreshCatalogAndRooms()]);
+    },
+    [deduplicateUiMovies, refreshCatalogAndRooms, refreshPublishedMovies]
+  );
+
+  const handleUnpublishMovie = useCallback(
+    async (movieId: number) => {
+      await api.deleteMovie(movieId);
+      setPublishedMovies((prev) => prev.filter((m) => m.id !== movieId));
+      setMovies((prev) => prev.filter((m) => m.id !== movieId));
+      await Promise.all([refreshPublishedMovies(), refreshCatalogAndRooms()]);
+      notify('Movie unpublished from Watch Party. Your Google Drive file was not deleted.');
+    },
+    [notify, refreshCatalogAndRooms, refreshPublishedMovies]
+  );
 
   return (
     <div className="min-h-screen text-[#1C1917]">
@@ -826,10 +921,14 @@ export default function App() {
             <DriveLibraryView
               currentUser={currentUser}
               publishedMovies={publishedMovies}
+              publishedLoading={publishedLoading}
+              publishedError={publishedError}
               onConnectGoogleDrive={handleConnectGoogleDrive}
               onDisconnectGoogleDrive={handleDisconnectGoogleDrive}
               onRequestDriveSetupDm={handleRequestDriveSetupDm}
-              onMoviePublished={refreshCatalogAndRooms}
+              onRefreshPublished={refreshPublishedMovies}
+              onMoviePublished={handleMoviePublished}
+              onUnpublishMovie={handleUnpublishMovie}
               onStartParty={(m) => handleOpenCreateModal(m)}
               onNotify={notify}
             />

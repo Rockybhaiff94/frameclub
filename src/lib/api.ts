@@ -190,6 +190,12 @@ export const api = {
     return apiFetch<{ movies: MovieItem[] }>('/api/movies');
   },
 
+  listPublishedMovies() {
+    return apiFetch<{ movies: MovieItem[]; totalCount: number; correlationId?: string }>(
+      '/api/movies/published'
+    );
+  },
+
   getMovieDetails(movieId: number, unlistedToken?: string) {
     const qs = unlistedToken ? `?unlistedToken=${encodeURIComponent(unlistedToken)}` : '';
     return apiFetch<MovieDetailsResponse>(`/api/movies/${movieId}/details${qs}`);
@@ -318,7 +324,11 @@ export const api = {
     accountId?: number;
     sharingConsentConfirmed: boolean;
   }) {
-    return apiFetch<{ movie: MovieItem }>('/api/drive/publish', {
+    return apiFetch<{
+      movie: MovieItem;
+      alreadyPublished?: boolean;
+      correlationId?: string;
+    }>('/api/drive/publish', {
       method: 'POST',
       body: JSON.stringify(payload),
       includeDriveToken: true,

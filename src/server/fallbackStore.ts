@@ -9,10 +9,12 @@ import {
   type MovieRestoreTokenPayload,
   type StreamTicketPayload,
 } from '../lib/security.ts';
-import type {
-  SbPublishedMovieRow,
-  SbWatchRoomMovieSnapshot,
-  SbWatchRoomRow,
+import {
+  computeDeterministicMovieId,
+  logPublishLifecycle,
+  type SbPublishedMovieRow,
+  type SbWatchRoomMovieSnapshot,
+  type SbWatchRoomRow,
 } from './supabaseState.ts';
 import {
   isMovieCompleted,
@@ -421,6 +423,7 @@ class InMemoryFallbackStore {
 
   public upsertUser(input: {
     uid: string;
+    canonicalId?: number;
     username: string;
     displayName: string;
     email?: string | null;
@@ -428,14 +431,52 @@ class InMemoryFallbackStore {
   }): MemUser {
     const existing = this.usersByUid.get(input.uid);
     if (existing) {
+      if (
+        typeof input.canonicalId === 'number' &&
+        Number.isFinite(input.canonicalId) &&
+        input.canonicalId > 0 &&
+        existing.id !== input.canonicalId &&
+        !this.users.has(input.canonicalId)
+      ) {
+        const oldId = existing.id;
+        this.users.delete(oldId);
+        existing.id = input.canonicalId;
+        this.users.set(existing.id, existing);
+        this.nextUserId = Math.max(this.nextUserId, existing.id + 1);
+        const gList = this.googleAccounts.get(oldId);
+        if (gList) {
+          this.googleAccounts.delete(oldId);
+          for (const g of gList) g.userId = existing.id;
+          this.googleAccounts.set(existing.id, gList);
+        }
+        const dAcc = this.discordAccounts.get(oldId);
+        if (dAcc) {
+          this.discordAccounts.delete(oldId);
+          dAcc.userId = existing.id;
+          this.discordAccounts.set(existing.id, dAcc);
+        }
+        for (const m of this.movies.values()) {
+          if (m.publisherUserId === oldId) m.publisherUserId = existing.id;
+        }
+        for (const df of this.driveFiles.values()) {
+          if (df.ownerUserId === oldId) df.ownerUserId = existing.id;
+        }
+      }
       existing.displayName = input.displayName;
       if (input.email !== undefined) existing.email = input.email;
       if (input.avatarUrl !== undefined) existing.avatarUrl = input.avatarUrl;
       existing.updatedAt = new Date();
       return existing;
     }
+    const desiredId =
+      typeof input.canonicalId === 'number' &&
+      Number.isFinite(input.canonicalId) &&
+      input.canonicalId > 0 &&
+      !this.users.has(input.canonicalId)
+        ? input.canonicalId
+        : this.nextUserId++;
     const created: MemUser = {
-      id: this.nextUserId++,
+      id: desiredId,
       uid: input.uid,
       username: input.username,
       displayName: input.displayName,
@@ -445,6 +486,7 @@ class InMemoryFallbackStore {
       createdAt: new Date(),
       updatedAt: new Date(),
     };
+    this.nextUserId = Math.max(this.nextUserId, created.id + 1);
     this.users.set(created.id, created);
     this.usersByUid.set(created.uid, created);
     return created;
@@ -741,7 +783,9 @@ class InMemoryFallbackStore {
       backdropUrl: m.backdropUrl,
       sourceType: m.sourceType,
       publisherUserId: m.publisherUserId,
+      publisherUid: owner?.uid,
       publisherName: m.publisherName,
+      driveFileId: dFile?.driveFileId,
       visibility: m.visibility,
       viewsCount: m.viewsCount,
       likesCount: m.likesCount,
@@ -752,6 +796,7 @@ class InMemoryFallbackStore {
       movieToken,
       audioTracks: m.audioTracks,
       publicationStatus: m.revokedAt ? 'unpublished' : 'published',
+      isPublished: !m.revokedAt,
       playbackAvailable,
       price: 0,
       currency: 'USD',
@@ -766,14 +811,35 @@ class InMemoryFallbackStore {
     };
   }
 
+  private deduplicateMovieList(list: MemMovie[]): MemMovie[] {
+    const seenOwnerFile = new Set<string>();
+    const out: MemMovie[] = [];
+    for (const m of list) {
+      if (m.sourceType === 'drive' && m.driveFileRecordId) {
+        const df = this.driveFiles.get(m.driveFileRecordId);
+        const ownerUid = this.getUserById(m.publisherUserId)?.uid ?? String(m.publisherUserId);
+        if (df?.driveFileId) {
+          const dedupKey = `${ownerUid}::${df.driveFileId}`;
+          if (seenOwnerFile.has(dedupKey)) {
+            continue;
+          }
+          seenOwnerFile.add(dedupKey);
+        }
+      }
+      out.push(m);
+    }
+    return out;
+  }
+
   public getMovieCatalogForUser(userId: number | null, wsHub: WatchPartyWsHub): MovieItem[] {
-    const visible = Array.from(this.movies.values())
+    const visibleRaw = Array.from(this.movies.values())
       .filter(
         (m) =>
           !m.revokedAt &&
           (m.visibility === 'public' || (userId !== null && m.publisherUserId === userId))
       )
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    const visible = this.deduplicateMovieList(visibleRaw);
 
     const activeRoomByMovie = new Map<number, { code: string; viewers: number }>();
     for (const room of this.rooms.values()) {
@@ -790,6 +856,38 @@ class InMemoryFallbackStore {
     }
 
     return visible.map((m) => this.formatMovieItem(m, userId, activeRoomByMovie));
+  }
+
+  public getPublishedMoviesForOwner(
+    userId: number,
+    userUid: string,
+    wsHub: WatchPartyWsHub
+  ): MovieItem[] {
+    const ownedRaw = Array.from(this.movies.values())
+      .filter((m) => {
+        if (m.revokedAt || m.sourceType !== 'drive') return false;
+        if (m.publisherUserId === userId) return true;
+        const owner = this.getUserById(m.publisherUserId);
+        return Boolean(owner?.uid && owner.uid === userUid);
+      })
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    const owned = this.deduplicateMovieList(ownedRaw);
+
+    const activeRoomByMovie = new Map<number, { code: string; viewers: number }>();
+    for (const room of this.rooms.values()) {
+      if (room.status !== 'active') continue;
+      const online = wsHub.getOnlineCount(room.code);
+      const joined = Array.from(this.participants.get(room.id)?.values() ?? []).filter(
+        (p) => p.status === 'joined'
+      ).length;
+      const viewers = Math.max(1, online, joined);
+      const prev = activeRoomByMovie.get(room.movieId);
+      if (!prev || viewers > prev.viewers) {
+        activeRoomByMovie.set(room.movieId, { code: room.code, viewers });
+      }
+    }
+
+    return owned.map((m) => this.formatMovieItem(m, userId, activeRoomByMovie));
   }
 
   public getMovieDetails(
@@ -1814,19 +1912,11 @@ class InMemoryFallbackStore {
   }
 
   public hydratePublishedMovieRow(row: SbPublishedMovieRow): MemMovie {
-    for (const m of this.movies.values()) {
-      if (m.slug === row.slug) {
-        if (!m.revokedAt && row.revoked_at) m.revokedAt = new Date(row.revoked_at);
-        return m;
-      }
-    }
-    const existingById = this.movies.get(row.movie_id);
-    if (existingById && existingById.slug === row.slug) return existingById;
-
     const owner =
       this.usersByUid.get(row.publisher_uid) ??
       this.upsertUser({
         uid: row.publisher_uid,
+        canonicalId: row.owner_user_id ?? undefined,
         username: row.publisher_name.toLowerCase().replace(/[^a-z0-9_]/g, '') || 'publisher',
         displayName: row.publisher_name,
         email: null,
@@ -1857,6 +1947,48 @@ class InMemoryFallbackStore {
       // keep default
     }
 
+    const existingBySlugOrFile = Array.from(this.movies.values()).find((m) => {
+      if (m.slug === row.slug || m.id === row.movie_id) {
+        return true;
+      }
+      if (m.sourceType === 'drive' && m.driveFileRecordId) {
+        const df = this.driveFiles.get(m.driveFileRecordId);
+        const mOwnerUid = this.getUserById(m.publisherUserId)?.uid;
+        if (
+          df?.driveFileId === row.drive_file_id &&
+          (m.publisherUserId === owner.id || mOwnerUid === row.publisher_uid)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    const isRevoked =
+      Boolean(row.revoked_at) ||
+      row.is_published === false ||
+      (Boolean(row.publication_status) && row.publication_status !== 'published');
+
+    if (existingBySlugOrFile) {
+      existingBySlugOrFile.slug = row.slug;
+      existingBySlugOrFile.title = row.title;
+      existingBySlugOrFile.description = row.description;
+      existingBySlugOrFile.genre = row.genre;
+      existingBySlugOrFile.posterUrl = row.poster_url;
+      existingBySlugOrFile.backdropUrl = row.poster_url;
+      existingBySlugOrFile.visibility = row.visibility;
+      existingBySlugOrFile.publisherUserId = owner.id;
+      existingBySlugOrFile.publisherName = row.publisher_name;
+      existingBySlugOrFile.driveFileRecordId = driveRecord.id;
+      existingBySlugOrFile.audioTracks = audioTracks;
+      existingBySlugOrFile.revokedAt = row.revoked_at
+        ? new Date(row.revoked_at)
+        : isRevoked
+          ? new Date()
+          : null;
+      return existingBySlugOrFile;
+    }
+
     const assignedId = !this.movies.has(row.movie_id) ? row.movie_id : this.nextMovieId++;
     const hydrated: MemMovie = {
       id: assignedId,
@@ -1879,7 +2011,7 @@ class InMemoryFallbackStore {
       qualityLabel: row.quality_label || 'HD Stream',
       audioTracks,
       subtitleTracks: [],
-      revokedAt: row.revoked_at ? new Date(row.revoked_at) : null,
+      revokedAt: row.revoked_at ? new Date(row.revoked_at) : isRevoked ? new Date() : null,
       viewsCount: 0,
       likesCount: 0,
       commentsCount: 0,
@@ -2184,12 +2316,60 @@ class InMemoryFallbackStore {
     input: Omit<
       MemMovie,
       'id' | 'createdAt' | 'viewsCount' | 'likesCount' | 'commentsCount' | 'isFeatured' | 'unlistedToken' | 'revokedAt'
-    >
+    > & { canonicalId?: number; unlistedToken?: string }
   ): MemMovie {
+    const incomingDriveFile = input.driveFileRecordId
+      ? this.driveFiles.get(input.driveFileRecordId)
+      : undefined;
+    const owner = this.getUserById(input.publisherUserId);
+
+    // Idempotency: one active movie per (owner, driveFileId)
+    if (incomingDriveFile?.driveFileId) {
+      const existing = Array.from(this.movies.values()).find((m) => {
+        if (m.sourceType !== 'drive' || !m.driveFileRecordId) return false;
+        const mOwner = this.getUserById(m.publisherUserId);
+        const sameOwner =
+          m.publisherUserId === input.publisherUserId ||
+          (owner?.uid && mOwner?.uid === owner.uid);
+        if (!sameOwner) return false;
+        const df = this.driveFiles.get(m.driveFileRecordId);
+        return df?.driveFileId === incomingDriveFile.driveFileId;
+      });
+      if (existing) {
+        if (!existing.revokedAt) {
+          logPublishLifecycle('duplicate_movie_prevented', {
+            correlationId: 'mem-publish',
+            userId: owner?.uid ?? input.publisherUserId,
+            driveFileId: incomingDriveFile.driveFileId,
+            movieId: existing.id,
+          });
+          return existing;
+        }
+        existing.title = input.title;
+        existing.description = input.description;
+        existing.genre = input.genre;
+        existing.posterUrl = input.posterUrl;
+        existing.backdropUrl = input.backdropUrl;
+        existing.visibility = input.visibility;
+        existing.audioTracks = input.audioTracks;
+        existing.revokedAt = null;
+        return existing;
+      }
+    }
+
+    const deterministicId =
+      typeof input.canonicalId === 'number' && Number.isFinite(input.canonicalId) && !this.movies.has(input.canonicalId)
+        ? input.canonicalId
+        : owner?.uid && incomingDriveFile?.driveFileId
+          ? computeDeterministicMovieId(owner.uid, incomingDriveFile.driveFileId)
+          : this.nextMovieId++;
+    const resolvedId = !this.movies.has(deterministicId) ? deterministicId : this.nextMovieId++;
+
+    const { canonicalId: _ignored, unlistedToken: providedUnlistedToken, ...rest } = input;
     const created: MemMovie = {
-      ...input,
-      id: this.nextMovieId++,
-      unlistedToken: crypto.randomBytes(10).toString('base64url'),
+      ...rest,
+      id: resolvedId,
+      unlistedToken: providedUnlistedToken ?? crypto.randomBytes(10).toString('base64url'),
       revokedAt: null,
       viewsCount: 0,
       likesCount: 0,
@@ -2198,6 +2378,7 @@ class InMemoryFallbackStore {
       createdAt: new Date(),
     };
     this.movies.set(created.id, created);
+    this.nextMovieId = Math.max(this.nextMovieId, created.id + 1);
     this.addAuditLog(input.publisherUserId, 'movie.published', 'movie', String(created.id), {
       visibility: created.visibility,
       sourceType: created.sourceType,

@@ -1,8 +1,66 @@
-import { isSupabaseUsersConfigured, sbRequest } from './supabaseUsers.ts';
+import crypto from 'node:crypto';
+import { isSupabaseUsersConfigured, sbRequest, sbRequestDetailed } from './supabaseUsers.ts';
+
+export type PublishLifecycleEvent =
+  | 'movie_publish_requested'
+  | 'movie_publish_validated'
+  | 'movie_publish_database_committed'
+  | 'movie_publish_already_exists'
+  | 'movie_publish_failed'
+  | 'published_movies_fetch_started'
+  | 'published_movies_fetch_succeeded'
+  | 'published_movies_fetch_failed'
+  | 'published_movies_count_updated'
+  | 'duplicate_movie_detected'
+  | 'duplicate_movie_prevented'
+  | 'movie_publication_status_changed';
+
+export function logPublishLifecycle(
+  event: PublishLifecycleEvent,
+  details: {
+    correlationId: string;
+    userId?: string | number | null;
+    driveFileId?: string | null;
+    movieId?: number | string | null;
+    queryCount?: number | null;
+    publicationStatus?: string | null;
+    errorCode?: string | null;
+    extra?: Record<string, string | number | boolean | null>;
+  }
+): void {
+  const payload = {
+    event,
+    correlationId: details.correlationId,
+    userId: details.userId ?? null,
+    driveFileId: details.driveFileId ?? null,
+    movieId: details.movieId ?? null,
+    queryCount: details.queryCount ?? null,
+    publicationStatus: details.publicationStatus ?? null,
+    errorCode: details.errorCode ?? null,
+    timestamp: new Date().toISOString(),
+    ...(details.extra ?? {}),
+  };
+  if (event === 'movie_publish_failed' || event === 'published_movies_fetch_failed' || event === 'duplicate_movie_detected') {
+    console.warn(JSON.stringify(payload));
+  } else {
+    console.info(JSON.stringify(payload));
+  }
+}
+
+export function computeDeterministicMovieId(publisherUid: string, driveFileId: string): number {
+  const hex = crypto
+    .createHash('sha256')
+    .update(`${publisherUid}:${driveFileId}`)
+    .digest('hex')
+    .slice(0, 8);
+  const raw = Number.parseInt(hex, 16);
+  // Bounded in [1_000_000, 2_000_999_999] so it fits both PostgreSQL signed 32-bit int and 64-bit bigint safely
+  return 1_000_000 + (raw % 2_000_000_000);
+}
 
 /**
- * Lightweight Supabase state sync for:
- * 1) Temporary published Google Drive movie reference IDs (`wp_published_movies`) — no video files stored
+ * Persistent & temporary Supabase state sync for:
+ * 1) Published Google Drive movie reference IDs (`wp_published_movies`) — persistent until owner unpublishes
  * 2) Uploaded thumbnails (`wp_thumbnails`)
  * 3) Cross-instance / Web <-> Discord synced active watch rooms (`wp_watch_rooms`)
  */
@@ -12,6 +70,7 @@ export interface SbPublishedMovieRow {
   movie_id: number;
   public_id?: string | null;
   slug: string;
+  owner_user_id?: number | null;
   publisher_uid: string;
   publisher_name: string;
   drive_file_id: string;
@@ -29,6 +88,7 @@ export interface SbPublishedMovieRow {
   price?: number;
   currency?: string;
   publication_status?: string;
+  is_published?: boolean;
   unlisted_token: string;
   media_format: string;
   quality_label: string;
@@ -99,8 +159,114 @@ export interface SbWatchRoomRow {
   ended_at: string | null;
 }
 
-export async function sbUpsertPublishedMovie(input: {
-  movieId: number;
+function isRowPublishedActive(row: SbPublishedMovieRow): boolean {
+  if (row.revoked_at) return false;
+  if (row.is_published === false) return false;
+  if (row.publication_status && row.publication_status !== 'published') return false;
+  return true;
+}
+
+export function deduplicatePublishedRows(rows: SbPublishedMovieRow[]): {
+  deduped: SbPublishedMovieRow[];
+  duplicates: Array<{ key: string; keptId: number; extraIds: number[] }>;
+} {
+  const byOwnerFile = new Map<string, SbPublishedMovieRow[]>();
+  for (const row of rows) {
+    const key = `${row.publisher_uid}::${row.drive_file_id}`;
+    const list = byOwnerFile.get(key) ?? [];
+    list.push(row);
+    byOwnerFile.set(key, list);
+  }
+
+  const deduped: SbPublishedMovieRow[] = [];
+  const duplicates: Array<{ key: string; keptId: number; extraIds: number[] }> = [];
+
+  for (const [key, group] of byOwnerFile.entries()) {
+    group.sort((a, b) => {
+      const aActive = isRowPublishedActive(a) ? 1 : 0;
+      const bActive = isRowPublishedActive(b) ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      const aTime = Date.parse(a.created_at) || 0;
+      const bTime = Date.parse(b.created_at) || 0;
+      if (aTime !== bTime) return aTime - bTime;
+      return (a.id ?? 0) - (b.id ?? 0);
+    });
+    const canonical = group[0];
+    deduped.push(canonical);
+    if (group.length > 1) {
+      duplicates.push({
+        key,
+        keptId: canonical.id,
+        extraIds: group.slice(1).map((r) => r.id),
+      });
+    }
+  }
+
+  deduped.sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
+  return { deduped, duplicates };
+}
+
+const inFlightPublishOps = new Map<string, Promise<SbPublishMovieOutcome>>();
+
+export type SbPublishMovieOutcome =
+  | { ok: true; row: SbPublishedMovieRow; action: 'created' | 'already_exists' | 'republished' }
+  | { ok: false; status: number; code?: string; message: string };
+
+async function consolidateSupabaseDuplicateRows(
+  rows: SbPublishedMovieRow[],
+  correlationId: string
+): Promise<SbPublishedMovieRow> {
+  const sorted = [...rows].sort((a, b) => {
+    const aActive = isRowPublishedActive(a) ? 1 : 0;
+    const bActive = isRowPublishedActive(b) ? 1 : 0;
+    if (aActive !== bActive) return bActive - aActive;
+    const aTime = Date.parse(a.created_at) || 0;
+    const bTime = Date.parse(b.created_at) || 0;
+    if (aTime !== bTime) return aTime - bTime;
+    return (a.id ?? 0) - (b.id ?? 0);
+  });
+  const canonical = sorted[0];
+  const extras = sorted.slice(1);
+  if (extras.length === 0) return canonical;
+
+  logPublishLifecycle('duplicate_movie_detected', {
+    correlationId,
+    userId: canonical.publisher_uid,
+    driveFileId: canonical.drive_file_id,
+    movieId: canonical.movie_id,
+    extra: { duplicateRowCount: extras.length },
+  });
+
+  for (const extra of extras) {
+    // Migrate watch room & history references before removing redundant row
+    if (extra.movie_id && extra.movie_id !== canonical.movie_id) {
+      await sbRequest(`wp_watch_rooms?movie_id=eq.${extra.movie_id}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        suppressNotFoundLog: true,
+        body: JSON.stringify({ movie_id: canonical.movie_id }),
+      });
+      await sbRequest(`wp_watch_history?movie_id=eq.${extra.movie_id}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        suppressNotFoundLog: true,
+        body: JSON.stringify({ movie_id: canonical.movie_id }),
+      });
+    }
+    await sbRequest(`wp_published_movies?id=eq.${extra.id}`, {
+      method: 'DELETE',
+      prefer: 'return=minimal',
+      suppressNotFoundLog: true,
+    });
+  }
+
+  return canonical;
+}
+
+export async function sbPublishMovieIdempotent(input: {
+  correlationId: string;
+  ownerUserId?: number | null;
+  movieId?: number;
   publicId?: string;
   slug: string;
   publisherUid: string;
@@ -123,71 +289,374 @@ export async function sbUpsertPublishedMovie(input: {
   mediaFormat: string;
   qualityLabel: string;
   audioTracks: string[];
-}): Promise<SbPublishedMovieRow | null> {
-  if (!isSupabaseUsersConfigured()) return null;
-  const rows = await sbRequest<SbPublishedMovieRow[]>(
-    'wp_published_movies?on_conflict=publisher_uid,drive_file_id',
-    {
-      method: 'POST',
-      prefer: 'resolution=merge-duplicates,return=representation',
-      suppressNotFoundLog: true,
-      body: JSON.stringify({
-        movie_id: input.movieId,
-        public_id: input.publicId ?? input.slug,
-        slug: input.slug,
-        publisher_uid: input.publisherUid,
-        publisher_name: input.publisherName,
-        drive_file_id: input.driveFileId,
-        google_account_id: input.googleAccountId ?? null,
-        drive_connection_ref: input.driveConnectionRef ?? null,
-        mime_type: input.mimeType,
-        size_bytes: input.sizeBytes,
-        title: input.title,
-        description: input.description,
-        genre: input.genre,
-        release_year: input.releaseYear,
-        duration_sec: input.durationSec,
-        poster_url: input.posterUrl,
-        visibility: input.visibility,
-        price: input.price ?? 0,
-        currency: input.currency ?? 'USD',
-        publication_status: 'published',
-        unlisted_token: input.unlistedToken,
-        media_format: input.mediaFormat,
-        quality_label: input.qualityLabel,
-        audio_tracks_json: JSON.stringify(input.audioTracks),
-        expires_at: null,
-        revoked_at: null,
-        updated_at: new Date().toISOString(),
-      }),
+}): Promise<SbPublishMovieOutcome> {
+  if (!isSupabaseUsersConfigured()) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'SUPABASE_NOT_CONFIGURED',
+      message: 'Supabase persistence is not configured.',
+    };
+  }
+
+  const lockKey = `${input.publisherUid}::${input.driveFileId}`;
+  const existingLock = inFlightPublishOps.get(lockKey);
+  if (existingLock) {
+    logPublishLifecycle('duplicate_movie_prevented', {
+      correlationId: input.correlationId,
+      userId: input.publisherUid,
+      driveFileId: input.driveFileId,
+      extra: { reason: 'concurrent_request_coalesced' },
+    });
+    return existingLock;
+  }
+
+  const run = (async (): Promise<SbPublishMovieOutcome> => {
+    const existingLookup = await sbRequestDetailed<SbPublishedMovieRow[]>(
+      `wp_published_movies?publisher_uid=eq.${encodeURIComponent(input.publisherUid)}&drive_file_id=eq.${encodeURIComponent(input.driveFileId)}&order=created_at.asc`,
+      { method: 'GET' }
+    );
+
+    if (!existingLookup.ok) {
+      logPublishLifecycle('movie_publish_failed', {
+        correlationId: input.correlationId,
+        userId: input.publisherUid,
+        driveFileId: input.driveFileId,
+        errorCode: existingLookup.code ?? String(existingLookup.status),
+      });
+      return existingLookup;
     }
+
+    const existingRows = existingLookup.data ?? [];
+    if (existingRows.length > 0) {
+      const canonical =
+        existingRows.length > 1
+          ? await consolidateSupabaseDuplicateRows(existingRows, input.correlationId)
+          : existingRows[0];
+
+      if (isRowPublishedActive(canonical)) {
+        logPublishLifecycle('movie_publish_already_exists', {
+          correlationId: input.correlationId,
+          userId: input.publisherUid,
+          driveFileId: input.driveFileId,
+          movieId: canonical.movie_id,
+          publicationStatus: canonical.publication_status ?? 'published',
+        });
+        logPublishLifecycle('duplicate_movie_prevented', {
+          correlationId: input.correlationId,
+          userId: input.publisherUid,
+          driveFileId: input.driveFileId,
+          movieId: canonical.movie_id,
+        });
+        return { ok: true, row: canonical, action: 'already_exists' };
+      }
+
+      // Existing record was unpublished/revoked — republish atomically preserving movie_id, public_id, slug, created_at
+      const patchRes = await sbRequestDetailed<SbPublishedMovieRow[]>(
+        `wp_published_movies?id=eq.${canonical.id}`,
+        {
+          method: 'PATCH',
+          prefer: 'return=representation',
+          body: JSON.stringify({
+            title: input.title,
+            description: input.description,
+            genre: input.genre,
+            poster_url: input.posterUrl,
+            visibility: input.visibility,
+            price: input.price ?? canonical.price ?? 0,
+            currency: input.currency ?? canonical.currency ?? 'USD',
+            google_account_id: input.googleAccountId ?? canonical.google_account_id ?? null,
+            drive_connection_ref: input.driveConnectionRef ?? canonical.drive_connection_ref ?? null,
+            audio_tracks_json: JSON.stringify(input.audioTracks),
+            publication_status: 'published',
+            is_published: true,
+            revoked_at: null,
+            expires_at: null,
+            updated_at: new Date().toISOString(),
+          }),
+        }
+      );
+
+      if (!patchRes.ok || !patchRes.data?.[0]) {
+        const errCode = patchRes.ok ? 'EMPTY_REPUBLISH_RESULT' : patchRes.code ?? String(patchRes.status);
+        logPublishLifecycle('movie_publish_failed', {
+          correlationId: input.correlationId,
+          userId: input.publisherUid,
+          driveFileId: input.driveFileId,
+          movieId: canonical.movie_id,
+          errorCode: errCode,
+        });
+        return patchRes.ok
+          ? { ok: false, status: 500, code: 'EMPTY_REPUBLISH_RESULT', message: 'Republish did not return updated record.' }
+          : patchRes;
+      }
+
+      const republished = patchRes.data[0];
+      logPublishLifecycle('movie_publication_status_changed', {
+        correlationId: input.correlationId,
+        userId: input.publisherUid,
+        driveFileId: input.driveFileId,
+        movieId: republished.movie_id,
+        publicationStatus: 'published',
+      });
+      logPublishLifecycle('movie_publish_database_committed', {
+        correlationId: input.correlationId,
+        userId: input.publisherUid,
+        driveFileId: input.driveFileId,
+        movieId: republished.movie_id,
+        publicationStatus: 'published',
+      });
+      return { ok: true, row: republished, action: 'republished' };
+    }
+
+    // Create canonical record with deterministic non-colliding movie_id
+    const canonicalMovieId =
+      input.movieId ?? computeDeterministicMovieId(input.publisherUid, input.driveFileId);
+    const nowIso = new Date().toISOString();
+    const baseBody: Record<string, unknown> = {
+      movie_id: canonicalMovieId,
+      public_id: input.publicId ?? input.slug,
+      slug: input.slug,
+      publisher_uid: input.publisherUid,
+      publisher_name: input.publisherName,
+      drive_file_id: input.driveFileId,
+      google_account_id: input.googleAccountId ?? null,
+      drive_connection_ref: input.driveConnectionRef ?? null,
+      mime_type: input.mimeType,
+      size_bytes: input.sizeBytes,
+      title: input.title,
+      description: input.description,
+      genre: input.genre,
+      release_year: input.releaseYear,
+      duration_sec: input.durationSec,
+      poster_url: input.posterUrl,
+      visibility: input.visibility,
+      price: input.price ?? 0,
+      currency: input.currency ?? 'USD',
+      publication_status: 'published',
+      is_published: true,
+      unlisted_token: input.unlistedToken,
+      media_format: input.mediaFormat,
+      quality_label: input.qualityLabel,
+      audio_tracks_json: JSON.stringify(input.audioTracks),
+      expires_at: null,
+      revoked_at: null,
+      updated_at: nowIso,
+    };
+    if (input.ownerUserId !== undefined && input.ownerUserId !== null) {
+      baseBody.owner_user_id = input.ownerUserId;
+    }
+
+    let insertRes = await sbRequestDetailed<SbPublishedMovieRow[]>(
+      'wp_published_movies?on_conflict=publisher_uid,drive_file_id',
+      {
+        method: 'POST',
+        prefer: 'resolution=merge-duplicates,return=representation',
+        body: JSON.stringify(baseBody),
+      }
+    );
+
+    // Handle pre-migration schema gracefully (missing unique constraint for on_conflict or optional columns)
+    if (!insertRes.ok && (insertRes.code === '42P10' || insertRes.code === 'PGRST204' || insertRes.status === 400)) {
+      const legacyBody = { ...baseBody };
+      if (insertRes.message.includes('is_published')) delete legacyBody.is_published;
+      if (insertRes.message.includes('owner_user_id')) delete legacyBody.owner_user_id;
+      insertRes = await sbRequestDetailed<SbPublishedMovieRow[]>('wp_published_movies', {
+        method: 'POST',
+        prefer: 'return=representation',
+        body: JSON.stringify(legacyBody),
+      });
+    }
+
+    if (!insertRes.ok || !insertRes.data?.[0]) {
+      // If a concurrent writer inserted between our SELECT and INSERT, re-read canonical row
+      const raceRetry = await sbRequestDetailed<SbPublishedMovieRow[]>(
+        `wp_published_movies?publisher_uid=eq.${encodeURIComponent(input.publisherUid)}&drive_file_id=eq.${encodeURIComponent(input.driveFileId)}&order=created_at.asc`,
+        { method: 'GET' }
+      );
+      if (raceRetry.ok && raceRetry.data?.[0]) {
+        logPublishLifecycle('duplicate_movie_prevented', {
+          correlationId: input.correlationId,
+          userId: input.publisherUid,
+          driveFileId: input.driveFileId,
+          movieId: raceRetry.data[0].movie_id,
+          extra: { reason: 'post_insert_conflict_resolved' },
+        });
+        return { ok: true, row: raceRetry.data[0], action: 'already_exists' };
+      }
+      logPublishLifecycle('movie_publish_failed', {
+        correlationId: input.correlationId,
+        userId: input.publisherUid,
+        driveFileId: input.driveFileId,
+        movieId: canonicalMovieId,
+        errorCode: insertRes.ok ? 'EMPTY_INSERT_RESULT' : insertRes.code ?? String(insertRes.status),
+      });
+      return insertRes.ok
+        ? { ok: false, status: 500, code: 'EMPTY_INSERT_RESULT', message: 'Database did not return persisted movie record.' }
+        : insertRes;
+    }
+
+    const committed = insertRes.data[0];
+    logPublishLifecycle('movie_publish_database_committed', {
+      correlationId: input.correlationId,
+      userId: input.publisherUid,
+      driveFileId: input.driveFileId,
+      movieId: committed.movie_id,
+      publicationStatus: committed.publication_status ?? 'published',
+    });
+    return { ok: true, row: committed, action: 'created' };
+  })();
+
+  inFlightPublishOps.set(lockKey, run);
+  try {
+    return await run;
+  } finally {
+    inFlightPublishOps.delete(lockKey);
+  }
+}
+
+export async function sbUpsertPublishedMovie(input: {
+  movieId: number;
+  publicId?: string;
+  slug: string;
+  ownerUserId?: number | null;
+  publisherUid: string;
+  publisherName: string;
+  driveFileId: string;
+  googleAccountId?: number | null;
+  driveConnectionRef?: string | null;
+  mimeType: string;
+  sizeBytes: string;
+  title: string;
+  description: string;
+  genre: string;
+  releaseYear: number;
+  durationSec: number;
+  posterUrl: string;
+  visibility: 'public' | 'unlisted' | 'private';
+  price?: number;
+  currency?: string;
+  unlistedToken: string;
+  mediaFormat: string;
+  qualityLabel: string;
+  audioTracks: string[];
+}): Promise<SbPublishedMovieRow | null> {
+  const res = await sbPublishMovieIdempotent({
+    ...input,
+    correlationId: crypto.randomUUID(),
+  });
+  return res.ok ? res.row : null;
+}
+
+export type SbMovieListResult =
+  | { ok: true; rows: SbPublishedMovieRow[] }
+  | { ok: false; status: number; code?: string; message: string };
+
+export async function sbListPublishedMoviesForOwnerResult(
+  publisherUid: string,
+  correlationId?: string
+): Promise<SbMovieListResult> {
+  if (!isSupabaseUsersConfigured()) {
+    return { ok: true, rows: [] };
+  }
+  const cid = correlationId || crypto.randomUUID();
+  const res = await sbRequestDetailed<SbPublishedMovieRow[]>(
+    `wp_published_movies?publisher_uid=eq.${encodeURIComponent(publisherUid)}&revoked_at=is.null&order=created_at.desc&limit=500`,
+    { method: 'GET' }
   );
-  return rows?.[0] ?? null;
+  if (!res.ok) {
+    logPublishLifecycle('published_movies_fetch_failed', {
+      correlationId: cid,
+      userId: publisherUid,
+      errorCode: res.code ?? String(res.status),
+    });
+    return res;
+  }
+  const active = (res.data ?? []).filter(isRowPublishedActive);
+  const { deduped, duplicates } = deduplicatePublishedRows(active);
+  if (duplicates.length > 0) {
+    logPublishLifecycle('duplicate_movie_detected', {
+      correlationId: cid,
+      userId: publisherUid,
+      queryCount: deduped.length,
+      extra: { duplicateGroups: duplicates.length },
+    });
+  }
+  return { ok: true, rows: deduped };
+}
+
+export async function sbListActivePublishedMoviesResult(
+  correlationId?: string
+): Promise<SbMovieListResult> {
+  if (!isSupabaseUsersConfigured()) {
+    return { ok: true, rows: [] };
+  }
+  const cid = correlationId || crypto.randomUUID();
+  const res = await sbRequestDetailed<SbPublishedMovieRow[]>(
+    'wp_published_movies?revoked_at=is.null&order=created_at.desc&limit=500',
+    { method: 'GET' }
+  );
+  if (!res.ok) {
+    logPublishLifecycle('published_movies_fetch_failed', {
+      correlationId: cid,
+      errorCode: res.code ?? String(res.status),
+    });
+    return res;
+  }
+  const active = (res.data ?? []).filter(isRowPublishedActive);
+  const { deduped } = deduplicatePublishedRows(active);
+  return { ok: true, rows: deduped };
 }
 
 export async function sbListActivePublishedMovies(): Promise<SbPublishedMovieRow[]> {
-  if (!isSupabaseUsersConfigured()) return [];
-  const rows = await sbRequest<SbPublishedMovieRow[]>(
-    'wp_published_movies?revoked_at=is.null&order=created_at.desc&limit=200',
-    { method: 'GET', suppressNotFoundLog: true }
-  );
-  return (rows ?? []).filter((r) => !r.publication_status || r.publication_status === 'published');
+  const res = await sbListActivePublishedMoviesResult();
+  return res.ok ? res.rows : [];
 }
 
-export async function sbRevokePublishedMovie(movieId: number, publisherUid: string): Promise<void> {
-  if (!isSupabaseUsersConfigured()) return;
-  await sbRequest(
+export async function sbRevokePublishedMovie(
+  movieId: number,
+  publisherUid: string,
+  correlationId?: string
+): Promise<boolean> {
+  if (!isSupabaseUsersConfigured()) return true;
+  const cid = correlationId || crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  let res = await sbRequestDetailed(
     `wp_published_movies?movie_id=eq.${movieId}&publisher_uid=eq.${encodeURIComponent(publisherUid)}`,
     {
       method: 'PATCH',
       prefer: 'return=minimal',
-      suppressNotFoundLog: true,
       body: JSON.stringify({
-        revoked_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+        revoked_at: nowIso,
+        publication_status: 'unpublished',
+        is_published: false,
+        updated_at: nowIso,
       }),
     }
   );
+  if (!res.ok && res.message.includes('is_published')) {
+    res = await sbRequestDetailed(
+      `wp_published_movies?movie_id=eq.${movieId}&publisher_uid=eq.${encodeURIComponent(publisherUid)}`,
+      {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: JSON.stringify({
+          revoked_at: nowIso,
+          publication_status: 'unpublished',
+          updated_at: nowIso,
+        }),
+      }
+    );
+  }
+  if (res.ok) {
+    logPublishLifecycle('movie_publication_status_changed', {
+      correlationId: cid,
+      userId: publisherUid,
+      movieId,
+      publicationStatus: 'unpublished',
+    });
+  }
+  return res.ok;
 }
 
 export async function sbSaveThumbnail(input: {

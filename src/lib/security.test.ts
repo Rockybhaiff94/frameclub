@@ -25,6 +25,15 @@ import { buildDriveSetupComponentsV2, IS_COMPONENTS_V2 } from '../server/discord
 import { capByteRangeHeader } from '../server/driveProxy';
 import { fallbackStore } from '../server/fallbackStore';
 import { runWeeklyCleanup } from '../server/cleanupJob';
+import {
+  computeDeterministicMovieId,
+  deduplicatePublishedRows,
+  sbListPublishedMoviesForOwnerResult,
+  sbPublishMovieIdempotent,
+  type SbPublishedMovieRow,
+} from '../server/supabaseState';
+import { CatalogFetchError, getPublishedMoviesForUser } from '../server/roomsService';
+import type { WatchPartyWsHub } from '../server/wsHub';
 import { detectAudioLanguagesFromTitle } from './sessionLifecycle';
 
 test('AES-256-GCM encrypts and decrypts OAuth tokens cleanly and rejects tampering', () => {
@@ -579,4 +588,305 @@ test('Weekly cleanup removes temporary history & old ended rooms while preservin
   // Manual history deletion works cleanly
   assert.equal(fallbackStore.deleteWatchHistoryItem(user.id, recentHist.id), true);
   assert.equal(fallbackStore.listWatchHistory(user.id).length, 0);
+});
+
+test('Publishing deduplicates by (owner, driveFileId), preserves canonical ID across hydrations, and isolates private movies', () => {
+  const mockWsHub = { getOnlineCount: () => 0 } as unknown as WatchPartyWsHub;
+  const userA = fallbackStore.upsertUser({
+    uid: 'google:dup-owner-a',
+    canonicalId: 901,
+    username: 'owner_a',
+    displayName: 'Owner A',
+  });
+  const userB = fallbackStore.upsertUser({
+    uid: 'discord:dup-owner-b',
+    canonicalId: 902,
+    username: 'owner_b',
+    displayName: 'Owner B',
+  });
+  assert.equal(userA.id, 901);
+  assert.equal(userB.id, 902);
+
+  const dfA = fallbackStore.upsertDriveFile({
+    ownerUserId: userA.id,
+    googleAccountId: null,
+    driveFileId: 'drive-unique-A1',
+    name: 'Shared Title.mp4',
+    mimeType: 'video/mp4',
+    sizeBytes: '4096',
+    durationSec: 3600,
+    thumbnailUrl: null,
+    driveCreatedTime: null,
+    canDownload: true,
+    sharingAuthorized: true,
+  });
+
+  const first = fallbackStore.publishDriveMovie({
+    slug: 'shared-title-a1',
+    sourceType: 'drive',
+    driveFileRecordId: dfA.id,
+    publisherUserId: userA.id,
+    publisherName: userA.displayName,
+    title: 'Shared Title',
+    description: 'First canonical publish record.',
+    genre: 'Sci-Fi',
+    releaseYear: 2026,
+    durationSec: 3600,
+    posterUrl: '',
+    backdropUrl: '',
+    visibility: 'private',
+    sharingConsentConfirmed: true,
+    mediaFormat: 'MP4',
+    qualityLabel: '1080p HD',
+    audioTracks: ['English'],
+    subtitleTracks: [],
+  });
+
+  // Publishing the same (owner, driveFileId) again must return exact same canonical movie (no duplicate)
+  const second = fallbackStore.publishDriveMovie({
+    slug: 'shared-title-a1-retry',
+    sourceType: 'drive',
+    driveFileRecordId: dfA.id,
+    publisherUserId: userA.id,
+    publisherName: userA.displayName,
+    title: 'Shared Title Retry',
+    description: 'Retry should return existing active record.',
+    genre: 'Sci-Fi',
+    releaseYear: 2026,
+    durationSec: 3600,
+    posterUrl: '',
+    backdropUrl: '',
+    visibility: 'private',
+    sharingConsentConfirmed: true,
+    mediaFormat: 'MP4',
+    qualityLabel: '1080p HD',
+    audioTracks: ['English'],
+    subtitleTracks: [],
+  });
+  assert.equal(second.id, first.id);
+
+  // Another user publishing a DIFFERENT Drive file with the SAME title is allowed and stays isolated
+  const dfB = fallbackStore.upsertDriveFile({
+    ownerUserId: userB.id,
+    googleAccountId: null,
+    driveFileId: 'drive-unique-B1',
+    name: 'Shared Title.mp4',
+    mimeType: 'video/mp4',
+    sizeBytes: '4096',
+    durationSec: 3600,
+    thumbnailUrl: null,
+    driveCreatedTime: null,
+    canDownload: true,
+    sharingAuthorized: true,
+  });
+  const movieB = fallbackStore.publishDriveMovie({
+    slug: 'shared-title-b1',
+    sourceType: 'drive',
+    driveFileRecordId: dfB.id,
+    publisherUserId: userB.id,
+    publisherName: userB.displayName,
+    title: 'Shared Title',
+    description: 'User B independent file with same title.',
+    genre: 'Drama',
+    releaseYear: 2026,
+    durationSec: 3600,
+    posterUrl: '',
+    backdropUrl: '',
+    visibility: 'public',
+    sharingConsentConfirmed: true,
+    mediaFormat: 'MP4',
+    qualityLabel: '1080p HD',
+    audioTracks: ['English'],
+    subtitleTracks: [],
+  });
+  assert.notEqual(movieB.id, first.id);
+
+  // Simulate repeated refresh hydrations & verify User A always sees exactly 1 published movie and User B cannot see A's private movie
+  for (let i = 0; i < 3; i += 1) {
+    fallbackStore.hydratePublishedMovieRow({
+      id: 500 + i,
+      movie_id: first.id,
+      public_id: first.slug,
+      slug: first.slug,
+      owner_user_id: userA.id,
+      publisher_uid: userA.uid,
+      publisher_name: userA.displayName,
+      drive_file_id: 'drive-unique-A1',
+      google_account_id: null,
+      mime_type: 'video/mp4',
+      size_bytes: '4096',
+      title: 'Shared Title',
+      description: 'Canonical hydrated movie.',
+      genre: 'Sci-Fi',
+      release_year: 2026,
+      duration_sec: 3600,
+      poster_url: '',
+      visibility: 'private',
+      unlisted_token: first.unlistedToken,
+      media_format: 'MP4',
+      quality_label: '1080p HD',
+      audio_tracks_json: '["English"]',
+      publication_status: 'published',
+      is_published: true,
+      expires_at: null,
+      revoked_at: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+  }
+
+  const ownedByA = fallbackStore.getPublishedMoviesForOwner(userA.id, userA.uid, mockWsHub);
+  assert.equal(ownedByA.filter((m) => m.driveFileId === 'drive-unique-A1').length, 1);
+  assert.equal(ownedByA[0].publisherUid, userA.uid);
+
+  const catalogForB = fallbackStore.getMovieCatalogForUser(userB.id, mockWsHub);
+  assert.equal(catalogForB.some((m) => m.id === first.id), false);
+  assert.equal(catalogForB.some((m) => m.id === movieB.id), true);
+});
+
+test('deduplicatePublishedRows consolidates historical duplicates deterministically', () => {
+  const baseRow: SbPublishedMovieRow = {
+    id: 10,
+    movie_id: computeDeterministicMovieId('google:u1', 'file-1'),
+    public_id: 'film-canonical',
+    slug: 'film-canonical',
+    publisher_uid: 'google:u1',
+    publisher_name: 'User One',
+    drive_file_id: 'file-1',
+    google_account_id: null,
+    mime_type: 'video/mp4',
+    size_bytes: '100',
+    title: 'Canonical Film',
+    description: 'Canonical film description.',
+    genre: 'Indie',
+    release_year: 2026,
+    duration_sec: 1200,
+    poster_url: '',
+    visibility: 'public',
+    publication_status: 'published',
+    is_published: true,
+    unlisted_token: 'tok',
+    media_format: 'MP4',
+    quality_label: '1080p',
+    audio_tracks_json: '["English"]',
+    expires_at: null,
+    revoked_at: null,
+    created_at: '2026-12-01T10:00:00.000Z',
+    updated_at: '2026-12-01T10:00:00.000Z',
+  };
+  const dupLater = {
+    ...baseRow,
+    id: 15,
+    movie_id: baseRow.movie_id + 1,
+    slug: 'film-dup-2',
+    created_at: '2026-12-02T10:00:00.000Z',
+  };
+  const { deduped, duplicates } = deduplicatePublishedRows([dupLater, baseRow]);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].id, 10);
+  assert.equal(duplicates.length, 1);
+  assert.deepEqual(duplicates[0].extraIds, [15]);
+});
+
+test('Supabase publish coalesces concurrent writes and query failure throws CatalogFetchError instead of returning empty list', async () => {
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SECRET_KEY;
+  const prevFetch = globalThis.fetch;
+  const mockWsHub = { getOnlineCount: () => 0 } as unknown as WatchPartyWsHub;
+
+  process.env.SUPABASE_URL = 'https://mock.supabase.local';
+  process.env.SUPABASE_SECRET_KEY = 'mock-secret-key';
+
+  let postCount = 0;
+  const committedRow: SbPublishedMovieRow = {
+    id: 77,
+    movie_id: computeDeterministicMovieId('google:conc-1', 'drive-conc-1'),
+    public_id: 'concurrent-film',
+    slug: 'concurrent-film',
+    publisher_uid: 'google:conc-1',
+    publisher_name: 'Concurrent Tester',
+    drive_file_id: 'drive-conc-1',
+    google_account_id: 1,
+    mime_type: 'video/mp4',
+    size_bytes: '999',
+    title: 'Concurrent Film',
+    description: 'Concurrent test film.',
+    genre: 'Sci-Fi',
+    release_year: 2026,
+    duration_sec: 1500,
+    poster_url: '',
+    visibility: 'public',
+    publication_status: 'published',
+    is_published: true,
+    unlisted_token: 'tok-conc',
+    media_format: 'MP4',
+    quality_label: '1080p HD',
+    audio_tracks_json: '["English"]',
+    expires_at: null,
+    revoked_at: null,
+    created_at: '2026-12-03T12:00:00.000Z',
+    updated_at: '2026-12-03T12:00:00.000Z',
+  };
+
+  try {
+    let failDb = false;
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      if (failDb) {
+        return new Response(JSON.stringify({ code: '57P01', message: 'temporary outage' }), {
+          status: 503,
+        });
+      }
+      if ((init?.method || 'GET').toUpperCase() === 'POST') {
+        postCount += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        return new Response(JSON.stringify([committedRow]), { status: 201 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch;
+
+    const payload = {
+      correlationId: 'corr-conc-test',
+      slug: 'concurrent-film',
+      publisherUid: 'google:conc-1',
+      publisherName: 'Concurrent Tester',
+      driveFileId: 'drive-conc-1',
+      mimeType: 'video/mp4',
+      sizeBytes: '999',
+      title: 'Concurrent Film',
+      description: 'Concurrent test film.',
+      genre: 'Sci-Fi',
+      releaseYear: 2026,
+      durationSec: 1500,
+      posterUrl: '',
+      visibility: 'public' as const,
+      unlistedToken: 'tok-conc',
+      mediaFormat: 'MP4',
+      qualityLabel: '1080p HD',
+      audioTracks: ['English'],
+    };
+
+    const [r1, r2] = await Promise.all([
+      sbPublishMovieIdempotent(payload),
+      sbPublishMovieIdempotent(payload),
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(postCount, 1);
+
+    // Simulate temporary Supabase query failure — MUST NOT return ok:true empty []
+    failDb = true;
+    const failedList = await sbListPublishedMoviesForOwnerResult('google:conc-1', 'corr-fail');
+    assert.equal(failedList.ok, false);
+
+    await assert.rejects(
+      () => getPublishedMoviesForUser(9999, 'google:conc-1', mockWsHub, 'corr-fail-2'),
+      (err: unknown) => err instanceof CatalogFetchError && err.status === 503
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SECRET_KEY;
+    else process.env.SUPABASE_SECRET_KEY = prevKey;
+  }
 });

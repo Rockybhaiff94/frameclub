@@ -58,6 +58,7 @@ export async function hydrateUserFromSupabase(uid: string) {
 
   const localUser = fallbackStore.upsertUser({
     uid: bundle.user.uid,
+    canonicalId: bundle.user.id,
     username: bundle.user.username,
     displayName: bundle.user.display_name,
     email: bundle.user.email,
@@ -118,15 +119,22 @@ export async function upsertUserRecord(input: {
   email?: string | null;
   avatarUrl?: string | null;
 }) {
+  let sbCanonicalId: number | undefined;
   if (isSupabaseUsersConfigured()) {
     try {
-      await sbUpsertUser(input);
+      const sbUser = await sbUpsertUser(input);
+      if (sbUser?.id) {
+        sbCanonicalId = sbUser.id;
+      }
     } catch {
       // Never block local session issuance on remote telemetry latency
     }
   }
   if (isUsingFallbackStore()) {
-    return fallbackStore.upsertUser(input);
+    return fallbackStore.upsertUser({
+      ...input,
+      canonicalId: sbCanonicalId,
+    });
   }
   try {
     const [record] = await db

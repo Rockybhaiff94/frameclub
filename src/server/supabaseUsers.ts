@@ -63,12 +63,18 @@ export function isSupabaseUsersConfigured(): boolean {
   return getSupabaseConfig() !== null;
 }
 
-export async function sbRequest<T>(
+export type SbDetailedResult<T> =
+  | { ok: true; status: number; data: T | null }
+  | { ok: false; status: number; code?: string; message: string };
+
+export async function sbRequestDetailed<T>(
   pathWithQuery: string,
   init: RequestInit & { prefer?: string; suppressNotFoundLog?: boolean } = {}
-): Promise<T | null> {
+): Promise<SbDetailedResult<T>> {
   const cfg = getSupabaseConfig();
-  if (!cfg) return null;
+  if (!cfg) {
+    return { ok: false, status: 503, code: 'SUPABASE_NOT_CONFIGURED', message: 'Supabase configuration is missing.' };
+  }
 
   const headers: Record<string, string> = {
     apikey: cfg.secretKey,
@@ -85,18 +91,39 @@ export async function sbRequest<T>(
     });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
-      if (!(init.suppressNotFoundLog && (resp.status === 404 || errText.includes('PGRST205')))) {
-        console.error(`Supabase REST ${resp.status} (${pathWithQuery}): ${errText.slice(0, 220)}`);
+      let parsedCode: string | undefined;
+      try {
+        const parsed = JSON.parse(errText) as { code?: string };
+        parsedCode = parsed.code;
+      } catch {
+        // non-json error body
       }
-      return null;
+      if (!(init.suppressNotFoundLog && (resp.status === 404 || errText.includes('PGRST205')))) {
+        console.error(`Supabase REST ${resp.status} (${pathWithQuery}): ${errText.slice(0, 260)}`);
+      }
+      return {
+        ok: false,
+        status: resp.status,
+        code: parsedCode,
+        message: errText.slice(0, 260) || `Supabase REST ${resp.status}`,
+      };
     }
     const text = await resp.text();
-    if (!text) return null;
-    return JSON.parse(text) as T;
+    if (!text) return { ok: true, status: resp.status, data: null };
+    return { ok: true, status: resp.status, data: JSON.parse(text) as T };
   } catch (err) {
+    const message = err instanceof Error ? err.message : 'Supabase network failure';
     console.error(`Supabase request error (${pathWithQuery}):`, err);
-    return null;
+    return { ok: false, status: 502, code: 'SUPABASE_NETWORK_ERROR', message };
   }
+}
+
+export async function sbRequest<T>(
+  pathWithQuery: string,
+  init: RequestInit & { prefer?: string; suppressNotFoundLog?: boolean } = {}
+): Promise<T | null> {
+  const res = await sbRequestDetailed<T>(pathWithQuery, init);
+  return res.ok ? res.data : null;
 }
 
 export async function sbUpsertUser(input: {
