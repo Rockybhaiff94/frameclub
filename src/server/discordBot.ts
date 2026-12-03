@@ -161,15 +161,22 @@ export async function syncDiscordSlashCommands(): Promise<{
     },
   ];
 
-  const result = await discordBotFetch<unknown[]>(`/applications/${clientId}/commands`, {
-    method: 'PUT',
-    body: JSON.stringify(commands),
-  });
-
-  if (!result.ok) {
-    return { ok: false, error: result.errorMessage };
+  // Register via POST per command so Discord's Activity PRIMARY_ENTRY_POINT (type 4) stays intact.
+  let synced = 0;
+  for (const cmd of commands) {
+    const res = await discordBotFetch<Record<string, unknown>>(
+      `/applications/${clientId}/commands`,
+      {
+        method: 'POST',
+        body: JSON.stringify(cmd),
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, error: res.errorMessage };
+    }
+    synced += 1;
   }
-  return { ok: true, count: Array.isArray(result.data) ? result.data.length : commands.length };
+  return { ok: true, count: synced };
 }
 
 /**
