@@ -18,6 +18,7 @@ import {
   verifyStreamTicket,
 } from './security';
 import { buildDriveSetupComponentsV2, IS_COMPONENTS_V2 } from '../server/discordBot';
+import { fallbackStore } from '../server/fallbackStore';
 
 test('AES-256-GCM encrypts and decrypts OAuth tokens cleanly and rejects tampering', () => {
   const token = 'ya29.a0AfB_test_google_drive_access_token';
@@ -169,4 +170,76 @@ test('Components V2 DM builder produces valid IS_COMPONENTS_V2 container layout'
   const actionRows = inner.filter((c) => c.type === 1);
   assert.equal(actionRows.length, 2);
   assert.ok(actionRows.some((r) => (r.components ?? []).some((b) => b.type === 2 && b.style === 5)));
+});
+
+test('upsertDriveFile preserves sharingAuthorized across file list refreshes and stream tickets carry Drive metadata', () => {
+  const user = fallbackStore.upsertUser({
+    uid: 'discord:9988776655',
+    username: 'drivehost',
+    displayName: 'Drive Host',
+    email: null,
+    avatarUrl: null,
+  });
+
+  const publishedDrive = fallbackStore.upsertDriveFile({
+    ownerUserId: user.id,
+    googleAccountId: null,
+    driveFileId: 'driveFile_abc123xyz',
+    name: 'ResidentEvil.mkv',
+    mimeType: 'video/x-matroska',
+    sizeBytes: '123456',
+    durationSec: 1800,
+    thumbnailUrl: null,
+    driveCreatedTime: null,
+    canDownload: true,
+    sharingAuthorized: true,
+  });
+  assert.equal(publishedDrive.sharingAuthorized, true);
+
+  // Subsequent /api/drive/files listing passes sharingAuthorized: false
+  const refreshedDrive = fallbackStore.upsertDriveFile({
+    ownerUserId: user.id,
+    googleAccountId: null,
+    driveFileId: 'driveFile_abc123xyz',
+    name: 'ResidentEvil.mkv',
+    mimeType: 'video/x-matroska',
+    sizeBytes: '123456',
+    durationSec: 1800,
+    thumbnailUrl: null,
+    driveCreatedTime: null,
+    canDownload: true,
+    sharingAuthorized: false,
+  });
+  assert.equal(refreshedDrive.id, publishedDrive.id);
+  assert.equal(refreshedDrive.sharingAuthorized, true);
+
+  const movie = fallbackStore.publishDriveMovie({
+    slug: 'resident-evil-test',
+    title: 'Resident Evil Test',
+    description: 'Drive test',
+    genre: 'Action',
+    releaseYear: 2026,
+    durationSec: 1800,
+    posterUrl: '',
+    backdropUrl: '',
+    sourceType: 'drive',
+    driveFileRecordId: refreshedDrive.id,
+    publisherUserId: user.id,
+    publisherName: user.displayName,
+    visibility: 'public',
+    sharingConsentConfirmed: true,
+    mediaFormat: 'MATROSKA',
+    qualityLabel: '1080p HD',
+    audioTracks: ['Original Stereo'],
+    subtitleTracks: [],
+  });
+
+  const ticket = createStreamTicket(
+    fallbackStore.buildStreamTicketPayload(movie, user.id, 42),
+    300
+  );
+  const decoded = verifyStreamTicket(ticket, movie.id);
+  assert.equal(decoded?.driveFileId, 'driveFile_abc123xyz');
+  assert.equal(decoded?.ownerUid, 'discord:9988776655');
+  assert.equal(decoded?.mimeType, 'video/x-matroska');
 });

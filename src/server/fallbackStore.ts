@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
-import { createStreamTicket, evaluateRoomAccess, hashPassword, verifyPassword } from '../lib/security.ts';
+import {
+  createStreamTicket,
+  evaluateRoomAccess,
+  hashPassword,
+  verifyPassword,
+  type StreamTicketPayload,
+} from '../lib/security.ts';
 import {
   isMovieCompleted,
   selectDeterministicReplacementHost,
@@ -1389,7 +1395,7 @@ class InMemoryFallbackStore {
 
     const streamTicket =
       membership.status === 'joined'
-        ? createStreamTicket({ movieId: movie.id, userId, roomId: room.id }, 600)
+        ? createStreamTicket(this.buildStreamTicketPayload(movie, userId, room.id), 600)
         : '';
 
     const joinedCount = participants.filter((p) => p.status === 'joined').length;
@@ -1484,10 +1490,36 @@ class InMemoryFallbackStore {
     return true;
   }
 
+  public buildStreamTicketPayload(
+    movie: MemMovie,
+    userId: number,
+    roomId?: number
+  ): Omit<StreamTicketPayload, 'exp'> {
+    if (movie.sourceType === 'drive' && movie.driveFileRecordId) {
+      const dFile = this.driveFiles.get(movie.driveFileRecordId);
+      const owner = this.getUserById(dFile?.ownerUserId ?? movie.publisherUserId);
+      if (dFile && dFile.sharingAuthorized && dFile.canDownload && owner?.uid) {
+        return {
+          movieId: movie.id,
+          userId,
+          roomId,
+          driveFileId: dFile.driveFileId,
+          ownerUid: owner.uid,
+          mimeType: dFile.mimeType,
+        };
+      }
+    }
+    return { movieId: movie.id, userId, roomId };
+  }
+
   public upsertDriveFile(input: Omit<MemDriveFile, 'id' | 'updatedAt'>): MemDriveFile {
     for (const f of this.driveFiles.values()) {
       if (f.ownerUserId === input.ownerUserId && f.driveFileId === input.driveFileId) {
-        Object.assign(f, input, { updatedAt: new Date() });
+        Object.assign(f, input, {
+          // Never clear sharing authorization when Drive file listings refresh cache metadata.
+          sharingAuthorized: f.sharingAuthorized || input.sharingAuthorized,
+          updatedAt: new Date(),
+        });
         return f;
       }
     }

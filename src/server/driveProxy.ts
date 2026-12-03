@@ -143,7 +143,11 @@ export async function proxyGoogleDriveStream(
   accessToken: string,
   driveFileId: string,
   fallbackMimeType = 'video/mp4',
-  context?: { movieId: number; roomId?: number }
+  context?: {
+    movieId: number;
+    roomId?: number;
+    refreshAccessToken?: () => Promise<string | null>;
+  }
 ): Promise<void> {
   if (!/^[a-zA-Z0-9_-]{8,128}$/.test(driveFileId)) {
     res.status(400).json({ error: 'Invalid Drive file ID.' });
@@ -155,23 +159,33 @@ export async function proxyGoogleDriveStream(
     return;
   }
 
-  const upstreamHeaders: Record<string, string> = {
-    Authorization: `Bearer ${accessToken}`,
-  };
   const rangeHeader = req.headers.range;
-  if (typeof rangeHeader === 'string' && /^bytes=\d*-\d*$/.test(rangeHeader.trim())) {
-    upstreamHeaders.Range = rangeHeader.trim();
-  }
+  const fetchDriveUpstream = async (token: string, signal: AbortSignal) => {
+    const upstreamHeaders: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+    };
+    if (typeof rangeHeader === 'string' && /^bytes=\d*-\d*$/.test(rangeHeader.trim())) {
+      upstreamHeaders.Range = rangeHeader.trim();
+    }
+    return fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&supportsAllDrives=true`,
+      { headers: upstreamHeaders, signal }
+    );
+  };
 
   const abortController = new AbortController();
   const timeout = setTimeout(() => abortController.abort(), 45_000);
 
   let upstream: globalThis.Response;
   try {
-    upstream = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&supportsAllDrives=true`,
-      { headers: upstreamHeaders, signal: abortController.signal }
-    );
+    upstream = await fetchDriveUpstream(accessToken, abortController.signal);
+    if (upstream.status === 401 && context?.refreshAccessToken) {
+      const freshToken = await context.refreshAccessToken();
+      if (freshToken) {
+        await upstream.body?.cancel().catch(() => undefined);
+        upstream = await fetchDriveUpstream(freshToken, abortController.signal);
+      }
+    }
   } catch {
     clearTimeout(timeout);
     if (!res.headersSent) {
@@ -202,7 +216,9 @@ export async function proxyGoogleDriveStream(
     return;
   }
 
-  const contentType = upstream.headers.get('content-type') || fallbackMimeType;
+  const upstreamCt = upstream.headers.get('content-type');
+  const contentType =
+    upstreamCt && upstreamCt !== 'application/octet-stream' ? upstreamCt : fallbackMimeType;
   const contentLength = upstream.headers.get('content-length');
   const contentRange = upstream.headers.get('content-range');
 

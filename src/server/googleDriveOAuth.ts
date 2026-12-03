@@ -177,7 +177,8 @@ export async function fetchGoogleUserInfo(accessToken: string): Promise<{
  */
 export async function resolveValidDriveAccessToken(
   userId: number,
-  preferredAccountId?: number | null
+  preferredAccountId?: number | null,
+  forceRefresh = false
 ): Promise<{ accessToken: string; accountId: number | null; email: string | null } | null> {
   const hydrateAndPick = async () => {
     let user = fallbackStore.getUserById(userId);
@@ -196,7 +197,9 @@ export async function resolveValidDriveAccessToken(
 
     const currentToken = decryptSecret(picked.encryptedAccessToken);
     const isNearExpiry =
-      picked.tokenExpiresAt && picked.tokenExpiresAt.getTime() < Date.now() + 90_000;
+      forceRefresh ||
+      !picked.tokenExpiresAt ||
+      picked.tokenExpiresAt.getTime() < Date.now() + 90_000;
 
     if (isNearExpiry && picked.encryptedRefreshToken) {
       const refreshPlain = decryptSecret(picked.encryptedRefreshToken);
@@ -242,6 +245,10 @@ export async function resolveValidDriveAccessToken(
   };
 
   if (isUsingFallbackStore()) {
+    return hydrateAndPick();
+  }
+
+  if (forceRefresh) {
     return hydrateAndPick();
   }
 

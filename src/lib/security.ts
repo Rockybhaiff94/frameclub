@@ -66,6 +66,9 @@ export interface StreamTicketPayload {
   movieId: number;
   userId: number;
   roomId?: number;
+  driveFileId?: string;
+  ownerUid?: string;
+  mimeType?: string;
   exp: number;
 }
 

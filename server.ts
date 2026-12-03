@@ -2671,7 +2671,10 @@ export async function createApp() {
           res.status(403).json({ error: 'You do not have permission to stream this private file.' });
           return;
         }
-        const ticket = createStreamTicket({ movieId: movie.id, userId, roomId: authorizedRoomId }, 600);
+        const ticket = createStreamTicket(
+          fallbackStore.buildStreamTicketPayload(movie, userId, authorizedRoomId),
+          600
+        );
         res.json({ streamUrl: `/api/movies/${movie.id}/stream?ticket=${encodeURIComponent(ticket)}` });
         return;
       }
@@ -2847,36 +2850,74 @@ export async function createApp() {
         streamLocalMediaFile(req, res, localPath, { movieId: id, roomId: verified.roomId });
       };
 
+      const streamDriveTarget = async (
+        ownerUserId: number,
+        ownerUid: string | undefined,
+        googleAccountId: number | null | undefined,
+        driveFileId: string,
+        mimeType: string
+      ) => {
+        if (!fallbackStore.getUserById(ownerUserId) && ownerUid) {
+          await hydrateUserFromSupabase(ownerUid);
+        }
+        const resolvedUser =
+          fallbackStore.getUserById(ownerUserId) ??
+          (ownerUid ? fallbackStore.usersByUid.get(ownerUid) : undefined);
+        const effectiveUserId = resolvedUser?.id ?? ownerUserId;
+        const resolved = await resolveValidDriveAccessToken(effectiveUserId, googleAccountId);
+        if (!resolved) {
+          res.status(403).json({
+            error: 'Publisher Google Drive session is offline. Reconnect Google Drive to stream.',
+          });
+          return;
+        }
+        await proxyGoogleDriveStream(req, res, resolved.accessToken, driveFileId, mimeType, {
+          movieId,
+          roomId: verified.roomId,
+          refreshAccessToken: async () => {
+            const refreshed = await resolveValidDriveAccessToken(
+              effectiveUserId,
+              resolved.accountId,
+              true
+            );
+            return refreshed?.accessToken ?? null;
+          },
+        });
+      };
+
       const serveFallbackStream = async () => {
         const movie = fallbackStore.movies.get(movieId);
-        if (!movie || movie.revokedAt) {
+        if (movie?.revokedAt) {
           res.status(404).json({ error: 'Movie not found or access revoked.' });
           return;
         }
-        if (movie.sourceType === 'drive' && movie.driveFileRecordId) {
+        if (movie && movie.sourceType === 'drive' && movie.driveFileRecordId) {
           const dFile = fallbackStore.driveFiles.get(movie.driveFileRecordId);
           if (!dFile || !dFile.sharingAuthorized || !dFile.canDownload) {
             res.status(403).json({ error: 'This Google Drive file is not authorized for streaming.' });
             return;
           }
-          const resolved = await resolveValidDriveAccessToken(
+          await streamDriveTarget(
             dFile.ownerUserId,
-            dFile.googleAccountId
-          );
-          if (!resolved) {
-            res.status(403).json({
-              error: 'Publisher Google Drive session is offline. Reconnect Google Drive to stream.',
-            });
-            return;
-          }
-          await proxyGoogleDriveStream(
-            req,
-            res,
-            resolved.accessToken,
+            verified.ownerUid,
+            dFile.googleAccountId,
             dFile.driveFileId,
-            dFile.mimeType,
-            { movieId: movie.id, roomId: verified.roomId }
+            dFile.mimeType
           );
+          return;
+        }
+        if (!movie && verified.driveFileId && verified.ownerUid) {
+          await streamDriveTarget(
+            0,
+            verified.ownerUid,
+            null,
+            verified.driveFileId,
+            verified.mimeType || 'video/mp4'
+          );
+          return;
+        }
+        if (!movie) {
+          res.status(404).json({ error: 'Movie not found or access revoked.' });
           return;
         }
         await streamOpenOrFallback(movie.id, movie.slug);
@@ -2929,30 +2970,44 @@ export async function createApp() {
             return;
           }
 
-          const [ownerGoogle] = await db
-            .select()
-            .from(googleAccounts)
-            .where(
-              dFile.googleAccountId
-                ? eq(googleAccounts.id, dFile.googleAccountId)
-                : eq(googleAccounts.userId, dFile.ownerUserId)
-            )
-            .limit(1);
+          const resolved = await resolveValidDriveAccessToken(
+            dFile.ownerUserId,
+            dFile.googleAccountId
+          );
+          const fallbackToken = resolved?.accessToken ??
+            (await (async () => {
+              const [ownerGoogle] = await db
+                .select()
+                .from(googleAccounts)
+                .where(
+                  dFile.googleAccountId
+                    ? eq(googleAccounts.id, dFile.googleAccountId)
+                    : eq(googleAccounts.userId, dFile.ownerUserId)
+                )
+                .limit(1);
+              return ownerGoogle?.encryptedAccessToken
+                ? decryptSecret(ownerGoogle.encryptedAccessToken)
+                : null;
+            })());
 
-          const decryptedToken = ownerGoogle?.encryptedAccessToken
-            ? decryptSecret(ownerGoogle.encryptedAccessToken)
-            : null;
-
-          if (!decryptedToken) {
+          if (!fallbackToken) {
             res.status(403).json({
               error: 'Publisher Google Drive session is offline. Reconnect Google Drive to stream.',
             });
             return;
           }
 
-          await proxyGoogleDriveStream(req, res, decryptedToken, dFile.driveFileId, dFile.mimeType, {
+          await proxyGoogleDriveStream(req, res, fallbackToken, dFile.driveFileId, dFile.mimeType, {
             movieId: movie.id,
             roomId: verified.roomId,
+            refreshAccessToken: async () => {
+              const refreshed = await resolveValidDriveAccessToken(
+                dFile.ownerUserId,
+                dFile.googleAccountId,
+                true
+              );
+              return refreshed?.accessToken ?? null;
+            },
           });
           return;
         }
