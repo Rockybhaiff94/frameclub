@@ -111,7 +111,11 @@ export async function upsertUserRecord(input: {
   avatarUrl?: string | null;
 }) {
   if (isSupabaseUsersConfigured()) {
-    void sbUpsertUser(input);
+    try {
+      await sbUpsertUser(input);
+    } catch {
+      // Never block local session issuance on remote telemetry latency
+    }
   }
   if (isUsingFallbackStore()) {
     return fallbackStore.upsertUser(input);

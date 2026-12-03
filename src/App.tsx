@@ -15,6 +15,7 @@ import {
   setDriveAccessToken,
 } from './lib/api';
 import {
+  authorizeDiscordInActivity,
   initializeDiscordActivity,
   resolveProxiedPath,
   type DiscordActivityContext,
@@ -151,22 +152,34 @@ export default function App() {
           const me = await api.getMe();
           if (mounted) setCurrentUser(me.user);
         } else {
-          let authenticatedViaSupabase = false;
-          const sbClient = await getSupabaseClient();
-          if (sbClient) {
-            const { data: sbSessionData } = await sbClient.auth.getSession();
-            if (sbSessionData.session?.access_token) {
-              setAuthToken(sbSessionData.session.access_token);
-              try {
-                const me = await api.getProtectedAccount();
-                if (mounted) setCurrentUser(me.user);
-                authenticatedViaSupabase = true;
-              } catch {
-                // Fall back to guest session if expired
+          let authenticated = false;
+          try {
+            const resumed = await api.resumeDiscordSession();
+            if (resumed.token && resumed.user) {
+              setAuthToken(resumed.token);
+              if (mounted) setCurrentUser(resumed.user);
+              authenticated = true;
+            }
+          } catch {
+            // No Discord resume cookie
+          }
+          if (!authenticated) {
+            const sbClient = await getSupabaseClient();
+            if (sbClient) {
+              const { data: sbSessionData } = await sbClient.auth.getSession();
+              if (sbSessionData.session?.access_token) {
+                setAuthToken(sbSessionData.session.access_token);
+                try {
+                  const me = await api.getProtectedAccount();
+                  if (mounted) setCurrentUser(me.user);
+                  authenticated = true;
+                } catch {
+                  // Fall back to guest session if expired
+                }
               }
             }
           }
-          if (!authenticatedViaSupabase) {
+          if (!authenticated) {
             const guest = await api.createGuestSession();
             setAuthToken(guest.token);
             if (mounted) setCurrentUser(guest.user);
@@ -215,6 +228,8 @@ export default function App() {
     const onWindowMessage = async (event: MessageEvent) => {
       if (
         event.origin !== window.location.origin &&
+        event.origin !== 'https://frameclub-ten.vercel.app' &&
+        event.origin !== 'https://frameclub-backend.onrender.com' &&
         !event.origin.endsWith('.run.app') &&
         !event.origin.includes('localhost')
       ) {
@@ -293,7 +308,7 @@ export default function App() {
   }, [activeRoom, currentUser, handleJoinRoom, notify]);
 
   const handleRetryDiscordSdk = useCallback(async () => {
-    const discordInit = await initializeDiscordActivity({
+    const discordInit = await authorizeDiscordInActivity({
       onParticipantsUpdate: (participants) => {
         setDiscord((prev) => ({ ...prev, participants }));
       },
@@ -307,11 +322,12 @@ export default function App() {
       const me = await api.getMe();
       setCurrentUser(me.user);
       setHeaderAvatarError(false);
-      notify('Discord SDK connected.');
+      await refreshCatalogAndRooms();
+      notify(`Connected as ${me.user.displayName}.`);
     } else {
-      notify('Discord SDK is running in iframe guest mode.');
+      notify(discordInit.context.error || 'Discord SDK authorization did not complete yet.');
     }
-  }, [notify]);
+  }, [notify, refreshCatalogAndRooms]);
 
   const handleSupabaseAuthenticated = async (accessToken: string) => {
     setAuthToken(accessToken);
@@ -575,8 +591,17 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Host Party Action + Logged-in User Profile Image */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Zone 3: Host Party Action + Discord Connect + Profile Image */}
+          <div className="flex items-center gap-2 shrink-0">
+            {discord.inDiscord && !currentUser.discordConnected && (
+              <button
+                type="button"
+                onClick={() => void handleRetryDiscordSdk()}
+                className="paper-btn-mustard inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-bold whitespace-nowrap shrink-0"
+              >
+                <span>Connect Discord</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleOpenCreateModal()}

@@ -31,6 +31,7 @@ export interface DiscordActivityContext {
 }
 
 let activeSdk: DiscordSDK | null = null;
+let activeSdkReady = false;
 
 export function getDiscordProxyPrefix(): string {
   if (typeof window === 'undefined') return '';
@@ -203,137 +204,15 @@ export async function initializeDiscordActivity(handlers: {
     );
     clearInterval(handshakeTimer);
     handshakeTimer = null;
+    activeSdkReady = true;
 
-    // Authorize through Discord Embedded App SDK -> exchange code securely on server
-    const { code } = await withTimeout(
-      discordSdk.commands.authorize({
-        client_id: clientId,
-        response_type: 'code',
-        state: '',
-        prompt: 'none',
-        scope: ['identify'],
-      }),
-      25000,
-      'Discord authorization timed out.'
-    );
-
-    const tokenRes = await withTimeout(
-      fetch(resolveProxiedPath('/api/discord/token'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code }),
-      }),
-      15000,
-      'Discord token exchange timed out.'
-    );
-
-    if (!tokenRes.ok) {
-      const errData = (await tokenRes.json().catch(() => ({}))) as { error?: string };
-      throw new Error(
-        errData.error || 'Failed to authenticate Discord Activity session with backend.'
-      );
-    }
-
-    const tokenData = (await tokenRes.json()) as {
-      access_token: string;
-      sessionToken?: string;
-    };
-
-    const authResult = await withTimeout(
-      discordSdk.commands.authenticate({
-        access_token: tokenData.access_token,
-      }),
-      10000,
-      'Discord SDK authenticate timed out.'
-    );
-
-    // Interactive PiP is supported on Discord Desktop; configure after auth with a short timeout
-    const interactivePipSupported = env.platform !== 'mobile';
-    let interactivePipEnabled = false;
-    if (interactivePipSupported) {
-      try {
-        await withTimeout(
-          discordSdk.commands.setConfig({ use_interactive_pip: true }),
-          3000,
-          'setConfig timed out'
-        );
-        interactivePipEnabled = true;
-      } catch (pipErr) {
-        console.warn('Interactive PiP setConfig unsupported in this client:', pipErr);
-      }
-    }
-
-    const user = authResult.user
-      ? {
-          id: authResult.user.id,
-          username: authResult.user.username,
-          globalName: authResult.user.global_name ?? authResult.user.username,
-          avatarUrl: buildDiscordAvatarUrl(authResult.user.id, authResult.user.avatar),
-        }
-      : null;
-
-    let initialParticipants: DiscordParticipant[] = [];
-    try {
-      const pRes = await withTimeout(
-        discordSdk.commands.getInstanceConnectedParticipants(),
-        3000,
-        'Participants fetch timed out'
-      );
-      initialParticipants = (pRes.participants ?? []).map((p) => ({
-        id: p.id,
-        username: p.username,
-        globalName: p.global_name,
-        avatar: p.avatar,
-      }));
-    } catch {
-      // Optional depending on client version
-    }
-
-    void discordSdk
-      .subscribe(Events.ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE, (payload) => {
-        const list = (payload.participants ?? []).map((p) => ({
-          id: p.id,
-          username: p.username,
-          globalName: p.global_name,
-          avatar: p.avatar,
-        }));
-        handlers.onParticipantsUpdate?.(list);
-      })
-      .catch(() => {});
-
-    void discordSdk
-      .subscribe(Events.ACTIVITY_LAYOUT_MODE_UPDATE, (payload) => {
-        // Discord LayoutModeType: 0 = FOCUSED, 1 = PIP, 2 = GRID
-        const mode: DiscordLayoutMode =
-          payload.layout_mode === 1 ? 'pip' : payload.layout_mode === 2 ? 'grid' : 'focused';
-        handlers.onLayoutModeUpdate?.(mode);
-      })
-      .catch(() => {});
-
-    return {
-      sessionToken: tokenData.sessionToken,
-      context: {
-        inDiscord: true,
-        ready: true,
-        sdkStatus: 'connected',
-        platform: env.platform,
-        instanceId: discordSdk.instanceId,
-        channelId: discordSdk.channelId,
-        guildId: discordSdk.guildId,
-        interactivePipSupported,
-        interactivePipEnabled,
-        layoutMode: 'focused',
-        user,
-        participants: initialParticipants,
-        error: null,
-      },
-    };
+    return await runDiscordSdkAuthFlow(discordSdk, clientId, env, handlers);
   } catch (err) {
     if (handshakeTimer) clearInterval(handshakeTimer);
     return {
       context: {
         inDiscord: true,
-        ready: false,
+        ready: activeSdkReady,
         sdkStatus: 'fallback',
         platform: env.platform,
         instanceId: env.instanceId,
@@ -350,6 +229,141 @@ export async function initializeDiscordActivity(handlers: {
   }
 }
 
+async function runDiscordSdkAuthFlow(
+  discordSdk: DiscordSDK,
+  clientId: string,
+  env: ReturnType<typeof detectDiscordEnvironment>,
+  handlers: {
+    onParticipantsUpdate?: (participants: DiscordParticipant[]) => void;
+    onLayoutModeUpdate?: (mode: DiscordLayoutMode) => void;
+  }
+): Promise<{
+  context: DiscordActivityContext;
+  sessionToken?: string;
+}> {
+  // Omit `prompt: 'none'` so Discord prompts first-time users cleanly inside the Activity
+  const { code } = await withTimeout(
+    discordSdk.commands.authorize({
+      client_id: clientId,
+      response_type: 'code',
+      state: '',
+      scope: ['identify'],
+    }),
+    60000,
+    'Discord authorization timed out.'
+  );
+
+  const tokenRes = await withTimeout(
+    fetch(resolveProxiedPath('/api/discord/token'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    }),
+    15000,
+    'Discord token exchange timed out.'
+  );
+
+  if (!tokenRes.ok) {
+    const errData = (await tokenRes.json().catch(() => ({}))) as { error?: string };
+    throw new Error(
+      errData.error || 'Failed to authenticate Discord Activity session with backend.'
+    );
+  }
+
+  const tokenData = (await tokenRes.json()) as {
+    access_token: string;
+    sessionToken?: string;
+  };
+
+  const authResult = await withTimeout(
+    discordSdk.commands.authenticate({
+      access_token: tokenData.access_token,
+    }),
+    10000,
+    'Discord SDK authenticate timed out.'
+  );
+
+  const interactivePipSupported = env.platform !== 'mobile';
+  let interactivePipEnabled = false;
+  if (interactivePipSupported) {
+    try {
+      await withTimeout(
+        discordSdk.commands.setConfig({ use_interactive_pip: true }),
+        3000,
+        'setConfig timed out'
+      );
+      interactivePipEnabled = true;
+    } catch (pipErr) {
+      console.warn('Interactive PiP setConfig unsupported in this client:', pipErr);
+    }
+  }
+
+  const user = authResult.user
+    ? {
+        id: authResult.user.id,
+        username: authResult.user.username,
+        globalName: authResult.user.global_name ?? authResult.user.username,
+        avatarUrl: buildDiscordAvatarUrl(authResult.user.id, authResult.user.avatar),
+      }
+    : null;
+
+  let initialParticipants: DiscordParticipant[] = [];
+  try {
+    const pRes = await withTimeout(
+      discordSdk.commands.getInstanceConnectedParticipants(),
+      3000,
+      'Participants fetch timed out'
+    );
+    initialParticipants = (pRes.participants ?? []).map((p) => ({
+      id: p.id,
+      username: p.username,
+      globalName: p.global_name,
+      avatar: p.avatar,
+    }));
+  } catch {
+    // Optional depending on client version
+  }
+
+  void discordSdk
+    .subscribe(Events.ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE, (payload) => {
+      const list = (payload.participants ?? []).map((p) => ({
+        id: p.id,
+        username: p.username,
+        globalName: p.global_name,
+        avatar: p.avatar,
+      }));
+      handlers.onParticipantsUpdate?.(list);
+    })
+    .catch(() => {});
+
+  void discordSdk
+    .subscribe(Events.ACTIVITY_LAYOUT_MODE_UPDATE, (payload) => {
+      const mode: DiscordLayoutMode =
+        payload.layout_mode === 1 ? 'pip' : payload.layout_mode === 2 ? 'grid' : 'focused';
+      handlers.onLayoutModeUpdate?.(mode);
+    })
+    .catch(() => {});
+
+  return {
+    sessionToken: tokenData.sessionToken,
+    context: {
+      inDiscord: true,
+      ready: true,
+      sdkStatus: 'connected',
+      platform: env.platform,
+      instanceId: discordSdk.instanceId,
+      channelId: discordSdk.channelId,
+      guildId: discordSdk.guildId,
+      interactivePipSupported,
+      interactivePipEnabled,
+      layoutMode: 'focused',
+      user,
+      participants: initialParticipants,
+      error: null,
+    },
+  };
+}
+
 export async function openDiscordInviteDialog(): Promise<boolean> {
   if (!activeSdk) return false;
   try {
@@ -358,4 +372,46 @@ export async function openDiscordInviteDialog(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Prompts interactive Discord Activity authorization on the already-ready SDK instance
+ * if initial boot fell back to guest mode, or re-runs full init if SDK isn't ready yet.
+ */
+export async function authorizeDiscordInActivity(handlers: {
+  onParticipantsUpdate?: (participants: DiscordParticipant[]) => void;
+  onLayoutModeUpdate?: (mode: DiscordLayoutMode) => void;
+}): Promise<{
+  context: DiscordActivityContext;
+  sessionToken?: string;
+}> {
+  const env = detectDiscordEnvironment();
+  if (!env.inDiscord) {
+    return initializeDiscordActivity(handlers);
+  }
+  const clientId = await resolveDiscordClientId(env.hostnameClientId);
+  if (activeSdk && activeSdkReady && clientId) {
+    try {
+      return await runDiscordSdkAuthFlow(activeSdk, clientId, env, handlers);
+    } catch (err) {
+      return {
+        context: {
+          inDiscord: true,
+          ready: true,
+          sdkStatus: 'fallback',
+          platform: env.platform,
+          instanceId: env.instanceId,
+          channelId: env.channelId,
+          guildId: null,
+          interactivePipSupported: false,
+          interactivePipEnabled: false,
+          layoutMode: 'focused',
+          user: null,
+          participants: [],
+          error: err instanceof Error ? err.message : 'Discord authorization failed.',
+        },
+      };
+    }
+  }
+  return initializeDiscordActivity(handlers);
 }

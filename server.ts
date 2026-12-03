@@ -38,6 +38,7 @@ import {
   SlidingWindowRateLimiter,
   verifyDriveSetupToken,
   verifyPassword,
+  verifySessionToken,
   verifyStreamTicket,
 } from './src/lib/security.ts';
 import {
@@ -414,8 +415,16 @@ export async function createApp() {
 
       if (!tokenResp.ok) {
         const errBody = await tokenResp.text().catch(() => '');
-        console.error('Discord token exchange failed:', tokenResp.status, errBody.slice(0, 200));
-        res.status(401).json({ error: 'Discord authorization code exchange failed.' });
+        let detail = 'Discord authorization code exchange failed.';
+        try {
+          const parsedErr = JSON.parse(errBody) as { error_description?: string; error?: string };
+          if (parsedErr.error_description) detail = parsedErr.error_description;
+          else if (parsedErr.error) detail = parsedErr.error;
+        } catch {
+          // Non-JSON error body
+        }
+        console.error('Discord token exchange failed:', tokenResp.status, errBody.slice(0, 240));
+        res.status(401).json({ error: detail });
         return;
       }
 
@@ -454,7 +463,7 @@ export async function createApp() {
         const encryptedToken = encryptSecret(tokenData.access_token);
         const expiresInSec = tokenData.expires_in ?? 3600;
         if (isSupabaseUsersConfigured()) {
-          void sbUpsertDiscordAccount({
+          await sbUpsertDiscordAccount({
             uid: record.uid,
             username: record.username,
             displayName: record.displayName,
@@ -617,7 +626,7 @@ export async function createApp() {
       const encryptedToken = encryptSecret(tokenData.access_token);
       const expiresInSec = tokenData.expires_in ?? 3600;
       if (isSupabaseUsersConfigured()) {
-        void sbUpsertDiscordAccount({
+        await sbUpsertDiscordAccount({
           uid: record.uid,
           username: record.username,
           displayName: record.displayName,
@@ -687,6 +696,11 @@ export async function createApp() {
         avatarUrl: record.avatarUrl,
       });
 
+      const isHttps = appUrl.startsWith('https://');
+      res.setHeader(
+        'Set-Cookie',
+        `wp_discord_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${isHttps ? '; Secure' : ''}`
+      );
       res.send(`<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:sans-serif;padding:24px;">
         <script>
           if (window.opener) {
@@ -696,10 +710,40 @@ export async function createApp() {
             window.location.href = '/';
           }
         </script>
-        <p>Discord connected. Closing window...</p>
+        <p>Discord connected. Redirecting...</p>
       </body></html>`);
     } catch {
       res.status(500).send('Discord callback error.');
+    }
+  });
+
+  app.get('/api/auth/resume-discord', async (req, res) => {
+    try {
+      const rawCookie = req.headers.cookie || '';
+      const match = rawCookie.match(/(?:^|;\s*)wp_discord_session=([^;]+)/);
+      if (!match) {
+        res.json({ token: null, user: null });
+        return;
+      }
+      const token = decodeURIComponent(match[1]);
+      const session = verifySessionToken(token);
+      res.setHeader('Set-Cookie', 'wp_discord_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+      if (!session || !session.uid) {
+        res.json({ token: null, user: null });
+        return;
+      }
+      const hydrated =
+        (await hydrateUserFromSupabase(session.uid)) ??
+        fallbackStore.upsertUser({
+          uid: session.uid,
+          username: session.username || 'discord_user',
+          displayName: session.displayName || 'Discord User',
+          avatarUrl: session.avatarUrl ?? null,
+        });
+      const profile = await buildUserProfile(hydrated.id, 'discord');
+      res.json({ token, user: profile });
+    } catch {
+      res.json({ token: null, user: null });
     }
   });
 
@@ -835,6 +879,15 @@ export async function createApp() {
         });
       }
 
+      const sessionToken = createSessionToken({
+        uid: record.uid,
+        userId: record.id,
+        provider: 'discord',
+        username: record.username,
+        displayName: record.displayName,
+        avatarUrl: record.avatarUrl,
+      });
+
       const dmResult = await sendGoogleDriveSetupDm({
         discordUserId: dUser.id,
         uid: record.uid,
@@ -844,18 +897,29 @@ export async function createApp() {
         noticeText: 'Direct Message authorization completed! Use the Google Drive button below to finish connecting your library.',
       });
 
+      const isHttps = appOrigin.startsWith('https://');
+      res.setHeader(
+        'Set-Cookie',
+        `wp_discord_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${isHttps ? '; Secure' : ''}`
+      );
       res.send(`<!doctype html><html><body style="background:#FBF7EE;color:#1C1917;font-family:Inter,sans-serif;padding:32px;">
         <div style="max-width:560px;margin:0 auto;background:#FFFDF8;border:2px solid #1C1917;border-radius:18px;padding:24px;box-shadow:4px 4px 0 #1C1917;">
-          <h1 style="margin-top:0;">Watch Party Bot Authorized</h1>
+          <h1 style="margin-top:0;">Watch Party Bot &amp; Discord Authorized</h1>
           <p>${
             dmResult.sent
-              ? 'We just sent your interactive Google Drive Setup panel directly to your Discord DMs!'
+              ? 'Your Discord account is linked and we just sent your interactive Google Drive Setup panel directly to your Discord DMs!'
               : dmResult.error || 'Discord is still blocking DMs—open the setup page directly below or allow DMs from server members.'
           }</p>
-          <p style="margin-top:18px;">
+          <p style="margin-top:18px;display:flex;gap:10px;flex-wrap:wrap;">
             <a href="${dmResult.setupUrl}" style="display:inline-block;background:#E04332;color:#fff;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:700;border:2px solid #1C1917;">Continue to Google Drive Setup</a>
+            <a href="/" style="display:inline-block;background:#F4B83A;color:#1C1917;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:700;border:2px solid #1C1917;">Open Watch Party</a>
           </p>
         </div>
+        <script>
+          if (window.opener) {
+            window.opener.postMessage({ type: 'DISCORD_AUTH_SUCCESS', token: ${JSON.stringify(sessionToken)} }, '*');
+          }
+        </script>
       </body></html>`);
     } catch (err) {
       console.error('Bot callback error:', err);

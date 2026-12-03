@@ -135,6 +135,12 @@ export const api = {
     return apiFetch<{ url: string; redirectUri: string }>('/api/discord/auth-url');
   },
 
+  resumeDiscordSession() {
+    return apiFetch<{ token: string | null; user: UserProfile | null }>(
+      '/api/auth/resume-discord'
+    );
+  },
+
   getSupabaseConfig() {
     return apiFetch<{ configured: boolean; url: string | null; publishableKey: string | null }>(
       '/api/supabase/config'

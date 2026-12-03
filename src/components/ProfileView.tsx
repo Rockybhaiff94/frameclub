@@ -244,26 +244,54 @@ export function ProfileView({
             </div>
           </dl>
 
+          {discord.inDiscord && !currentUser.discordConnected && discord.error && (
+            <p className="mt-3 rounded-xl border border-[#B91C1C]/40 bg-[#FEE2E2] px-3 py-2 text-[11px] font-semibold text-[#7F1D1D]">
+              Discord SDK note: {discord.error}
+            </p>
+          )}
+
           {discord.inDiscord && discord.sdkStatus !== 'connected' && onRetryDiscordSdk && (
             <button
               type="button"
               onClick={() => void handleRetrySdk()}
               disabled={retryingSdk}
-              className="paper-btn-mustard mt-4 inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold disabled:opacity-60"
+              className="paper-btn-mustard mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold disabled:opacity-60"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${retryingSdk ? 'animate-spin' : ''}`} />
-              <span>{retryingSdk ? 'Reconnecting Discord SDK...' : 'Retry Discord SDK Sync'}</span>
+              <span>
+                {retryingSdk ? 'Authorizing Discord Account...' : 'Authorize & Connect Discord'}
+              </span>
             </button>
           )}
 
-          {!discord.inDiscord && !currentUser.discordConnected && (
-            <button
-              type="button"
-              onClick={() => void onConnectDiscordPopup()}
-              className="paper-btn-secondary mt-4 w-full rounded-xl px-4 py-2 text-xs font-bold"
-            >
-              Link Discord Account (OAuth2)
-            </button>
+          {(!currentUser.discordConnected || !currentUser.dmAuthorized) && (
+            <div className="mt-2.5 flex flex-col gap-2">
+              {!currentUser.discordConnected && !discord.inDiscord && (
+                <button
+                  type="button"
+                  onClick={() => void onConnectDiscordPopup()}
+                  className="paper-btn-secondary w-full rounded-xl px-4 py-2 text-xs font-bold"
+                >
+                  Log In with Discord Account (OAuth2)
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const { url } = await api.getBotAuthorizeUrl();
+                    window.open(url, '_blank', 'noopener,noreferrer');
+                  } catch (err) {
+                    onNotify(
+                      err instanceof Error ? err.message : 'Unable to load Bot DM authorization URL.'
+                    );
+                  }
+                }}
+                className="paper-btn-secondary w-full rounded-xl px-4 py-2 text-xs font-bold"
+              >
+                Authorize Discord Account + Allow Bot DMs
+              </button>
+            </div>
           )}
         </div>
 
