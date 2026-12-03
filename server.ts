@@ -3586,6 +3586,32 @@ export async function createApp() {
     }
   });
 
+  const resolvePublicDriveTokenFallback = async (
+    driveFileId: string
+  ): Promise<{
+    ownerId: number;
+    resolved: NonNullable<Awaited<ReturnType<typeof resolveValidDriveAccessToken>>>;
+  } | null> => {
+    if (!isSupabaseUsersConfigured()) return null;
+    const rows = await sbListActivePublishedMovies();
+    const match = rows.find(
+      (r) =>
+        r.drive_file_id === driveFileId &&
+        r.visibility === 'public' &&
+        !r.revoked_at &&
+        r.publisher_uid
+    );
+    if (!match) return null;
+    if (!fallbackStore.usersByUid.get(match.publisher_uid)) {
+      await hydrateUserFromSupabase(match.publisher_uid);
+    }
+    const pubUser = fallbackStore.usersByUid.get(match.publisher_uid);
+    if (!pubUser) return null;
+    const tok = await resolveValidDriveAccessToken(pubUser.id, match.google_account_id ?? null);
+    if (!tok) return null;
+    return { ownerId: pubUser.id, resolved: tok };
+  };
+
   // Inspect real audio/video streams (container, codecs, and selectable language tracks) with caching
   app.get('/api/movies/:id/media-info', optionalAuth, async (req: AuthedRequest, res) => {
     try {
@@ -3641,12 +3667,14 @@ export async function createApp() {
           await hydrateUserFromSupabase(verified.ownerUid);
         }
         const owner = fallbackStore.usersByUid.get(verified.ownerUid);
-        if (owner) {
-          const resolved = await resolveValidDriveAccessToken(owner.id, null);
-          if (resolved) {
-            probeSource = { type: 'drive', driveFileId: verified.driveFileId, accessToken: resolved.accessToken };
-            cacheKey = `drive:${verified.driveFileId}`;
-          }
+        let resolved = owner ? await resolveValidDriveAccessToken(owner.id, null) : null;
+        if (!resolved) {
+          const pubFallback = await resolvePublicDriveTokenFallback(verified.driveFileId);
+          if (pubFallback) resolved = pubFallback.resolved;
+        }
+        if (resolved) {
+          probeSource = { type: 'drive', driveFileId: verified.driveFileId, accessToken: resolved.accessToken };
+          cacheKey = `drive:${verified.driveFileId}`;
         }
       } else if (memMovie) {
         const remote =
@@ -3791,32 +3819,6 @@ export async function createApp() {
         }
         const localPath = path.resolve(process.cwd(), 'public', 'media', 'cinema_reel.mp4');
         streamLocalMediaFile(req, res, localPath, { movieId: id, roomId: verified.roomId });
-      };
-
-      const resolvePublicDriveTokenFallback = async (
-        driveFileId: string
-      ): Promise<{
-        ownerId: number;
-        resolved: NonNullable<Awaited<ReturnType<typeof resolveValidDriveAccessToken>>>;
-      } | null> => {
-        if (!isSupabaseUsersConfigured()) return null;
-        const rows = await sbListActivePublishedMovies();
-        const match = rows.find(
-          (r) =>
-            r.drive_file_id === driveFileId &&
-            r.visibility === 'public' &&
-            !r.revoked_at &&
-            r.publisher_uid
-        );
-        if (!match) return null;
-        if (!fallbackStore.usersByUid.get(match.publisher_uid)) {
-          await hydrateUserFromSupabase(match.publisher_uid);
-        }
-        const pubUser = fallbackStore.usersByUid.get(match.publisher_uid);
-        if (!pubUser) return null;
-        const tok = await resolveValidDriveAccessToken(pubUser.id, match.google_account_id ?? null);
-        if (!tok) return null;
-        return { ownerId: pubUser.id, resolved: tok };
       };
 
       const streamDriveTarget = async (

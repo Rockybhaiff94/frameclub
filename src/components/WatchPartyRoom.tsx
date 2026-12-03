@@ -1223,6 +1223,24 @@ export function WatchPartyRoom({
       } catch {
         // Ignore seek nudge errors on unbuffered streams
       }
+    } else if ((room.movie.audioTracks?.length ?? 0) > 1) {
+      const idx = room.movie.audioTracks!.findIndex(
+        (t) => t.toLowerCase() === label.toLowerCase()
+      );
+      if (idx >= 0) {
+        const resumeAt = Math.max(
+          0,
+          Math.floor(
+            (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
+              (video?.currentTime ?? displayTime)
+          )
+        );
+        initialSyncedRef.current = false;
+        setSelectedAudioTrackIdx(idx);
+        setCompatStartSec(resumeAt);
+        setAudioCompatMode(true);
+        setBuffering(true);
+      }
     }
     setSelectedLanguage(label);
     setShowLanguageMenu(false);
