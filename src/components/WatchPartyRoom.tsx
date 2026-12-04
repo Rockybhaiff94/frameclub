@@ -1040,8 +1040,18 @@ export function WatchPartyRoom({
   const handleSeek = (newPos: number) => {
     const maxDur = videoDuration || playback.durationSec || 48;
     const clamped = Math.min(maxDur, Math.max(0, newPos));
+    const nowMs = Date.now();
+    localCommandGuardUntilRef.current = nowMs + 2500;
+    const nextState: PlaybackSnapshot = {
+      ...playbackRef.current,
+      positionSec: clamped,
+      lastSyncAtMs: nowMs,
+    };
+    playbackRef.current = nextState;
+    lastAppliedPlaybackTsRef.current = nowMs;
     setDisplayTime(clamped);
     bufferControllerRef.current?.onSeekStart();
+    opCoordinatorRef.current?.transition('SEEKING', 'user_seek', { targetSec: clamped });
     void ensureFreshStreamTicket(false);
 
     // Coalesce rapid consecutive seeks (e.g. 20:00 -> 35:00) so obsolete seeks are cancelled
@@ -1500,11 +1510,32 @@ export function WatchPartyRoom({
               : displayTime
           )
         );
+        const wasPlaying = Boolean(
+          video ? !video.paused || playbackRef.current.isPlaying : playbackRef.current.isPlaying
+        );
+        if (video && !video.paused) {
+          video.pause();
+        }
+        bufferControllerRef.current?.onSeekStart();
+        opCoordinatorRef.current?.start({
+          type: 'audio_switch',
+          targetPositionSec: resumeAt,
+          targetAudioTrackIdx: idx,
+          wasPlaying,
+          label,
+        });
+        void ensureFreshStreamTicket(false);
         initialSyncedRef.current = false;
+        compatStartSecRef.current = resumeAt;
+        lastCompatSeekAtRef.current = Date.now();
         setSelectedAudioTrackIdx(idx);
         setCompatStartSec(resumeAt);
         setAudioCompatMode(true);
         setBuffering(true);
+        setSelectedLanguage(label);
+        setShowLanguageMenu(false);
+        void api.setRoomLanguage(room.code, label).catch(() => {});
+        return;
       }
     }
     setSelectedLanguage(label);
