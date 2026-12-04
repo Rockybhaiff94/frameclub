@@ -82,9 +82,14 @@ export interface StreamTicketPayload {
  * Issues a short-lived HMAC-SHA256 signed streaming ticket so `<video src>`
  * can request byte-ranges without exposing OAuth tokens or user bearer secrets.
  */
+export function computeStreamTicketTtl(durationSec?: number | null): number {
+  const safeDuration = typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+  return Math.min(21_600, Math.max(14_400, Math.ceil(safeDuration * 1.5)));
+}
+
 export function createStreamTicket(
   payload: Omit<StreamTicketPayload, 'exp'>,
-  ttlSeconds = 300
+  ttlSeconds = 14_400
 ): string {
   const fullPayload: StreamTicketPayload = {
     ...payload,
@@ -111,6 +116,38 @@ export function revokeRoomStreamTickets(roomId: number, ttlSeconds = 600): void 
     if (until < nowSec) revokedRoomStreams.delete(id);
   }
   revokedRoomStreams.set(roomId, nowSec + ttlSeconds);
+}
+
+export function diagnoseStreamTicketFailure(
+  ticket: string,
+  expectedMovieId: number,
+  nowSec = Math.floor(Date.now() / 1000)
+): 'malformed' | 'bad_signature' | 'movie_mismatch' | 'expired' | 'room_revoked' | 'valid' {
+  const parts = ticket.split('.');
+  if (parts.length !== 2) return 'malformed';
+  const [encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(encoded)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return 'bad_signature';
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as StreamTicketPayload;
+    if (typeof parsed.movieId !== 'number' || typeof parsed.userId !== 'number') return 'malformed';
+    if (parsed.movieId !== expectedMovieId) return 'movie_mismatch';
+    if (typeof parsed.exp !== 'number' || parsed.exp < nowSec) return 'expired';
+    if (typeof parsed.roomId === 'number') {
+      const revokedUntil = revokedRoomStreams.get(parsed.roomId);
+      if (revokedUntil && revokedUntil >= nowSec) return 'room_revoked';
+    }
+    return 'valid';
+  } catch {
+    return 'malformed';
+  }
 }
 
 export function verifyStreamTicket(
