@@ -92,6 +92,7 @@ import {
   resolvePublicAppOrigin,
   resolveValidDriveAccessToken,
   revokeGoogleTokenBestEffort,
+  validateDriveSourceAccess,
 } from './src/server/googleDriveOAuth.ts';
 import {
   isSupabaseUsersConfigured,
@@ -2816,10 +2817,230 @@ export async function createApp() {
         res.status(403).json({ error: 'Only the movie owner can unpublish this movie.' });
         return;
       }
-      res.json({ ok: true, publicationStatus: 'unpublished', terminatedSessions: result.terminatedSessions });
+      res.json({ ok: true, publicationStatus: 'unpublished', terminatedSessions: result.terminatedSessions, deletedPublicationId: result.deletedPublicationId });
     } catch (error) {
       console.error('POST /api/movies/:id/unpublish failed:', error);
       res.status(502).json({ error: 'Unable to unpublish movie.' });
+    }
+  });
+
+  // Genuine backend source validation for Retry Stream / preflight checks
+  app.post('/api/movies/:id/validate-source', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const movieId = Number.parseInt(String(req.params.id), 10);
+      if (!Number.isFinite(movieId)) {
+        res.status(400).json({ error: 'Invalid movie ID.' });
+        return;
+      }
+      const memMovie = fallbackStore.movies.get(movieId);
+      if (!memMovie || memMovie.revokedAt || memMovie.publicationStatus === 'unpublished') {
+        res.status(404).json({ ok: false, code: 'MOVIE_UNAVAILABLE', error: 'This movie publication is no longer available.' });
+        return;
+      }
+      if (memMovie.sourceType !== 'drive') {
+        res.json({ ok: true, status: 'connected' });
+        return;
+      }
+      const dFile = memMovie.driveFileRecordId ? fallbackStore.driveFiles.get(memMovie.driveFileRecordId) : null;
+      if (!dFile) {
+        res.status(403).json({
+          ok: false,
+          code: 'DRIVE_DISCONNECTED',
+          status: 'disconnected',
+          error: 'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.',
+        });
+        return;
+      }
+      const check = await validateDriveSourceAccess(dFile.ownerUserId, dFile.googleAccountId, dFile.driveFileId);
+      if (!check.ok) {
+        res.status(403).json({
+          ok: false,
+          code: 'DRIVE_DISCONNECTED',
+          status: check.status,
+          error: check.error,
+        });
+        return;
+      }
+      res.json({ ok: true, status: 'connected' });
+    } catch (error) {
+      console.error('POST /api/movies/:id/validate-source failed:', error);
+      res.status(500).json({ ok: false, error: 'Unable to validate media source.' });
+    }
+  });
+
+  // Owner's preserved private movies (remains intact across unpublish and Drive disconnect)
+  app.get('/api/drive/private-movies', requireVerifiedAuth, async (req: AuthedRequest, res) => {
+    try {
+      const list = fallbackStore.getPrivateMoviesForOwner(req.authUser!.id);
+      res.json({ privateMovies: list });
+    } catch (error) {
+      console.error('GET /api/drive/private-movies failed:', error);
+      res.status(500).json({ error: 'Unable to load private movies.' });
+    }
+  });
+
+  // Republish from a preserved private movie record -> creates a brand-new publicationId & movieId
+  app.post('/api/private-movies/:privateMovieId/republish', requireVerifiedAuth, async (req: AuthedRequest, res) => {
+    try {
+      const privateMovieId = Number.parseInt(String(req.params.privateMovieId), 10);
+      const priv = fallbackStore.privateMovies.get(privateMovieId);
+      if (!priv || priv.ownerUserId !== req.authUser!.id) {
+        res.status(404).json({ error: 'Private movie record not found.' });
+        return;
+      }
+      const check = await validateDriveSourceAccess(req.authUser!.id, null, priv.driveFileId);
+      if (!check.ok) {
+        res.status(403).json({
+          code: 'DRIVE_DISCONNECTED',
+          error: check.error,
+        });
+        return;
+      }
+      const visibility =
+        req.body?.visibility === 'private' || req.body?.visibility === 'unlisted'
+          ? req.body.visibility
+          : 'public';
+      const published = fallbackStore.publishDriveMovie({
+        slug: `${priv.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}-${crypto.randomBytes(3).toString('hex')}`,
+        title: typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim() : priv.title,
+        description:
+          typeof req.body?.description === 'string' && req.body.description.trim()
+            ? req.body.description.trim()
+            : priv.description,
+        genre: priv.genre,
+        releaseYear: priv.releaseYear,
+        durationSec: priv.durationSec,
+        posterUrl: priv.posterUrl,
+        backdropUrl: priv.backdropUrl,
+        sourceType: 'drive',
+        driveFileRecordId: priv.driveFileRecordId,
+        publisherUserId: req.authUser!.id,
+        publisherName: req.authUser!.displayName,
+        visibility,
+        sharingConsentConfirmed: true,
+        mediaFormat: priv.mediaFormat,
+        qualityLabel: priv.qualityLabel,
+        audioTracks: priv.audioTracks,
+        subtitleTracks: priv.subtitleTracks,
+      });
+      if (isSupabaseUsersConfigured()) {
+        await sbPublishMovieIdempotent({
+          correlationId: crypto.randomUUID(),
+          movieId: published.id,
+          slug: published.slug,
+          ownerUserId: req.authUser!.id,
+          publisherUid: req.authUser!.uid,
+          publisherName: req.authUser!.displayName,
+          driveFileId: priv.driveFileId,
+          googleAccountId: check.accountId,
+          mimeType: check.meta.mimeType || 'video/mp4',
+          sizeBytes: check.meta.size ?? '0',
+          title: published.title,
+          description: published.description,
+          genre: published.genre,
+          releaseYear: published.releaseYear,
+          durationSec: published.durationSec,
+          posterUrl: published.posterUrl,
+          visibility: published.visibility,
+          unlistedToken: published.unlistedToken,
+          mediaFormat: published.mediaFormat,
+          qualityLabel: published.qualityLabel,
+          audioTracks: published.audioTracks,
+        });
+      }
+      wsHub.broadcastLobbyRefresh();
+      res.status(201).json({ movie: fallbackStore.formatMovieItem(published, req.authUser!.id) });
+    } catch (error) {
+      console.error('POST /api/private-movies/:privateMovieId/republish failed:', error);
+      res.status(500).json({ error: 'Unable to republish movie.' });
+    }
+  });
+
+  // Request-to-play from a private movie source (uses privateMovieId + ownerUserId; never exposes Drive file IDs/tokens)
+  app.post('/api/private-movies/:privateMovieId/request-play', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const privateMovieId = Number.parseInt(String(req.params.privateMovieId), 10);
+      const requester = fallbackStore.getUserById(req.authUser!.id);
+      if (!requester) {
+        res.status(401).json({ error: 'User session not found.' });
+        return;
+      }
+      const created = fallbackStore.createPlaybackRequest(privateMovieId, requester);
+      if (!created) {
+        res.status(404).json({ error: 'Private movie not found or requests are disabled.' });
+        return;
+      }
+      res.status(201).json({
+        request: {
+          id: created.id,
+          privateMovieId: created.privateMovieId,
+          movieTitle: created.movieTitle,
+          ownerUserId: created.ownerUserId,
+          requesterUserId: created.requesterUserId,
+          requesterName: created.requesterName,
+          status: created.status,
+          roomCode: created.roomCode,
+          createdAt: created.createdAt.toISOString(),
+        },
+      });
+    } catch (error) {
+      console.error('POST /api/private-movies/:privateMovieId/request-play failed:', error);
+      res.status(500).json({ error: 'Unable to submit playback request.' });
+    }
+  });
+
+  app.get('/api/playback-requests', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.id;
+    const list = Array.from(fallbackStore.playbackRequests.values())
+      .filter((r) => r.ownerUserId === uid || r.requesterUserId === uid)
+      .map((r) => ({
+        id: r.id,
+        privateMovieId: r.privateMovieId,
+        movieTitle: r.movieTitle,
+        ownerUserId: r.ownerUserId,
+        requesterUserId: r.requesterUserId,
+        requesterName: r.requesterName,
+        status: r.status,
+        roomCode: r.roomCode,
+        createdAt: r.createdAt.toISOString(),
+      }));
+    res.json({ requests: list });
+  });
+
+  app.post('/api/playback-requests/:id/decide', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const requestId = Number.parseInt(String(req.params.id), 10);
+      const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
+      const existing = fallbackStore.playbackRequests.get(requestId);
+      if (!existing || existing.ownerUserId !== req.authUser!.id) {
+        res.status(404).json({ error: 'Playback request not found.' });
+        return;
+      }
+      if (decision === 'approved') {
+        const priv = fallbackStore.privateMovies.get(existing.privateMovieId);
+        if (!priv) {
+          res.status(404).json({ error: 'Original private movie record not found.' });
+          return;
+        }
+        const check = await validateDriveSourceAccess(req.authUser!.id, null, priv.driveFileId);
+        if (!check.ok) {
+          res.status(403).json({
+            code: 'DRIVE_DISCONNECTED',
+            error: check.error,
+          });
+          return;
+        }
+      }
+      const updated = fallbackStore.decidePlaybackRequest(
+        requestId,
+        req.authUser!.id,
+        decision,
+        typeof req.body?.roomCode === 'string' ? req.body.roomCode : null
+      );
+      res.json({ request: updated });
+    } catch (error) {
+      console.error('POST /api/playback-requests/:id/decide failed:', error);
+      res.status(500).json({ error: 'Unable to update playback request.' });
     }
   });
 

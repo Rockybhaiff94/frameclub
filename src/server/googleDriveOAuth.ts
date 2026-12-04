@@ -17,7 +17,7 @@ import {
   isUsingFallbackStore,
   markDbFallbackActive,
 } from './fallbackStore.ts';
-import type { RawDriveFile } from './driveProxy.ts';
+import { fetchGoogleDriveFileMeta, type RawDriveFile } from './driveProxy.ts';
 import { hydrateUserFromSupabase } from './auth.ts';
 import {
   isSupabaseUsersConfigured,
@@ -472,6 +472,90 @@ export async function resolveValidDriveAccessToken(
 
   if (!currentToken) return null;
   return { accessToken: currentToken, accountId: picked.id, email: picked.email };
+}
+
+export async function validateDriveSourceAccess(
+  userId: number,
+  preferredAccountId: number | null | undefined,
+  driveFileId: string
+): Promise<
+  | {
+      ok: true;
+      status: 'connected';
+      accessToken: string;
+      accountId: number | null;
+      email: string | null;
+      meta: RawDriveFile;
+    }
+  | {
+      ok: false;
+      status: 'disconnected' | 'error';
+      error: string;
+    }
+> {
+  const resolved = await resolveValidDriveAccessToken(userId, preferredAccountId, false);
+  if (!resolved) {
+    return {
+      ok: false,
+      status: 'disconnected',
+      error:
+        'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.',
+    };
+  }
+  try {
+    const meta = await fetchGoogleDriveFileMeta(resolved.accessToken, driveFileId);
+    if (meta.capabilities?.canDownload === false) {
+      return {
+        ok: false,
+        status: 'error',
+        error: 'Google Drive file permissions prevent downloading or streaming this file.',
+      };
+    }
+    return {
+      ok: true,
+      status: 'connected',
+      accessToken: resolved.accessToken,
+      accountId: resolved.accountId,
+      email: resolved.email,
+      meta,
+    };
+  } catch {
+    // Attempt a single forced token refresh in case the access token was revoked server-side
+    const refreshed = await resolveValidDriveAccessToken(userId, resolved.accountId, true);
+    if (!refreshed) {
+      return {
+        ok: false,
+        status: 'disconnected',
+        error:
+          'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.',
+      };
+    }
+    try {
+      const meta = await fetchGoogleDriveFileMeta(refreshed.accessToken, driveFileId);
+      if (meta.capabilities?.canDownload === false) {
+        return {
+          ok: false,
+          status: 'error',
+          error: 'Google Drive file permissions prevent downloading or streaming this file.',
+        };
+      }
+      return {
+        ok: true,
+        status: 'connected',
+        accessToken: refreshed.accessToken,
+        accountId: refreshed.accountId,
+        email: refreshed.email,
+        meta,
+      };
+    } catch {
+      return {
+        ok: false,
+        status: 'disconnected',
+        error:
+          'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.',
+      };
+    }
+  }
 }
 
 export function publishDriveFileInStore(input: {

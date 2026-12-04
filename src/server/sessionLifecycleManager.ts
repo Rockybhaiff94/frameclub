@@ -304,8 +304,9 @@ export async function endSessionsForMovie(
 }
 
 /**
- * Unpublishes a movie: preserves movie metadata for later re-publishing while
- * immediately removing it from public listings and terminating active sessions.
+ * Unpublishes a movie: DELETES the public publication record while PRESERVING
+ * the original private movie record (`privateMovies` / `driveFiles`), ends active
+ * sessions, clears caches/tickets, and notifies connected clients. Idempotent.
  */
 export async function unpublishMovieLifecycle(
   movieId: number,
@@ -313,37 +314,42 @@ export async function unpublishMovieLifecycle(
   ownerUid: string,
   wsHub: WatchPartyWsHub,
   nowMs = Date.now()
-): Promise<{ ok: boolean; terminatedSessions: number }> {
+): Promise<{ ok: boolean; terminatedSessions: number; deletedPublicationId: string | null }> {
   const m = fallbackStore.movies.get(movieId);
   if (m && m.publisherUserId !== ownerUserId) {
-    return { ok: false, terminatedSessions: 0 };
+    return { ok: false, terminatedSessions: 0, deletedPublicationId: null };
   }
 
+  const deletedPublicationId = m?.publicationId ?? null;
+
   if (isSupabaseUsersConfigured()) {
-    const sbOk = await sbRevokePublishedMovie(movieId, ownerUid);
+    const sbOk = await sbDeletePublishedMovie(movieId, ownerUid);
     if (!sbOk) {
-      throw new Error('Failed to unpublish movie in Supabase.');
+      throw new Error('Failed to delete publication record in Supabase.');
     }
   }
 
+  // Delete public publication record while preserving privateMovies & driveFiles
   if (m) {
-    m.revokedAt = new Date(nowMs);
-    m.publicationStatus = 'unpublished';
+    fallbackStore.retiredPublicationIds.add(movieId);
+    fallbackStore.movies.delete(movieId);
   }
 
   if (!isUsingFallbackStore()) {
     try {
       const [existing] = await db.select().from(movies).where(eq(movies.id, movieId)).limit(1);
-      if (!existing || existing.publisherUserId !== ownerUserId) {
-        return { ok: false, terminatedSessions: 0 };
+      if (existing) {
+        if (existing.publisherUserId !== ownerUserId) {
+          return { ok: false, terminatedSessions: 0, deletedPublicationId: null };
+        }
+        await db.delete(movies).where(eq(movies.id, movieId));
+        await db.insert(auditLogs).values({
+          actorUserId: ownerUserId,
+          action: 'movie.publication_deleted',
+          resourceType: 'movie',
+          resourceId: String(movieId),
+        });
       }
-      await db.update(movies).set({ revokedAt: new Date(nowMs) }).where(eq(movies.id, movieId));
-      await db.insert(auditLogs).values({
-        actorUserId: ownerUserId,
-        action: 'movie.unpublished',
-        resourceType: 'movie',
-        resourceId: String(movieId),
-      });
     } catch (err) {
       if (isDbConnectionError(err)) markDbFallbackActive();
       else throw err;
@@ -359,8 +365,10 @@ export async function unpublishMovieLifecycle(
   );
   await wsHub.notifyMovieRevoked(movieId);
   wsHub.broadcastLobbyRefresh();
-  console.info(`Movie unpublished: movieId=${movieId} terminatedSessions=${terminatedSessions}`);
-  return { ok: true, terminatedSessions };
+  console.info(
+    `Movie unpublished (publication deleted, private record preserved): movieId=${movieId} publicationId=${deletedPublicationId ?? 'none'} terminatedSessions=${terminatedSessions}`
+  );
+  return { ok: true, terminatedSessions, deletedPublicationId };
 }
 
 /**

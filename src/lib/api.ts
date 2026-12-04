@@ -219,8 +219,17 @@ export const api = {
   },
 
   unpublishMovie(movieId: number) {
-    return apiFetch<{ ok: boolean; publicationStatus: string; terminatedSessions: number }>(
-      `/api/movies/${movieId}/unpublish`,
+    return apiFetch<{
+      ok: boolean;
+      publicationStatus: string;
+      terminatedSessions: number;
+      deletedPublicationId?: string | null;
+    }>(`/api/movies/${movieId}/unpublish`, { method: 'POST' });
+  },
+
+  validateMovieSource(movieId: number) {
+    return apiFetch<{ ok: boolean; status: string; code?: string; error?: string }>(
+      `/api/movies/${movieId}/validate-source`,
       { method: 'POST' }
     );
   },

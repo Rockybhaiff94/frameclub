@@ -96,6 +96,8 @@ export const movies = pgTable(
   'movies',
   {
     id: serial('id').primaryKey(),
+    publicationId: text('publication_id'),
+    privateMovieId: integer('private_movie_id'),
     slug: text('slug').notNull().unique(),
     title: text('title').notNull(),
     description: text('description').notNull(),
@@ -129,10 +131,38 @@ export const movies = pgTable(
   (table) => [
     index('movies_visibility_created_idx').on(table.visibility, table.createdAt),
     index('movies_publisher_idx').on(table.publisherUserId),
+    index('movies_publication_id_idx').on(table.publicationId),
+    index('movies_private_movie_id_idx').on(table.privateMovieId),
   ]
 );
 
-// 6. Movie Likes
+// 6. Private Movie Playback Requests (independent of public publication records)
+export const playbackRequests = pgTable(
+  'playback_requests',
+  {
+    id: serial('id').primaryKey(),
+    privateMovieId: integer('private_movie_id')
+      .references(() => driveFiles.id, { onDelete: 'cascade' })
+      .notNull(),
+    ownerUserId: integer('owner_user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    requesterUserId: integer('requester_user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    requesterName: text('requester_name').notNull(),
+    status: text('status').notNull().default('pending'), // 'pending' | 'approved' | 'rejected'
+    roomCode: text('room_code'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('playback_requests_owner_status_idx').on(table.ownerUserId, table.status),
+    index('playback_requests_private_movie_idx').on(table.privateMovieId),
+  ]
+);
+
+// 7. Movie Likes
 export const movieLikes = pgTable(
   'movie_likes',
   {

@@ -193,7 +193,8 @@ test('Ghost rooms lifecycle: unpublish, permanent delete, drive disconnect/recon
     assert.equal(unpub.ok, true);
     assert.equal(unpub.terminatedSessions, 1);
     assert.equal(fallbackStore.rooms.get('WP-LIFE2')?.status, 'ended');
-    assert.equal(fallbackStore.movies.get(movie.id)?.publicationStatus, 'unpublished');
+    assert.equal(fallbackStore.movies.has(movie.id), false);
+    assert.equal(fallbackStore.privateMovies.has(df.id), true);
     assert.equal(
       fallbackStore.getMovieCatalogForUser(viewer.id, hub).some((m) => m.id === movie.id),
       false

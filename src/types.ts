@@ -65,7 +65,32 @@ export interface MovieItem {
   watchedAt: string | null;
   activeRoomCode: string | null;
   activeRoomViewers: number;
+  privateMovieId?: number | null;
+  publicationId?: string | null;
   mediaSourceStatus?: 'connected' | 'disconnected' | 'checking' | 'error';
+}
+
+export type PlayerLifecycleState =
+  | 'metadata_loaded'
+  | 'source_validated'
+  | 'loading'
+  | 'buffering'
+  | 'playing'
+  | 'paused'
+  | 'ended'
+  | 'disconnected'
+  | 'failed';
+
+export interface PlaybackRequestItem {
+  id: number;
+  privateMovieId: number;
+  movieTitle: string;
+  ownerUserId: number;
+  requesterUserId: number;
+  requesterName: string;
+  status: 'pending' | 'approved' | 'rejected';
+  roomCode: string | null;
+  createdAt: string;
 }
 
 export interface MovieCommentItem {
