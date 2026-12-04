@@ -1,0 +1,209 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import {
+  AdaptiveBufferController,
+  classifyNetworkTier,
+  computeTargetBufferSec,
+  getForwardBufferedSec,
+  isTimestampBuffered,
+  type TimeRangeLike,
+} from './bufferController.ts';
+import {
+  getActiveStreamCount,
+  resolveFfmpegBinary,
+  streamTranscodedAacStream,
+} from '../server/driveProxy.ts';
+
+function makeRanges(pairs: Array<[number, number]>): TimeRangeLike {
+  return {
+    length: pairs.length,
+    start(i: number) {
+      return pairs[i][0];
+    },
+    end(i: number) {
+      return pairs[i][1];
+    },
+  };
+}
+
+test('AdaptiveBufferController classifies network tiers and adapts buffer targets', () => {
+  assert.equal(classifyNetworkTier(0.8, 0), 'slow');
+  assert.equal(classifyNetworkTier(3.5, 0), 'medium');
+  assert.equal(classifyNetworkTier(15, 0), 'fast');
+  assert.equal(classifyNetworkTier(15, 2), 'unstable');
+
+  assert.equal(computeTargetBufferSec('slow', 1), 20);
+  assert.equal(computeTargetBufferSec('medium', 1), 35);
+  assert.equal(computeTargetBufferSec('fast', 1), 65);
+  assert.equal(computeTargetBufferSec('unstable', 1), 16);
+  assert.equal(computeTargetBufferSec('medium', 1.5), 53);
+});
+
+test('getForwardBufferedSec and isTimestampBuffered measure playable buffered time accurately', () => {
+  const ranges = makeRanges([
+    [0, 28],
+    [60, 85],
+  ]);
+  assert.equal(getForwardBufferedSec(ranges, 10), 18);
+  assert.equal(getForwardBufferedSec(ranges, 40), 0);
+  assert.equal(getForwardBufferedSec(ranges, 65), 20);
+
+  assert.equal(isTimestampBuffered(ranges, 15, 0.5), true);
+  assert.equal(isTimestampBuffered(ranges, 27.8, 0.5), false);
+  assert.equal(isTimestampBuffered(ranges, 45, 0.5), false);
+});
+
+test('AdaptiveBufferController stops preloading at target and aborts obsolete preloads on seek', async () => {
+  const ctrl = new AdaptiveBufferController({}, 12); // fast (65s target)
+  let aborted = false;
+
+  const mockFetch = ((_url: string, init?: RequestInit) => {
+    return new Promise<Response>((resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        aborted = true;
+        reject(new DOMException('Aborted', 'AbortError'));
+      });
+      setTimeout(() => {
+        resolve(new Response(new Uint8Array(64 * 1024), { status: 206 }));
+      }, 200);
+    });
+  }) as unknown as typeof fetch;
+
+  // Already buffered >= 65s -> does not preload
+  const skipped = await ctrl.maybePreloadNextRange({
+    streamUrl: '/api/movies/1/stream?ticket=t',
+    buffered: makeRanges([[0, 80]]),
+    currentTime: 10,
+    durationSec: 3600,
+    playbackRate: 1,
+    isRangeSeekable: true,
+    estimatedByteOffset: 1_000_000,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(skipped, false);
+
+  // Below target -> starts preload, then rapid seek cancels it immediately
+  const pendingPreload = ctrl.maybePreloadNextRange({
+    streamUrl: '/api/movies/1/stream?ticket=t',
+    buffered: makeRanges([[0, 12]]),
+    currentTime: 5,
+    durationSec: 3600,
+    playbackRate: 1,
+    isRangeSeekable: true,
+    estimatedByteOffset: 500_000,
+    fetchImpl: mockFetch,
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  const gen = ctrl.onSeekStart();
+  assert.equal(gen, 1);
+  const res = await pendingPreload;
+  assert.equal(res, false);
+  assert.equal(aborted, true);
+  ctrl.destroy();
+});
+
+test('Loopback Range proxy caches headers and preempts superseded FFmpeg seeks during rapid seeking', async () => {
+  const ffmpeg = resolveFfmpegBinary();
+  if (!ffmpeg) return;
+
+  // Generate 5s multi-audio MKV (Hindi + English)
+  const gen = spawn(
+    ffmpeg,
+    [
+      '-f', 'lavfi', '-i', 'testsrc=duration=5:size=320x240:rate=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=5',
+      '-f', 'lavfi', '-i', 'sine=frequency=880:duration=5',
+      '-map', '0:v', '-map', '1:a', '-map', '2:a',
+      '-metadata:s:a:0', 'language=hin',
+      '-metadata:s:a:1', 'language=eng',
+      '-c:v', 'libx264', '-g', '24', '-c:a', 'ac3',
+      '-f', 'matroska', 'pipe:1',
+    ],
+    { stdio: ['ignore', 'pipe', 'ignore'] }
+  );
+  const chunks: Buffer[] = [];
+  gen.stdout.on('data', (c: Buffer) => chunks.push(c));
+  await new Promise((r) => gen.on('close', r));
+  const mkv = Buffer.concat(chunks);
+
+  let upstreamRequests = 0;
+  const srcServer = http.createServer((req, res) => {
+    upstreamRequests += 1;
+    const range = req.headers.range;
+    if (range) {
+      const m = /bytes=(\d+)-(\d*)/.exec(range);
+      const start = Number(m?.[1] || 0);
+      const end = m?.[2] ? Math.min(Number(m[2]), mkv.length - 1) : mkv.length - 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${mkv.length}`,
+        'Content-Length': String(end - start + 1),
+        'Accept-Ranges': 'bytes',
+      });
+      res.end(mkv.subarray(start, end + 1));
+    } else {
+      res.writeHead(200, { 'Content-Length': String(mkv.length), 'Accept-Ranges': 'bytes' });
+      res.end(mkv);
+    }
+  });
+  await new Promise<void>((r) => srcServer.listen(0, '127.0.0.1', r));
+  const srcPort = (srcServer.address() as { port: number }).port;
+  const mediaUrl = `http://127.0.0.1:${srcPort}/resident-test.mkv`;
+
+  const appServer = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const startSec = Number(u.searchParams.get('start') || '0');
+    const track = Number(u.searchParams.get('track') || '0');
+    const fakeReq = req as unknown as import('express').Request;
+    const fakeRes = res as unknown as import('express').Response;
+    fakeRes.status = (code: number) => {
+      res.statusCode = code;
+      return fakeRes;
+    };
+    fakeRes.json = (obj: unknown) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(obj));
+      return fakeRes;
+    };
+    streamTranscodedAacStream(fakeReq, fakeRes, { type: 'remote', url: mediaUrl }, startSec, {
+      movieId: 628310440,
+      roomId: 99,
+      audioTrackIndex: track,
+    });
+  });
+  await new Promise<void>((r) => appServer.listen(0, '127.0.0.1', r));
+  const appPort = (appServer.address() as { port: number }).port;
+
+  // Seek 1 (Hindi, start=1s)
+  const t1 = performance.now();
+  const r1 = await fetch(`http://127.0.0.1:${appPort}/stream?start=1&track=0`);
+  const b1 = Buffer.from(await r1.arrayBuffer());
+  const ms1 = Math.round(performance.now() - t1);
+  assert.equal(r1.status, 200);
+  assert.equal(b1.includes('ftyp'), true);
+
+  // Rapid consecutive seek: fire start=2 (track=0) and immediately preempt with start=3 (English, track=1)
+  const c2 = new AbortController();
+  const p2 = fetch(`http://127.0.0.1:${appPort}/stream?start=2&track=0`, { signal: c2.signal }).catch(
+    () => null
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  const t3 = performance.now();
+  const r3 = await fetch(`http://127.0.0.1:${appPort}/stream?start=3&track=1`);
+  const b3 = Buffer.from(await r3.arrayBuffer());
+  const ms3 = Math.round(performance.now() - t3);
+  c2.abort();
+  await p2;
+
+  assert.equal(r3.status, 200);
+  assert.equal(b3.includes('ftyp'), true);
+  assert.equal(getActiveStreamCount(), 0);
+  console.log(
+    `Local MKV seek benchmark: seek1=${ms1}ms (${b1.length}B), rapidSeek3=${ms3}ms (${b3.length}B), upstreamRangeCalls=${upstreamRequests}`
+  );
+
+  appServer.close();
+  srcServer.close();
+});

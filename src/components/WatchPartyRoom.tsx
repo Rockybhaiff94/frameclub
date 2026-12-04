@@ -58,6 +58,10 @@ import {
   saveUserAudioPrefs,
 } from '../lib/audioPrefs';
 import {
+  AdaptiveBufferController,
+  isTimestampBuffered,
+} from '../lib/bufferController';
+import {
   openDiscordInviteDialog,
   resolveProxiedPath,
   type DiscordActivityContext,
@@ -138,6 +142,17 @@ export function WatchPartyRoom({
   const audioCompatModeRef = useRef<boolean>(audioCompatMode);
   const compatStartSecRef = useRef<number>(0);
   const compatTriedRef = useRef<boolean>(audioCompatMode);
+  const bufferControllerRef = useRef<AdaptiveBufferController | null>(null);
+  if (!bufferControllerRef.current) {
+    const navConn =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { connection?: { downlink?: number } }).connection
+        : undefined;
+    bufferControllerRef.current = new AdaptiveBufferController({}, navConn?.downlink);
+  }
+  const rapidSeekTimerRef = useRef<number | null>(null);
+  const lastCompatSeekAtRef = useRef<number>(0);
+  const lastAppliedPlaybackTsRef = useRef<number>(0);
   const [buffering, setBuffering] = useState<boolean>(true);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [hasDecodedFrame, setHasDecodedFrame] = useState<boolean>(false);
@@ -306,8 +321,18 @@ export function WatchPartyRoom({
         if (forceSeek || !initialSyncedRef.current) {
           if (audioCompatModeRef.current) {
             const localTarget = Math.max(0, targetSec - offset);
-            if (targetSec < offset - 1 || localTarget > (Number.isFinite(video.duration) ? video.duration : 0) + 5) {
-              setCompatStartSec(Math.floor(targetSec));
+            const alreadyBuffered = isTimestampBuffered(video.buffered, localTarget, 0.35);
+            const withinPlayableRange =
+              alreadyBuffered ||
+              (targetSec >= offset - 0.5 &&
+                Number.isFinite(video.duration) &&
+                localTarget <= video.duration + 1.5);
+            if (!withinPlayableRange) {
+              if (forceSeek || nowMs - lastCompatSeekAtRef.current > 2000) {
+                lastCompatSeekAtRef.current = nowMs;
+                bufferControllerRef.current?.onSeekStart();
+                setCompatStartSec(Math.floor(targetSec));
+              }
             } else if (Math.abs(video.currentTime - localTarget) > 0.35) {
               video.currentTime = localTarget;
             }
@@ -318,6 +343,7 @@ export function WatchPartyRoom({
                 ? Math.min(video.duration - 0.1, Math.max(0, targetSec))
                 : Math.max(0, targetSec);
             if (Math.abs(video.currentTime - clamped) > 0.35) {
+              bufferControllerRef.current?.onSeekStart();
               video.currentTime = clamped;
             }
             setDisplayTime(clamped);
@@ -335,8 +361,13 @@ export function WatchPartyRoom({
           if (decision.action === 'hard_seek') {
             if (audioCompatModeRef.current) {
               const localTarget = Math.max(0, decision.targetSec - offset);
-              if (decision.targetSec < offset - 1) {
-                setCompatStartSec(Math.floor(decision.targetSec));
+              const alreadyBuffered = isTimestampBuffered(video.buffered, localTarget, 0.35);
+              if (!alreadyBuffered && decision.targetSec < offset - 1) {
+                if (nowMs - lastCompatSeekAtRef.current > 2000) {
+                  lastCompatSeekAtRef.current = nowMs;
+                  bufferControllerRef.current?.onSeekStart();
+                  setCompatStartSec(Math.floor(decision.targetSec));
+                }
               } else {
                 video.currentTime = localTarget;
               }
@@ -346,6 +377,7 @@ export function WatchPartyRoom({
                 Number.isFinite(video.duration) && video.duration > 0
                   ? Math.min(video.duration - 0.1, Math.max(0, decision.targetSec))
                   : Math.max(0, decision.targetSec);
+              bufferControllerRef.current?.onSeekStart();
               video.currentTime = clamped;
               setDisplayTime(clamped);
             }
@@ -503,9 +535,13 @@ export function WatchPartyRoom({
               if (typeof pb.serverNowMs === 'number') {
                 clockOffsetRef.current = pb.serverNowMs - Date.now();
               }
+              const isExplicitSeek = type === 'room:sync' || (type === 'playback:update' && data.action === 'seek');
+              if (!isExplicitSeek && pb.lastSyncAtMs < lastAppliedPlaybackTsRef.current) {
+                return;
+              }
+              lastAppliedPlaybackTsRef.current = Math.max(lastAppliedPlaybackTsRef.current, pb.lastSyncAtMs);
               setPlayback(pb);
-              const force = type === 'room:sync' || (type === 'playback:update' && data.action === 'seek');
-              syncVideoElement(pb, force);
+              syncVideoElement(pb, isExplicitSeek);
             }
             if (type === 'room:sync' && typeof data.hostUserId === 'number') {
               setRoom((prev) => ({ ...prev, hostUserId: data.hostUserId as number }));
@@ -622,6 +658,11 @@ export function WatchPartyRoom({
       closedByCleanup = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (httpPollTimer) clearInterval(httpPollTimer);
+      if (rapidSeekTimerRef.current !== null) {
+        window.clearTimeout(rapidSeekTimerRef.current);
+        rapidSeekTimerRef.current = null;
+      }
+      bufferControllerRef.current?.destroy();
       wsRef.current?.close();
     };
   }, [currentUser.id, initialRoom.code, onNotify, onRoomClosed, syncVideoElement]);
@@ -853,7 +894,10 @@ export function WatchPartyRoom({
           .catch(() => {});
       }
     }
-    const currentPos = video?.currentTime ?? displayTime;
+    const currentPos =
+      video && video.readyState >= 1
+        ? (audioCompatModeRef.current ? compatStartSecRef.current : 0) + video.currentTime
+        : displayTime;
     if (playback.isPlaying) {
       sendPlaybackCommand('pause', { positionSec: currentPos });
     } else {
@@ -865,7 +909,17 @@ export function WatchPartyRoom({
     const maxDur = videoDuration || playback.durationSec || 48;
     const clamped = Math.min(maxDur, Math.max(0, newPos));
     setDisplayTime(clamped);
-    sendPlaybackCommand('seek', { positionSec: clamped });
+    bufferControllerRef.current?.onSeekStart();
+
+    // Coalesce rapid consecutive seeks (e.g. 20:00 -> 35:00) so obsolete seeks are cancelled
+    if (rapidSeekTimerRef.current !== null) {
+      window.clearTimeout(rapidSeekTimerRef.current);
+      rapidSeekTimerRef.current = null;
+    }
+    rapidSeekTimerRef.current = window.setTimeout(() => {
+      rapidSeekTimerRef.current = null;
+      sendPlaybackCommand('seek', { positionSec: clamped });
+    }, 120);
   };
 
   const handleSkip = (deltaSec: number) => {
@@ -1492,7 +1546,38 @@ export function WatchPartyRoom({
             e.currentTarget.currentTime
         );
       }}
-      onWaiting={() => setBuffering(true)}
+      onWaiting={() => {
+        setBuffering(true);
+        bufferControllerRef.current?.recordStall();
+      }}
+      onProgress={(e) => {
+        const v = e.currentTarget;
+        if (
+          !audioCompatModeRef.current &&
+          effectiveStreamUrl &&
+          Number.isFinite(v.duration) &&
+          v.duration > 0
+        ) {
+          let bufferedEnd = v.currentTime;
+          for (let i = 0; i < v.buffered.length; i++) {
+            if (v.currentTime >= v.buffered.start(i) - 0.25 && v.currentTime <= v.buffered.end(i)) {
+              bufferedEnd = v.buffered.end(i);
+              break;
+            }
+          }
+          const estTotalBytes = Math.max(10_000_000, v.duration * 450_000);
+          const estOffset = Math.floor((bufferedEnd / v.duration) * estTotalBytes);
+          void bufferControllerRef.current?.maybePreloadNextRange({
+            streamUrl: effectiveStreamUrl,
+            buffered: v.buffered,
+            currentTime: v.currentTime,
+            durationSec: v.duration,
+            playbackRate: v.playbackRate || 1,
+            isRangeSeekable: true,
+            estimatedByteOffset: estOffset,
+          });
+        }
+      }}
       onError={() => {
         setBuffering(false);
         setHasDecodedFrame(false);
@@ -1719,7 +1804,38 @@ export function WatchPartyRoom({
               onCanPlay={() => setBuffering(false)}
               onLoadedData={() => setBuffering(false)}
               onPlaying={() => setBuffering(false)}
-              onWaiting={() => setBuffering(true)}
+              onWaiting={() => {
+        setBuffering(true);
+        bufferControllerRef.current?.recordStall();
+      }}
+      onProgress={(e) => {
+        const v = e.currentTarget;
+        if (
+          !audioCompatModeRef.current &&
+          effectiveStreamUrl &&
+          Number.isFinite(v.duration) &&
+          v.duration > 0
+        ) {
+          let bufferedEnd = v.currentTime;
+          for (let i = 0; i < v.buffered.length; i++) {
+            if (v.currentTime >= v.buffered.start(i) - 0.25 && v.currentTime <= v.buffered.end(i)) {
+              bufferedEnd = v.buffered.end(i);
+              break;
+            }
+          }
+          const estTotalBytes = Math.max(10_000_000, v.duration * 450_000);
+          const estOffset = Math.floor((bufferedEnd / v.duration) * estTotalBytes);
+          void bufferControllerRef.current?.maybePreloadNextRange({
+            streamUrl: effectiveStreamUrl,
+            buffered: v.buffered,
+            currentTime: v.currentTime,
+            durationSec: v.duration,
+            playbackRate: v.playbackRate || 1,
+            isRangeSeekable: true,
+            estimatedByteOffset: estOffset,
+          });
+        }
+      }}
               className="h-full w-full object-contain"
             />
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#1C1917]/95 via-[#1C1917]/45 to-transparent p-3">

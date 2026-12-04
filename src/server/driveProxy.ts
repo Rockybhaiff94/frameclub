@@ -150,10 +150,113 @@ interface ActiveStreamHandle {
   id: string;
   movieId: number;
   roomId?: number;
+  streamKey?: string;
   abort: () => void;
 }
 
 const activeStreams = new Map<string, ActiveStreamHandle>();
+
+interface CachedRangeEntry {
+  cacheKey: string;
+  start: number;
+  end: number;
+  totalSize: number | null;
+  contentType: string;
+  data: Buffer;
+  cachedAt: number;
+}
+
+const RANGE_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_RANGE_CACHE_ENTRY_BYTES = 512 * 1024;
+const MAX_TOTAL_RANGE_CACHE_BYTES = 12 * 1024 * 1024;
+const rangeCache = new Map<string, CachedRangeEntry>();
+let rangeCacheTotalBytes = 0;
+
+function getRangeCacheSourceKey(source: Exclude<TranscodeSource, { type: 'local' }>): string {
+  return source.type === 'drive' ? `drive:${source.driveFileId}` : `remote:${source.url}`;
+}
+
+function parseByteRange(rangeHeader: string | undefined): { start: number; end: number | null } | null {
+  if (!rangeHeader) return null;
+  const m = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = m[2] ? Number(m[2]) : null;
+  if (!Number.isFinite(start) || start < 0) return null;
+  if (end !== null && (!Number.isFinite(end) || end < start)) return null;
+  return { start, end };
+}
+
+function findCachedRangeSlice(
+  sourceKey: string,
+  reqStart: number,
+  reqEnd: number | null
+): { status: 206; headers: Record<string, string>; body: Buffer } | null {
+  const now = Date.now();
+  for (const [k, entry] of rangeCache.entries()) {
+    if (now - entry.cachedAt > RANGE_CACHE_TTL_MS) {
+      rangeCache.delete(k);
+      rangeCacheTotalBytes = Math.max(0, rangeCacheTotalBytes - entry.data.length);
+      continue;
+    }
+    if (entry.cacheKey !== sourceKey) continue;
+    const effectiveEnd = reqEnd ?? Math.min(entry.end, reqStart + MAX_RANGE_CACHE_ENTRY_BYTES - 1);
+    if (reqStart >= entry.start && effectiveEnd <= entry.end && effectiveEnd >= reqStart) {
+      const slice = entry.data.subarray(reqStart - entry.start, effectiveEnd - entry.start + 1);
+      const totalStr = entry.totalSize !== null ? String(entry.totalSize) : '*';
+      // Refresh LRU order
+      rangeCache.delete(k);
+      rangeCache.set(k, entry);
+      return {
+        status: 206,
+        headers: {
+          'content-type': entry.contentType,
+          'content-length': String(slice.length),
+          'content-range': `bytes ${reqStart}-${effectiveEnd}/${totalStr}`,
+          'accept-ranges': 'bytes',
+        },
+        body: slice,
+      };
+    }
+  }
+  return null;
+}
+
+function putCachedRangeEntry(
+  sourceKey: string,
+  start: number,
+  end: number,
+  totalSize: number | null,
+  contentType: string,
+  data: Buffer
+): void {
+  if (data.length === 0 || data.length > MAX_RANGE_CACHE_ENTRY_BYTES) return;
+  const key = `${sourceKey}:${start}-${end}`;
+  const existing = rangeCache.get(key);
+  if (existing) {
+    rangeCacheTotalBytes = Math.max(0, rangeCacheTotalBytes - existing.data.length);
+    rangeCache.delete(key);
+  }
+  while (rangeCacheTotalBytes + data.length > MAX_TOTAL_RANGE_CACHE_BYTES && rangeCache.size > 0) {
+    const oldestKey = rangeCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = rangeCache.get(oldestKey);
+    rangeCache.delete(oldestKey);
+    if (oldest) {
+      rangeCacheTotalBytes = Math.max(0, rangeCacheTotalBytes - oldest.data.length);
+    }
+  }
+  rangeCache.set(key, {
+    cacheKey: sourceKey,
+    start,
+    end,
+    totalSize,
+    contentType,
+    data,
+    cachedAt: Date.now(),
+  });
+  rangeCacheTotalBytes += data.length;
+}
 
 export function getActiveStreamCount(): number {
   return activeStreams.size;
@@ -1003,6 +1106,18 @@ async function startLoopbackRangeProxy(
     proxyReq.on('close', () => reqController.abort());
 
     try {
+      const sourceKey = getRangeCacheSourceKey(source);
+      const parsedReqRange =
+        proxyReq.method !== 'HEAD' ? parseByteRange(proxyReq.headers.range) : null;
+      if (parsedReqRange) {
+        const cached = findCachedRangeSlice(sourceKey, parsedReqRange.start, parsedReqRange.end);
+        if (cached) {
+          proxyRes.writeHead(cached.status, cached.headers);
+          proxyRes.end(cached.body);
+          return;
+        }
+      }
+
       const doFetch = async () => {
         const headers: Record<string, string> = {};
         if (source.type === 'drive') {
@@ -1041,7 +1156,40 @@ async function startLoopbackRangeProxy(
         return;
       }
 
+      // Cache small Range responses (<= 512 KB, e.g. MKV EBML headers & Cues seek tables)
+      const crMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(respHeaders['content-range'] || '');
+      const crStart = crMatch ? Number(crMatch[1]) : null;
+      const crEnd = crMatch ? Number(crMatch[2]) : null;
+      const crTotal = crMatch && crMatch[3] !== '*' ? Number(crMatch[3]) : null;
+      const shouldCache =
+        upstream.status === 206 &&
+        crStart !== null &&
+        crEnd !== null &&
+        crEnd - crStart + 1 <= MAX_RANGE_CACHE_ENTRY_BYTES;
+      const cacheChunks: Buffer[] | null = shouldCache ? [] : null;
+      let cacheBytes = 0;
+
       const nodeReadable = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>);
+      if (cacheChunks) {
+        nodeReadable.on('data', (chunk: Buffer) => {
+          if (cacheBytes + chunk.length <= MAX_RANGE_CACHE_ENTRY_BYTES) {
+            cacheChunks.push(Buffer.from(chunk));
+            cacheBytes += chunk.length;
+          }
+        });
+        nodeReadable.on('end', () => {
+          if (crStart !== null && crEnd !== null && cacheBytes === crEnd - crStart + 1) {
+            putCachedRangeEntry(
+              sourceKey,
+              crStart,
+              crEnd,
+              crTotal,
+              respHeaders['content-type'] || 'application/octet-stream',
+              Buffer.concat(cacheChunks, cacheBytes)
+            );
+          }
+        });
+      }
       nodeReadable.on('error', () => {
         if (!proxyRes.writableEnded) proxyRes.destroy();
       });
@@ -1126,7 +1274,18 @@ export function streamTranscodedAacStream(
 
   const audioTrackIdx = Math.max(0, Math.floor(context?.audioTrackIndex ?? 0));
   const streamId = `ff-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const streamKey = context ? `compat:${context.movieId}:${context.roomId ?? 'anon'}` : undefined;
   const seekSeconds = Number.isFinite(startSec) && startSec > 0.5 ? Math.floor(startSec) : 0;
+
+  // Preempt any superseded transcoded stream for the same room & movie (rapid seeking)
+  if (streamKey) {
+    for (const handle of Array.from(activeStreams.values())) {
+      if (handle.streamKey === streamKey) {
+        handle.abort();
+        activeStreams.delete(handle.id);
+      }
+    }
+  }
 
   let clientClosed = false;
   let activeCleanup: (() => void) | null = null;
@@ -1167,6 +1326,7 @@ export function streamTranscodedAacStream(
         id: streamId,
         movieId: context.movieId,
         roomId: context.roomId,
+        streamKey,
         abort: () => {
           clientClosed = true;
           cleanup();
@@ -1189,7 +1349,17 @@ export function streamTranscodedAacStream(
         return;
       }
 
-      const args: string[] = ['-hide_banner', '-loglevel', 'warning'];
+      const args: string[] = [
+        '-hide_banner',
+        '-loglevel',
+        'warning',
+        '-probesize',
+        '1000000',
+        '-analyzeduration',
+        '1000000',
+        '-fflags',
+        '+genpts+discardcorrupt',
+      ];
       if (seekSeconds > 0) {
         args.push('-ss', String(seekSeconds));
       }
@@ -1205,8 +1375,12 @@ export function streamTranscodedAacStream(
         ...(context?.copyAudioIfCompatible
           ? ['-c:a', 'copy']
           : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']),
+        '-avoid_negative_ts',
+        'make_zero',
         '-movflags',
         'frag_keyframe+empty_moov+default_base_moof',
+        '-flush_packets',
+        '1',
         '-f',
         'mp4',
         'pipe:1'
