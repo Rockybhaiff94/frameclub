@@ -53,6 +53,7 @@ export const googleAccounts = pgTable(
     label: text('label').notNull().default('Primary Drive'),
     scope: text('scope').notNull().default('https://www.googleapis.com/auth/drive.readonly'),
     encryptedAccessToken: text('encrypted_access_token'),
+    encryptedRefreshToken: text('encrypted_refresh_token'),
     tokenExpiresAt: timestamp('token_expires_at'),
     driveConnected: boolean('drive_connected').notNull().default(true),
     status: text('status').notNull().default('connected'), // 'connected' | 'expired' | 'disconnected'

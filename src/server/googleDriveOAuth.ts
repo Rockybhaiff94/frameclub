@@ -252,139 +252,226 @@ export async function resolveValidDriveAccessToken(
   preferredAccountId?: number | null,
   forceRefresh = false
 ): Promise<{ accessToken: string; accountId: number | null; email: string | null } | null> {
-  const hydrateAndPick = async () => {
-    let user = fallbackStore.getUserById(userId);
+  interface CandidateAccount {
+    id: number;
+    email: string;
+    googleSub: string;
+    label: string;
+    scope: string;
+    driveConnected: boolean;
+    encryptedAccessToken: string | null;
+    encryptedRefreshToken: string | null;
+    tokenExpiresAt: Date | null;
+    fromPostgres: boolean;
+  }
+
+  let user = fallbackStore.getUserById(userId);
+  let picked: CandidateAccount | null = null;
+
+  // 1. Check PostgreSQL when DB mode is active
+  if (!isUsingFallbackStore()) {
+    try {
+      const accounts = await db
+        .select()
+        .from(googleAccounts)
+        .where(eq(googleAccounts.userId, userId));
+      const dbRow =
+        (preferredAccountId ? accounts.find((a) => a.id === preferredAccountId) : null) ??
+        accounts.find((a) => a.driveConnected && a.encryptedAccessToken) ??
+        null;
+      if (dbRow?.driveConnected && dbRow.encryptedAccessToken) {
+        let fallbackRefresh: string | null = null;
+        if (!dbRow.encryptedRefreshToken) {
+          if ((fallbackStore.googleAccounts.get(userId)?.length ?? 0) === 0 && user?.uid && isSupabaseUsersConfigured()) {
+            await hydrateUserFromSupabase(user.uid);
+          }
+          const memMatch = (fallbackStore.googleAccounts.get(userId) ?? []).find(
+            (a) => a.email.toLowerCase() === dbRow.email.toLowerCase()
+          );
+          fallbackRefresh = memMatch?.encryptedRefreshToken ?? null;
+        }
+        picked = {
+          id: dbRow.id,
+          email: dbRow.email,
+          googleSub: dbRow.googleSub,
+          label: dbRow.label || 'Primary Drive',
+          scope: dbRow.scope || GOOGLE_DRIVE_SCOPES[3],
+          driveConnected: dbRow.driveConnected,
+          encryptedAccessToken: dbRow.encryptedAccessToken,
+          encryptedRefreshToken: dbRow.encryptedRefreshToken ?? fallbackRefresh,
+          tokenExpiresAt: dbRow.tokenExpiresAt ?? null,
+          fromPostgres: true,
+        };
+      }
+    } catch (err) {
+      if (isDbConnectionError(err)) {
+        markDbFallbackActive();
+      }
+    }
+  }
+
+  // 2. Fallback / Supabase hydration if no connected PG account was found
+  if (!picked) {
     let list = fallbackStore.googleAccounts.get(userId) ?? [];
     if (list.length === 0 && user?.uid && isSupabaseUsersConfigured()) {
       await hydrateUserFromSupabase(user.uid);
       user = fallbackStore.getUserById(userId);
       list = fallbackStore.googleAccounts.get(userId) ?? [];
     }
-
-    const picked =
+    const memRow =
       (preferredAccountId ? list.find((a) => a.id === preferredAccountId) : null) ??
       list.find((a) => a.driveConnected && a.encryptedAccessToken) ??
       null;
-    if (!picked?.driveConnected || !picked.encryptedAccessToken) return null;
-
-    const currentToken = decryptSecret(picked.encryptedAccessToken);
-    const isNearExpiry =
-      forceRefresh ||
-      !picked.tokenExpiresAt ||
-      picked.tokenExpiresAt.getTime() < Date.now() + 120_000;
-
-    if (isNearExpiry && picked.encryptedRefreshToken) {
-      const refreshKey = `${userId}:${picked.email.toLowerCase()}`;
-      const existingFlight = inFlightDriveRefreshes.get(refreshKey);
-      if (existingFlight) {
-        return existingFlight;
-      }
-
-      const refreshJob = (async () => {
-        try {
-          const refreshPlain = decryptSecret(picked.encryptedRefreshToken!);
-          if (!refreshPlain) return null;
-
-          const refreshed = await refreshGoogleAccessToken(refreshPlain);
-          if (refreshed.ok && user) {
-            const encNew = encryptSecret(refreshed.accessToken);
-            // Never overwrite a valid existing refresh token with null/empty if Google omits rotation
-            const nextEncryptedRefresh = refreshed.refreshToken
-              ? encryptSecret(refreshed.refreshToken)
-              : picked.encryptedRefreshToken;
-            fallbackStore.upsertGoogleAccount(
-              userId,
-              picked.email,
-              picked.googleSub,
-              encNew,
-              picked.label,
-              {
-                encryptedRefreshToken: nextEncryptedRefresh,
-                expiresInSec: refreshed.expiresInSec,
-                scope: picked.scope,
-              }
-            );
-            if (isSupabaseUsersConfigured()) {
-              await sbUpsertGoogleAccount({
-                uid: user.uid,
-                username: user.username,
-                displayName: user.displayName,
-                email: user.email,
-                avatarUrl: user.avatarUrl,
-                driveEmail: picked.email,
-                googleSub: picked.googleSub,
-                label: picked.label,
-                scope: picked.scope,
-                encryptedAccessToken: encNew,
-                encryptedRefreshToken: nextEncryptedRefresh,
-                expiresInSec: refreshed.expiresInSec,
-              });
-            }
-            return { accessToken: refreshed.accessToken, accountId: picked.id, email: picked.email };
-          }
-
-          if (!refreshed.ok && refreshed.invalidGrant) {
-            fallbackStore.markGoogleAccountExpired(userId, picked.id);
-            if (user && isSupabaseUsersConfigured()) {
-              await sbMarkGoogleAccountExpired(user.uid, picked.email);
-            }
-            return null;
-          }
-          return currentToken && !forceRefresh
-            ? { accessToken: currentToken, accountId: picked.id, email: picked.email }
-            : null;
-        } finally {
-          inFlightDriveRefreshes.delete(refreshKey);
-        }
-      })();
-
-      inFlightDriveRefreshes.set(refreshKey, refreshJob);
-      return refreshJob;
+    if (memRow?.driveConnected && memRow.encryptedAccessToken) {
+      picked = {
+        id: memRow.id,
+        email: memRow.email,
+        googleSub: memRow.googleSub,
+        label: memRow.label,
+        scope: memRow.scope,
+        driveConnected: memRow.driveConnected,
+        encryptedAccessToken: memRow.encryptedAccessToken,
+        encryptedRefreshToken: memRow.encryptedRefreshToken ?? null,
+        tokenExpiresAt: memRow.tokenExpiresAt,
+        fromPostgres: false,
+      };
     }
+  }
 
-    if (forceRefresh && !picked.encryptedRefreshToken) {
-      // Short-lived token expired without an offline refresh token -> mark expired so UI shows Reauthorize button
-      fallbackStore.markGoogleAccountExpired(userId, picked.id);
-      if (user && isSupabaseUsersConfigured()) {
-        await sbMarkGoogleAccountExpired(user.uid, picked.email);
+  if (!picked?.driveConnected || !picked.encryptedAccessToken) return null;
+
+  const currentToken = decryptSecret(picked.encryptedAccessToken);
+  const isNearExpiry =
+    forceRefresh ||
+    !currentToken ||
+    !picked.tokenExpiresAt ||
+    picked.tokenExpiresAt.getTime() < Date.now() + 120_000;
+
+  const markExpiredEverywhere = async () => {
+    if (picked!.fromPostgres && !isUsingFallbackStore()) {
+      try {
+        await db
+          .update(googleAccounts)
+          .set({
+            driveConnected: false,
+            status: 'expired',
+            encryptedAccessToken: null,
+            encryptedRefreshToken: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(googleAccounts.id, picked!.id));
+      } catch (err) {
+        if (isDbConnectionError(err)) markDbFallbackActive();
       }
-      return null;
     }
-
-    if (!currentToken) return null;
-    return { accessToken: currentToken, accountId: picked.id, email: picked.email };
+    fallbackStore.markGoogleAccountExpired(userId, picked!.id);
+    if (user && isSupabaseUsersConfigured()) {
+      await sbMarkGoogleAccountExpired(user.uid, picked!.email);
+    }
   };
 
-  if (isUsingFallbackStore()) {
-    return hydrateAndPick();
+  if (isNearExpiry && picked.encryptedRefreshToken) {
+    const refreshKey = `${userId}:${picked.email.toLowerCase()}`;
+    const existingFlight = inFlightDriveRefreshes.get(refreshKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const refreshJob = (async () => {
+      try {
+        const refreshPlain = decryptSecret(picked!.encryptedRefreshToken!);
+        if (!refreshPlain) {
+          await markExpiredEverywhere();
+          return null;
+        }
+
+        const refreshed = await refreshGoogleAccessToken(refreshPlain);
+        if (refreshed.ok) {
+          const encNew = encryptSecret(refreshed.accessToken);
+          // Never overwrite a valid existing refresh token with null/empty if Google omits rotation
+          const nextEncryptedRefresh = refreshed.refreshToken
+            ? encryptSecret(refreshed.refreshToken)
+            : picked!.encryptedRefreshToken;
+          const nextExpiresAt = new Date(Date.now() + refreshed.expiresInSec * 1000);
+
+          if (picked!.fromPostgres && !isUsingFallbackStore()) {
+            try {
+              await db
+                .update(googleAccounts)
+                .set({
+                  encryptedAccessToken: encNew,
+                  encryptedRefreshToken: nextEncryptedRefresh,
+                  tokenExpiresAt: nextExpiresAt,
+                  driveConnected: true,
+                  status: 'connected',
+                  updatedAt: new Date(),
+                })
+                .where(eq(googleAccounts.id, picked!.id));
+            } catch (err) {
+              if (isDbConnectionError(err)) markDbFallbackActive();
+            }
+          }
+
+          fallbackStore.upsertGoogleAccount(
+            userId,
+            picked!.email,
+            picked!.googleSub,
+            encNew,
+            picked!.label,
+            {
+              encryptedRefreshToken: nextEncryptedRefresh,
+              expiresInSec: refreshed.expiresInSec,
+              scope: picked!.scope,
+            }
+          );
+
+          if (user && isSupabaseUsersConfigured()) {
+            await sbUpsertGoogleAccount({
+              uid: user.uid,
+              username: user.username,
+              displayName: user.displayName,
+              email: user.email,
+              avatarUrl: user.avatarUrl,
+              driveEmail: picked!.email,
+              googleSub: picked!.googleSub,
+              label: picked!.label,
+              scope: picked!.scope,
+              encryptedAccessToken: encNew,
+              encryptedRefreshToken: nextEncryptedRefresh,
+              expiresInSec: refreshed.expiresInSec,
+            });
+          }
+          return { accessToken: refreshed.accessToken, accountId: picked!.id, email: picked!.email };
+        }
+
+        if (!refreshed.ok && refreshed.invalidGrant) {
+          console.warn(
+            `Google Drive refresh token revoked/invalid for userId=${userId} accountId=${picked!.id} status=${refreshed.status}`
+          );
+          await markExpiredEverywhere();
+          return null;
+        }
+
+        return currentToken && !forceRefresh
+          ? { accessToken: currentToken, accountId: picked!.id, email: picked!.email }
+          : null;
+      } finally {
+        inFlightDriveRefreshes.delete(refreshKey);
+      }
+    })();
+
+    inFlightDriveRefreshes.set(refreshKey, refreshJob);
+    return refreshJob;
   }
 
-  if (forceRefresh) {
-    return hydrateAndPick();
+  if (forceRefresh && !picked.encryptedRefreshToken) {
+    // Short-lived token expired without an offline refresh token -> mark expired so UI shows Reauthorize button
+    await markExpiredEverywhere();
+    return null;
   }
 
-  try {
-    const accounts = await db
-      .select()
-      .from(googleAccounts)
-      .where(eq(googleAccounts.userId, userId));
-    const picked =
-      (preferredAccountId ? accounts.find((a) => a.id === preferredAccountId) : null) ??
-      accounts.find((a) => a.driveConnected && a.encryptedAccessToken) ??
-      null;
-    if (!picked?.driveConnected || !picked.encryptedAccessToken) {
-      return hydrateAndPick();
-    }
-    const token = decryptSecret(picked.encryptedAccessToken);
-    if (!token) return null;
-    return { accessToken: token, accountId: picked.id, email: picked.email };
-  } catch (err) {
-    if (isDbConnectionError(err)) {
-      markDbFallbackActive();
-      return hydrateAndPick();
-    }
-    return hydrateAndPick();
-  }
+  if (!currentToken) return null;
+  return { accessToken: currentToken, accountId: picked.id, email: picked.email };
 }
 
 export function publishDriveFileInStore(input: {

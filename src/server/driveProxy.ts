@@ -245,9 +245,41 @@ export async function proxyGoogleDriveStream(
   clearTimeout(timeout);
 
   if (!upstream.ok && upstream.status !== 206) {
-    if (upstream.status === 401 || upstream.status === 403) {
+    const errText = await upstream.text().catch(() => '');
+    let errReason = '';
+    try {
+      const parsed = JSON.parse(errText) as { error?: { errors?: { reason?: string }[] } };
+      errReason = parsed?.error?.errors?.[0]?.reason || '';
+    } catch {
+      // Non-JSON error body
+    }
+    console.warn(
+      `Drive stream upstream error: movieId=${context?.movieId ?? 'unknown'} driveFileId=${driveFileId} status=${upstream.status} reason=${errReason || 'unknown'}`
+    );
+
+    if (upstream.status === 401) {
+      res.status(401).json({
+        error: 'Publisher Google Drive authorization expired. The publisher must reconnect Google Drive.',
+      });
+      return;
+    }
+    if (upstream.status === 403) {
+      const isQuota = /quota|rateLimit/i.test(errReason);
+      const isDownloadRestricted = /cannotDownload|insufficientFilePermissions|forbidden/i.test(errReason);
+      if (isQuota) {
+        res.status(429).json({
+          error: 'Google Drive download quota or rate limit exceeded for this file. Please try again later.',
+        });
+        return;
+      }
+      if (isDownloadRestricted) {
+        res.status(403).json({
+          error: 'Google Drive file permissions or download restrictions prevent streaming this file.',
+        });
+        return;
+      }
       res.status(403).json({
-        error: 'Google Drive stream authorization expired or quota restricted. The movie owner must reauthorize Google Drive.',
+        error: 'Access to this Google Drive file was denied. Check file sharing permissions or download restrictions.',
       });
       return;
     }
@@ -265,6 +297,10 @@ export async function proxyGoogleDriveStream(
     }
     if (upstream.status === 416) {
       res.status(416).end();
+      return;
+    }
+    if (upstream.status >= 500) {
+      res.status(502).json({ error: 'Google Drive upstream service is temporarily unavailable. Please retry.' });
       return;
     }
     res.status(502).json({ error: 'Upstream Google Drive stream unavailable.' });
