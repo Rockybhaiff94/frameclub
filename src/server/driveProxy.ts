@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -944,6 +945,113 @@ export async function probeMediaStreams(
  * into browser-compatible stereo AAC inside fragmented MP4 (`video/mp4`) for Website & Discord Activity.
  * Preserves selectable multi-language audio tracks via `audioTrackIndex`.
  */
+async function startLoopbackRangeProxy(
+  source: Exclude<TranscodeSource, { type: 'local' }>,
+  parentSignal: AbortSignal
+): Promise<{ url: string; close: () => void }> {
+  const tokenPath = `/src-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const sockets = new Set<import('node:net').Socket>();
+
+  const server = http.createServer(async (proxyReq, proxyRes) => {
+    if (proxyReq.url !== tokenPath) {
+      proxyRes.writeHead(404);
+      proxyRes.end();
+      return;
+    }
+
+    const reqController = new AbortController();
+    const onParentAbort = () => reqController.abort();
+    if (parentSignal.aborted) {
+      reqController.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    proxyReq.on('close', () => reqController.abort());
+
+    try {
+      const headers: Record<string, string> = {};
+      if (source.type === 'drive') {
+        headers.Authorization = `Bearer ${source.accessToken}`;
+      }
+      if (typeof proxyReq.headers.range === 'string' && proxyReq.headers.range) {
+        headers.Range = proxyReq.headers.range;
+      }
+
+      const upstream = await fetch(buildSourceUrl(source), {
+        method: proxyReq.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers,
+        signal: reqController.signal,
+      });
+
+      const respHeaders: Record<string, string> = {};
+      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+        const val = upstream.headers.get(h);
+        if (val) respHeaders[h] = val;
+      }
+      if (!respHeaders['accept-ranges']) {
+        respHeaders['accept-ranges'] = 'bytes';
+      }
+
+      proxyRes.writeHead(upstream.status, respHeaders);
+      if (proxyReq.method === 'HEAD' || !upstream.body) {
+        proxyRes.end();
+        return;
+      }
+
+      const nodeReadable = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>);
+      nodeReadable.on('error', () => {
+        if (!proxyRes.writableEnded) proxyRes.destroy();
+      });
+      proxyRes.on('close', () => {
+        nodeReadable.destroy();
+      });
+      nodeReadable.pipe(proxyRes);
+    } catch {
+      if (!proxyRes.headersSent) {
+        proxyRes.writeHead(502);
+      }
+      if (!proxyRes.writableEnded) {
+        proxyRes.end();
+      }
+    } finally {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  });
+
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}${tokenPath}`,
+    close: () => {
+      for (const s of sockets) {
+        try {
+          s.destroy();
+        } catch {
+          // Ignore
+        }
+      }
+      try {
+        server.close();
+      } catch {
+        // Ignore
+      }
+    },
+  };
+}
+
 export function streamTranscodedAacStream(
   req: Request,
   res: Response,
@@ -988,69 +1096,26 @@ export function streamTranscodedAacStream(
     activeCleanup?.();
   });
 
-  const startAttempt = (usePipe: boolean, canFallbackToPipe: boolean) => {
-    if (clientClosed || res.writableEnded) return;
-
-    const args: string[] = ['-hide_banner', '-loglevel', 'warning'];
-    if (usePipe) {
-      args.push('-i', 'pipe:0');
-      if (seekSeconds > 0) {
-        args.push('-ss', String(seekSeconds));
-      }
-    } else {
-      if (source.type === 'drive') {
-        args.push('-headers', `Authorization: Bearer ${source.accessToken}\r\n`);
-      }
-      if (seekSeconds > 0) {
-        args.push('-ss', String(seekSeconds));
-      }
-      const inputTarget =
-        source.type === 'drive'
-          ? buildSourceUrl(source)
-          : source.type === 'remote'
-            ? source.url
-            : source.filePath;
-      args.push('-i', inputTarget);
-    }
-
-    args.push(
-      '-map',
-      '0:v:0',
-      '-map',
-      `0:a:${audioTrackIdx}?`,
-      '-c:v',
-      'copy',
-      ...(context?.copyAudioIfCompatible
-        ? ['-c:a', 'copy']
-        : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']),
-      '-movflags',
-      'frag_keyframe+empty_moov+default_base_moof',
-      '-f',
-      'mp4',
-      'pipe:1'
-    );
-
-    const fetchController = usePipe ? new AbortController() : null;
-    const proc = spawn(ffmpegBin, args, {
-      stdio: usePipe ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
-    });
-
-    let errSnippet = '';
-    let emittedBytes = false;
+  void (async () => {
+    const proxyController = new AbortController();
+    let localProxy: { url: string; close: () => void } | null = null;
     let cleanedUp = false;
+    let proc: ReturnType<typeof spawn> | null = null;
 
     const cleanup = () => {
       if (cleanedUp) return;
       cleanedUp = true;
       activeStreams.delete(streamId);
-      fetchController?.abort();
-      if (!proc.killed) {
+      proxyController.abort();
+      if (proc && !proc.killed) {
         try {
           proc.kill('SIGKILL');
         } catch {
           // Ignore already-exited process
         }
       }
+      localProxy?.close();
+      localProxy = null;
     };
     activeCleanup = cleanup;
 
@@ -1067,130 +1132,127 @@ export function streamTranscodedAacStream(
       });
     }
 
-    if (usePipe && source.type !== 'local' && proc.stdin) {
-      proc.stdin.on('error', () => {
-        // Ignore EPIPE when ffmpeg terminates
-      });
-      void (async () => {
-        try {
-          const headers: Record<string, string> = {};
-          if (source.type === 'drive') {
-            headers.Authorization = `Bearer ${source.accessToken}`;
-          }
-          const upstream = await fetch(buildSourceUrl(source), {
-            method: 'GET',
-            headers,
-            signal: fetchController!.signal,
-          });
-          if (!upstream.ok || !upstream.body) {
-            console.warn(
-              `FFmpeg pipe upstream HTTP ${upstream.status} (movie=${context?.movieId ?? '?'} track=${audioTrackIdx})`
-            );
-            proc.stdin?.end();
-            return;
-          }
-          const reader = upstream.body.getReader();
-          while (!cleanedUp && !clientClosed) {
-            const { done, value } = await reader.read();
-            if (done || !value) break;
-            if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writableEnded) break;
-            const ok = proc.stdin.write(Buffer.from(value));
-            if (!ok) {
-              await new Promise<void>((resolve) => {
-                const doneDrain = () => resolve();
-                proc.stdin?.once('drain', doneDrain);
-                proc.stdin?.once('close', doneDrain);
-                proc.stdin?.once('error', doneDrain);
-              });
+    try {
+      let inputTarget: string;
+      if (source.type === 'local') {
+        inputTarget = source.filePath;
+      } else {
+        localProxy = await startLoopbackRangeProxy(source, proxyController.signal);
+        inputTarget = localProxy.url;
+      }
+
+      if (clientClosed || res.writableEnded) {
+        cleanup();
+        return;
+      }
+
+      const args: string[] = ['-hide_banner', '-loglevel', 'warning'];
+      if (seekSeconds > 0) {
+        args.push('-ss', String(seekSeconds));
+      }
+      args.push(
+        '-i',
+        inputTarget,
+        '-map',
+        '0:v:0',
+        '-map',
+        `0:a:${audioTrackIdx}?`,
+        '-c:v',
+        'copy',
+        ...(context?.copyAudioIfCompatible
+          ? ['-c:a', 'copy']
+          : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']),
+        '-movflags',
+        'frag_keyframe+empty_moov+default_base_moof',
+        '-f',
+        'mp4',
+        'pipe:1'
+      );
+
+      proc = spawn(ffmpegBin, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        ...(source.type !== 'local'
+          ? {
+              env: {
+                ...process.env,
+                http_proxy: '',
+                HTTP_PROXY: '',
+                https_proxy: '',
+                HTTPS_PROXY: '',
+                no_proxy: '127.0.0.1,localhost',
+                NO_PROXY: '127.0.0.1,localhost',
+              },
             }
-          }
-          void reader.cancel().catch(() => {});
-          if (proc.stdin && !proc.stdin.destroyed && !proc.stdin.writableEnded) {
-            proc.stdin.end();
-          }
-        } catch (err) {
-          if (!cleanedUp && !clientClosed && (err as Error)?.name !== 'AbortError') {
-            console.warn(
-              `FFmpeg pipe upstream error (movie=${context?.movieId ?? '?'} track=${audioTrackIdx}):`,
-              (err as Error)?.message || err
-            );
-          }
-          if (proc.stdin && !proc.stdin.destroyed && !proc.stdin.writableEnded) {
-            proc.stdin.end();
+          : {}),
+      });
+
+      let errSnippet = '';
+      let emittedBytes = false;
+
+      proc.stderr?.on('data', (chunk) => {
+        if (errSnippet.length < 400) {
+          errSnippet += chunk.toString();
+        }
+      });
+
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        if (clientClosed || res.writableEnded) return;
+        if (!emittedBytes) {
+          emittedBytes = true;
+          if (!res.headersSent) {
+            res.status(200);
+            res.setHeader('Content-Type', 'video/mp4');
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
           }
         }
-      })();
-    }
+        if (!res.write(chunk)) {
+          proc?.stdout?.pause();
+          res.once('drain', () => {
+            if (!cleanedUp && !clientClosed) proc?.stdout?.resume();
+          });
+        }
+      });
 
-    proc.stderr?.on('data', (chunk) => {
-      if (errSnippet.length < 400) {
-        errSnippet += chunk.toString();
-      }
-    });
+      proc.on('close', (code) => {
+        cleanup();
+        if (!emittedBytes && errSnippet.trim()) {
+          console.error(
+            `FFmpeg transcode failed before output (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} code=${code}): ${redactAuthHeader(errSnippet.trim()).slice(0, 280)}`
+          );
+        } else if (code && code !== 0 && errSnippet.trim()) {
+          console.error(
+            `FFmpeg transcode warning/error (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} code=${code}): ${redactAuthHeader(errSnippet.trim()).slice(0, 280)}`
+          );
+        }
 
-    proc.stdout?.on('data', (chunk: Buffer) => {
-      if (clientClosed || res.writableEnded) return;
-      if (!emittedBytes) {
-        emittedBytes = true;
         if (!res.headersSent) {
-          res.status(200);
-          res.setHeader('Content-Type', 'video/mp4');
-          res.setHeader('Cache-Control', 'private, no-store');
-          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+          res.status(502).json({ error: 'Audio compatibility transcode failed to start.' });
+        } else if (!res.writableEnded) {
+          res.end();
         }
-      }
-      if (!res.write(chunk)) {
-        proc.stdout?.pause();
-        res.once('drain', () => {
-          if (!cleanedUp && !clientClosed) proc.stdout?.resume();
-        });
-      }
-    });
+      });
 
-    proc.on('close', (code) => {
+      proc.on('error', () => {
+        cleanup();
+        if (!res.headersSent) {
+          res.status(502).end();
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
+    } catch (err) {
       cleanup();
-      if (!emittedBytes && errSnippet.trim()) {
-        console.error(
-          `FFmpeg transcode failed before output (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} pipe=${usePipe} code=${code}): ${redactAuthHeader(errSnippet.trim()).slice(0, 280)}`
-        );
-      } else if (code && code !== 0 && errSnippet.trim()) {
-        console.error(
-          `FFmpeg transcode warning/error (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} code=${code}): ${redactAuthHeader(errSnippet.trim()).slice(0, 280)}`
-        );
-      }
-
-      if (!emittedBytes && canFallbackToPipe && !clientClosed && !res.headersSent) {
-        startAttempt(true, false);
-        return;
-      }
-
+      console.error(
+        `FFmpeg transcode setup error (movie=${context?.movieId ?? '?'} track=${audioTrackIdx}):`,
+        (err as Error)?.message || err
+      );
       if (!res.headersSent) {
-        res.status(502).json({ error: 'Audio compatibility transcode failed to start.' });
+        res.status(502).json({ error: 'Audio compatibility transcode failed to initialize.' });
       } else if (!res.writableEnded) {
         res.end();
       }
-    });
-
-    proc.on('error', () => {
-      cleanup();
-      if (!emittedBytes && canFallbackToPipe && !clientClosed && !res.headersSent) {
-        startAttempt(true, false);
-        return;
-      }
-      if (!res.headersSent) {
-        res.status(502).end();
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    });
-  };
-
-  if (source.type === 'local') {
-    startAttempt(false, false);
-  } else if (seekSeconds === 0) {
-    startAttempt(true, false);
-  } else {
-    startAttempt(false, true);
-  }
+    }
+  })();
   return true;
 }
