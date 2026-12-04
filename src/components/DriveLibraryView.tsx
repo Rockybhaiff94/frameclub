@@ -42,6 +42,12 @@ interface DriveLibraryViewProps {
   onDisconnectGoogleDrive: () => Promise<void>;
   onRequestDriveSetupDm: () => Promise<DriveDmRequestResult>;
   onRefreshPublished: () => Promise<void>;
+  onSyncDriveStatus?: (status: {
+    driveConnected: boolean;
+    driveStatus: 'connected' | 'expired' | 'disconnected';
+    driveEmail: string | null;
+    driveAccounts: UserProfile['driveAccounts'];
+  }) => void;
   onMoviePublished: (movie?: MovieItem) => Promise<void>;
   onUnpublishMovie?: (movieId: number) => Promise<void>;
   onStartParty: (movie: MovieItem) => void;
@@ -69,6 +75,7 @@ export function DriveLibraryView({
   onDisconnectGoogleDrive,
   onRequestDriveSetupDm,
   onRefreshPublished,
+  onSyncDriveStatus,
   onMoviePublished,
   onUnpublishMovie,
   onStartParty,
@@ -83,6 +90,8 @@ export function DriveLibraryView({
   const [driveAuthExpired, setDriveAuthExpired] = useState(
     currentUser.driveStatus === 'expired'
   );
+  const [verifyingStatus, setVerifyingStatus] = useState(false);
+  const [statusVerifyError, setStatusVerifyError] = useState<string | null>(null);
   const [sendingDm, setSendingDm] = useState(false);
   const [dmState, setDmState] = useState<DriveDmRequestResult | null>(null);
   const [search, setSearch] = useState('');
@@ -90,6 +99,9 @@ export function DriveLibraryView({
   const [confirmUnpublishId, setConfirmUnpublishId] = useState<number | null>(null);
   const [unpublishingId, setUnpublishingId] = useState<number | null>(null);
   const filesReqSeqRef = useRef(0);
+  const statusSeqRef = useRef(0);
+  const refreshingRef = useRef(false);
+  const filesSectionRef = useRef<HTMLElement | null>(null);
 
   // Publish modal state
   const [selectedFile, setSelectedFile] = useState<DriveVideoItem | null>(null);
@@ -139,15 +151,60 @@ export function DriveLibraryView({
     }
   }, []);
 
+  const verifyDriveStatus = useCallback(
+    async (forceRefresh = false) => {
+      if (refreshingRef.current && forceRefresh) return null;
+      const seq = ++statusSeqRef.current;
+      if (forceRefresh) refreshingRef.current = true;
+      setVerifyingStatus(true);
+      setStatusVerifyError(null);
+      try {
+        const status = await api.getDriveStatus(forceRefresh);
+        if (seq !== statusSeqRef.current) return null;
+        setDriveAuthExpired(status.driveStatus === 'expired');
+        onSyncDriveStatus?.(status);
+        return status;
+      } catch (err) {
+        if (seq !== statusSeqRef.current) return null;
+        const msg =
+          err instanceof Error ? err.message : 'Unable to verify Google Drive connection status.';
+        setStatusVerifyError(msg);
+        return null;
+      } finally {
+        if (forceRefresh) refreshingRef.current = false;
+        if (seq === statusSeqRef.current) {
+          setVerifyingStatus(false);
+        }
+      }
+    },
+    [onSyncDriveStatus]
+  );
+
+  useEffect(() => {
+    void verifyDriveStatus(false);
+  }, [currentUser.uid, verifyDriveStatus]);
+
   useEffect(() => {
     setDriveAuthExpired(currentUser.driveStatus === 'expired');
     if (currentUser.driveConnected && currentUser.driveStatus !== 'expired') {
       void loadFiles('');
-    } else {
+    } else if (!verifyingStatus && !statusVerifyError) {
       setDriveFiles([]);
       setNextPageToken(null);
     }
-  }, [currentUser.driveConnected, currentUser.driveStatus, loadFiles]);
+  }, [currentUser.driveConnected, currentUser.driveStatus, loadFiles, verifyingStatus, statusVerifyError]);
+
+  const handleRefreshAll = useCallback(async () => {
+    const status = await verifyDriveStatus(true);
+    if (status?.driveConnected && status.driveStatus !== 'expired') {
+      await loadFiles(search);
+    }
+  }, [loadFiles, search, verifyDriveStatus]);
+
+  const handleBrowseFiles = useCallback(async () => {
+    filesSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    await loadFiles(search);
+  }, [loadFiles, search]);
 
   useEffect(() => {
     void onRefreshPublished();
@@ -300,6 +357,31 @@ export function DriveLibraryView({
               <Loader2 className="h-4 w-4 animate-spin text-[#E04332]" aria-hidden="true" />
               <span>Connecting Google Drive...</span>
             </div>
+          ) : verifyingStatus && !currentUser.driveConnected ? (
+            <div className="inline-flex h-11 items-center gap-2.5 rounded-xl border-2 border-[#1C1917] bg-[#F3ECDE] px-4 text-xs font-bold text-[#1C1917]">
+              <Loader2 className="h-4 w-4 animate-spin text-[#E04332]" aria-hidden="true" />
+              <span>Verifying Google Drive connection...</span>
+            </div>
+          ) : statusVerifyError && !currentUser.driveConnected ? (
+            <>
+              <div className="flex items-center gap-2 rounded-xl border-2 border-[#E04332] bg-[#E04332]/10 px-3.5 py-2 text-left">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-[#E04332]" aria-hidden="true" />
+                <div>
+                  <p className="text-xs font-bold text-[#991B1B]">
+                    Connection verification failed
+                  </p>
+                  <p className="text-[11px] text-[#7F1D1D]">{statusVerifyError}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void verifyDriveStatus(true)}
+                className="paper-btn-primary inline-flex h-10 items-center gap-2 rounded-xl px-4 text-xs font-bold whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            </>
           ) : driveAuthExpired || currentUser.driveStatus === 'expired' ? (
             <>
               <div className="flex items-center gap-2 rounded-xl border-2 border-[#B45309] bg-[#FEF3C7] px-3.5 py-2 text-left">
@@ -341,19 +423,29 @@ export function DriveLibraryView({
                 />
                 <div>
                   <p className="text-xs font-bold text-[#1C1917]">
-                    Connected · {currentUser.driveEmail}
+                    Google Drive Connected · {currentUser.driveEmail}
                   </p>
                   <p className="text-xs text-[#57534E]">Read-only video streaming enabled</p>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => loadFiles(search)}
+                onClick={() => void handleBrowseFiles()}
                 disabled={loading}
-                aria-label="Refresh Google Drive video list"
-                className="paper-btn-secondary inline-flex h-10 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold whitespace-nowrap"
+                aria-label="Browse Google Drive video files"
+                className="paper-btn-primary inline-flex h-10 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold whitespace-nowrap disabled:opacity-60"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Browse Files</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRefreshAll()}
+                disabled={loading || verifyingStatus}
+                aria-label="Refresh Google Drive connection and video list"
+                className="paper-btn-secondary inline-flex h-10 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold whitespace-nowrap disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading || verifyingStatus ? 'animate-spin' : ''}`} />
                 <span>Refresh</span>
               </button>
               <button
@@ -369,7 +461,7 @@ export function DriveLibraryView({
           ) : (
             <>
               <span className="text-xs font-medium text-[#57534E]">
-                Google Drive is not connected.
+                Google Drive Not Connected.
               </span>
               <button
                 type="button"
@@ -450,8 +542,9 @@ export function DriveLibraryView({
         </div>
       )}
 
-      {/* Discord Bot DM & Google Drive Connection Hub */}
-      <section className="paper-panel rounded-2xl p-5">
+      {/* Discord Bot DM & Google Drive Connection Hub (only shown when Drive is not connected or expired) */}
+      {(!currentUser.driveConnected || driveAuthExpired || currentUser.driveStatus === 'expired') && (
+        <section className="paper-panel rounded-2xl p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="max-w-xl">
             <h2 className="font-display text-lg font-bold text-[#1C1917]">
@@ -519,10 +612,11 @@ export function DriveLibraryView({
             </div>
           </div>
         )}
-      </section>
+        </section>
+      )}
 
       {/* Drive Video Browser */}
-      <section className="space-y-4">
+      <section ref={filesSectionRef} className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <h2 className="font-display text-2xl font-bold tracking-tight text-[#1C1917]">
             Eligible Google Drive Videos
@@ -568,7 +662,28 @@ export function DriveLibraryView({
           </div>
         )}
 
-        {!currentUser.driveConnected || driveAuthExpired || currentUser.driveStatus === 'expired' ? (
+        {verifyingStatus && !currentUser.driveConnected ? (
+          <div className="flex items-center justify-center py-16 text-sm text-[#57534E]">
+            <Loader2 className="mr-2 h-5 w-5 animate-spin text-[#E04332]" aria-hidden="true" />
+            <span>Verifying Google Drive connection...</span>
+          </div>
+        ) : statusVerifyError && !currentUser.driveConnected ? (
+          <div className="paper-card flex flex-col items-center justify-center rounded-2xl px-6 py-16 text-center">
+            <AlertTriangle className="h-10 w-10 text-[#E04332]" aria-hidden="true" />
+            <h3 className="mt-4 font-display text-xl font-bold text-[#1C1917]">
+              Unable to verify Google Drive connection
+            </h3>
+            <p className="mt-2 max-w-md text-sm text-[#57534E]">{statusVerifyError}</p>
+            <button
+              type="button"
+              onClick={() => void verifyDriveStatus(true)}
+              className="paper-btn-primary mt-5 inline-flex h-10 items-center gap-2 rounded-xl px-5 text-xs font-bold"
+            >
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              <span>Retry Verification</span>
+            </button>
+          </div>
+        ) : !currentUser.driveConnected || driveAuthExpired || currentUser.driveStatus === 'expired' ? (
           <div className="paper-card flex flex-col items-center justify-center rounded-2xl px-6 py-16 text-center">
             <HardDrive className="h-10 w-10 text-[#57534E]" aria-hidden="true" />
             <h3 className="mt-4 font-display text-xl font-bold text-[#1C1917]">

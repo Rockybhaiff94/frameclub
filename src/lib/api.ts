@@ -69,6 +69,7 @@ async function apiFetch<T>(
   let resp: Response;
   try {
     resp = await fetch(resolveProxiedPath(path), {
+      cache: 'no-store',
       ...options,
       headers,
       signal: options.signal ?? controller.signal,
@@ -164,6 +165,19 @@ export const api = {
 
   logout() {
     return apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+  },
+
+  getDriveStatus(forceRefresh = false) {
+    const qs = forceRefresh ? '?refresh=1' : '';
+    return apiFetch<{
+      driveConnected: boolean;
+      driveStatus: 'connected' | 'expired' | 'disconnected';
+      driveEmail: string | null;
+      driveAccounts: GoogleDriveAccountSummary[];
+      discordConnected: boolean;
+      discordUsername: string | null;
+      verifiedAt: string;
+    }>(`/api/drive/status${qs}`);
   },
 
   getGoogleAuthUrl(source: 'popup' | 'setup' = 'setup') {

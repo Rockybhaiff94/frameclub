@@ -692,13 +692,36 @@ export default function App() {
 
   const handleUnpublishMovie = useCallback(
     async (movieId: number) => {
-      await api.deleteMovie(movieId);
+      await api.unpublishMovie(movieId);
       setPublishedMovies((prev) => prev.filter((m) => m.id !== movieId));
       setMovies((prev) => prev.filter((m) => m.id !== movieId));
+      setLiveRooms((prev) => prev.filter((r) => r.movieId !== movieId));
       await Promise.all([refreshPublishedMovies(), refreshCatalogAndRooms()]);
-      notify('Movie unpublished from Watch Party. Your Google Drive file was not deleted.');
+      notify('Movie unpublished from Watch Party. Your Google Drive file and library metadata were preserved.');
     },
     [notify, refreshCatalogAndRooms, refreshPublishedMovies]
+  );
+
+  const handleSyncDriveStatus = useCallback(
+    (status: {
+      driveConnected: boolean;
+      driveStatus: 'connected' | 'expired' | 'disconnected';
+      driveEmail: string | null;
+      driveAccounts: UserProfile['driveAccounts'];
+    }) => {
+      setCurrentUser((prev) =>
+        prev
+          ? {
+              ...prev,
+              driveConnected: status.driveConnected,
+              driveStatus: status.driveStatus,
+              driveEmail: status.driveEmail,
+              driveAccounts: status.driveAccounts,
+            }
+          : prev
+      );
+    },
+    []
   );
 
   return (
@@ -939,6 +962,7 @@ export default function App() {
               onDisconnectGoogleDrive={handleDisconnectGoogleDrive}
               onRequestDriveSetupDm={handleRequestDriveSetupDm}
               onRefreshPublished={refreshPublishedMovies}
+              onSyncDriveStatus={handleSyncDriveStatus}
               onMoviePublished={handleMoviePublished}
               onUnpublishMovie={handleUnpublishMovie}
               onStartParty={(m) => handleOpenCreateModal(m)}

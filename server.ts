@@ -415,8 +415,12 @@ export async function createApp() {
 
   app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
     try {
+      res.setHeader('Cache-Control', 'private, no-store');
       if (isSupabaseUsersConfigured()) {
         void sbTouchUserLastSeen(req.authUser!.uid);
+        if (isUsingFallbackStore()) {
+          await hydrateUserFromSupabase(req.authUser!.uid);
+        }
       }
       const profile = await buildUserProfile(req.authUser!.id, req.authUser!.provider);
       res.json({ user: profile });
@@ -1656,8 +1660,40 @@ export async function createApp() {
   // 3. GOOGLE DRIVE LIBRARY & PUBLISHING ROUTES
   // ---------------------------------------------------------------------------
 
+  app.get('/api/drive/status', requireVerifiedAuth, async (req: AuthedRequest, res) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (isSupabaseUsersConfigured() && isUsingFallbackStore()) {
+        await hydrateUserFromSupabase(req.authUser!.uid);
+      }
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      await resolveValidDriveAccessToken(req.authUser!.id, null, forceRefresh);
+      const profile = await buildUserProfile(req.authUser!.id, req.authUser!.provider);
+      if (!profile) {
+        res.status(404).json({ error: 'User profile not found.' });
+        return;
+      }
+      res.json({
+        driveConnected: profile.driveConnected,
+        driveStatus: profile.driveStatus,
+        driveEmail: profile.driveEmail,
+        driveAccounts: profile.driveAccounts,
+        discordConnected: profile.discordConnected,
+        discordUsername: profile.discordUsername,
+        verifiedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      console.error('Verify Drive status failed:', error);
+      res.status(503).json({ error: 'Unable to verify Google Drive connection right now.' });
+    }
+  });
+
   app.get('/api/drive/accounts', requireAuth, async (req: AuthedRequest, res) => {
     try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (isSupabaseUsersConfigured() && isUsingFallbackStore()) {
+        await hydrateUserFromSupabase(req.authUser!.uid);
+      }
       const profile = await buildUserProfile(req.authUser!.id, req.authUser!.provider);
       res.json({ accounts: profile?.driveAccounts ?? [] });
     } catch (error) {
@@ -2481,6 +2517,7 @@ export async function createApp() {
   app.get('/api/movies/published', requireVerifiedAuth, async (req: AuthedRequest, res) => {
     const correlationId = crypto.randomUUID();
     try {
+      res.setHeader('Cache-Control', 'private, no-store');
       await ensureSeedData();
       const moviesList = await getPublishedMoviesForUser(
         req.authUser!.id,
@@ -2518,6 +2555,7 @@ export async function createApp() {
 
   app.get('/api/movies', optionalAuth, async (req: AuthedRequest, res) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       await ensureSeedData();
       const list = await getMovieCatalogForUser(req.authUser?.id ?? null, wsHub);
       res.json({ movies: list });

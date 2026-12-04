@@ -65,8 +65,17 @@ async function syncFallbackMoviesFromSupabase(
       res.code ?? 'CATALOG_FETCH_FAILED'
     );
   }
+  const activeIds = new Set<number>();
   for (const row of res.rows) {
+    activeIds.add(row.movie_id);
     fallbackStore.hydratePublishedMovieRow(row);
+  }
+  if (isSupabaseUsersConfigured()) {
+    for (const [id, movie] of fallbackStore.movies.entries()) {
+      if (movie.sourceType === 'drive' && !activeIds.has(id)) {
+        fallbackStore.movies.delete(id);
+      }
+    }
   }
 }
 
@@ -111,8 +120,20 @@ export async function getPublishedMoviesForUser(
           ownerRes.code ?? 'CATALOG_FETCH_FAILED'
         );
       }
+      const ownerActiveIds = new Set<number>();
       for (const row of ownerRes.rows) {
+        ownerActiveIds.add(row.movie_id);
         fallbackStore.hydratePublishedMovieRow(row);
+      }
+      for (const [id, movie] of fallbackStore.movies.entries()) {
+        if (
+          movie.sourceType === 'drive' &&
+          (movie.publisherUserId === userId ||
+            fallbackStore.getUserById(movie.publisherUserId)?.uid === userUid) &&
+          !ownerActiveIds.has(id)
+        ) {
+          fallbackStore.movies.delete(id);
+        }
       }
     }
 
