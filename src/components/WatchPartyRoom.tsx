@@ -331,6 +331,19 @@ export function WatchPartyRoom({
       const nowMs = Date.now();
       const targetSec = computeJoinPosition(state, nowMs, clockOffsetRef.current);
 
+      // If an explicit seek arrives while a previous audioCompat stream is still loading (readyState === 0),
+      // preempt it immediately with the latest target timestamp instead of waiting for the obsolete stream.
+      if (forceSeek && audioCompatModeRef.current && video.readyState === 0) {
+        const nextStart = Math.max(0, Math.floor(targetSec));
+        if (Math.abs(nextStart - compatStartSecRef.current) >= 1) {
+          compatStartSecRef.current = nextStart;
+          lastCompatSeekAtRef.current = nowMs;
+          bufferControllerRef.current?.onSeekStart();
+          setCompatStartSec(nextStart);
+        }
+        setDisplayTime(targetSec);
+      }
+
       if (video.readyState >= 1) {
         const offset = audioCompatModeRef.current ? compatStartSecRef.current : 0;
         const currentMoviePos = offset + video.currentTime;
@@ -345,9 +358,11 @@ export function WatchPartyRoom({
                 localTarget <= video.duration + 1.5);
             if (!withinPlayableRange) {
               if (forceSeek || nowMs - lastCompatSeekAtRef.current > 2000) {
+                const nextStart = Math.max(0, Math.floor(targetSec));
+                compatStartSecRef.current = nextStart;
                 lastCompatSeekAtRef.current = nowMs;
                 bufferControllerRef.current?.onSeekStart();
-                setCompatStartSec(Math.floor(targetSec));
+                setCompatStartSec(nextStart);
               }
             } else if (Math.abs(video.currentTime - localTarget) > 0.35) {
               video.currentTime = localTarget;
