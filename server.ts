@@ -2851,7 +2851,17 @@ export async function createApp() {
         });
         return;
       }
-      const check = await validateDriveSourceAccess(dFile.ownerUserId, dFile.googleAccountId, dFile.driveFileId);
+      const ownerUser = fallbackStore.getUserById(dFile.ownerUserId);
+      if (ownerUser?.uid && (fallbackStore.googleAccounts.get(dFile.ownerUserId)?.length ?? 0) === 0) {
+        await hydrateUserFromSupabase(ownerUser.uid);
+      }
+      let check = await validateDriveSourceAccess(dFile.ownerUserId, dFile.googleAccountId, dFile.driveFileId);
+      if (!check.ok) {
+        const pubFallback = await resolvePublicDriveTokenFallback(dFile.driveFileId);
+        if (pubFallback) {
+          check = await validateDriveSourceAccess(pubFallback.ownerId, pubFallback.resolved.accountId, dFile.driveFileId);
+        }
+      }
       if (!check.ok) {
         res.status(403).json({
           ok: false,
@@ -3881,7 +3891,15 @@ export async function createApp() {
       if (memMovie?.sourceType === 'drive' && memMovie.driveFileRecordId) {
         const dFile = fallbackStore.driveFiles.get(memMovie.driveFileRecordId);
         if (dFile) {
-          const resolved = await resolveValidDriveAccessToken(dFile.ownerUserId, dFile.googleAccountId);
+          const ownerUid = verified?.ownerUid ?? fallbackStore.getUserById(dFile.ownerUserId)?.uid;
+          if (ownerUid && (fallbackStore.googleAccounts.get(dFile.ownerUserId)?.length ?? 0) === 0) {
+            await hydrateUserFromSupabase(ownerUid);
+          }
+          let resolved = await resolveValidDriveAccessToken(dFile.ownerUserId, dFile.googleAccountId);
+          if (!resolved) {
+            const pubFallback = await resolvePublicDriveTokenFallback(dFile.driveFileId);
+            if (pubFallback) resolved = pubFallback.resolved;
+          }
           if (resolved) {
             probeSource = { type: 'drive', driveFileId: dFile.driveFileId, accessToken: resolved.accessToken };
             cacheKey = `drive:${dFile.driveFileId}`;

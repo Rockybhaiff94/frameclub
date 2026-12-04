@@ -1515,6 +1515,15 @@ export function WatchPartyRoom({
                 }
               } else {
                 await resp.body?.cancel().catch(() => {});
+                // Stream endpoint returned 200/206: Drive IS connected, so browser failed on container/codec (e.g. MKV/DDP)
+                if (!audioCompatModeRef.current && !compatTriedRef.current) {
+                  compatTriedRef.current = true;
+                  setVideoError(null);
+                  setBuffering(true);
+                  setAudioCompatMode(true);
+                  return;
+                }
+                setVideoError('Media stream format is unsupported in this browser. Click Retry Stream to transcode.');
               }
             })
             .catch(() => {});
