@@ -13,6 +13,7 @@ export type NetworkTier = 'slow' | 'medium' | 'fast' | 'unstable';
 export interface BufferControllerConfig {
   minBufferSec: number;
   maxBufferSec: number;
+  targetBackwardSec: number;
   maxConcurrentPreloads: number;
 }
 
@@ -20,7 +21,9 @@ export interface BufferMetricsSnapshot {
   networkTier: NetworkTier;
   estimatedMbps: number;
   forwardBufferedSec: number;
+  backwardBufferedSec: number;
   targetBufferSec: number;
+  targetBackwardSec: number;
   recentStalls: number;
   activePreloads: number;
   seekGeneration: number;
@@ -34,9 +37,31 @@ export interface TimeRangeLike {
 
 export const DEFAULT_BUFFER_CONFIG: BufferControllerConfig = {
   minBufferSec: 12,
-  maxBufferSec: 90,
+  maxBufferSec: 60,
+  targetBackwardSec: 60,
   maxConcurrentPreloads: 1,
 };
+
+/**
+ * Computes contiguous playable backward buffer duration (seconds) behind `currentTime`.
+ */
+export function getBackwardBufferedSec(
+  buffered: TimeRangeLike | null | undefined,
+  currentTime: number
+): number {
+  if (!buffered || buffered.length === 0 || !Number.isFinite(currentTime)) {
+    return 0;
+  }
+  const t = Math.max(0, currentTime);
+  for (let i = 0; i < buffered.length; i++) {
+    const start = buffered.start(i);
+    const end = buffered.end(i);
+    if (t >= start && t <= end + 0.25) {
+      return Math.max(0, t - start);
+    }
+  }
+  return 0;
+}
 
 /**
  * Computes contiguous playable forward buffer duration (seconds) starting at `currentTime`.
@@ -105,13 +130,13 @@ export function computeTargetBufferSec(
       base = 16;
       break;
     case 'slow':
-      base = 20;
+      base = 25;
       break;
     case 'medium':
-      base = 35;
+      base = 45;
       break;
     case 'fast':
-      base = 65;
+      base = 60;
       break;
   }
   return Math.min(config.maxBufferSec, Math.max(config.minBufferSec, Math.round(base * rateScale)));
@@ -200,6 +225,7 @@ export class AdaptiveBufferController {
     const recentStalls = this.stallTimestampsMs.length;
     const networkTier = classifyNetworkTier(this.estimatedMbps, recentStalls);
     const forwardBufferedSec = getForwardBufferedSec(buffered, currentTime);
+    const backwardBufferedSec = getBackwardBufferedSec(buffered, currentTime);
     this.lastForwardBufferedSec = forwardBufferedSec;
     const targetBufferSec = computeTargetBufferSec(networkTier, playbackRate, this.config);
 
@@ -207,7 +233,9 @@ export class AdaptiveBufferController {
       networkTier,
       estimatedMbps: Number(this.estimatedMbps.toFixed(2)),
       forwardBufferedSec: Number(forwardBufferedSec.toFixed(2)),
+      backwardBufferedSec: Number(backwardBufferedSec.toFixed(2)),
       targetBufferSec,
+      targetBackwardSec: this.config.targetBackwardSec,
       recentStalls,
       activePreloads: this.activePreloads,
       seekGeneration: this.seekGeneration,

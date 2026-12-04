@@ -7,6 +7,29 @@
 
 export type PlaybackOperationType = 'seek' | 'audio_switch' | 'session_recover';
 
+export type PlaybackMachineState =
+  | 'IDLE'
+  | 'INITIALIZING'
+  | 'READY'
+  | 'PLAYING'
+  | 'PAUSED'
+  | 'SEEKING'
+  | 'BUFFERING'
+  | 'RECOVERING'
+  | 'ERROR';
+
+export function logPlaybackDiag(
+  event: string,
+  details: Record<string, string | number | boolean | null | undefined>
+): void {
+  if (typeof window === 'undefined') return;
+  const enabled =
+    (window as Window & { __FRAMECLUB_DIAG__?: boolean }).__FRAMECLUB_DIAG__ === true ||
+    window.location.search.includes('diag=1');
+  if (!enabled) return;
+  console.debug(`[PlaybackDiag] ${event}`, details);
+}
+
 export interface PlaybackOperation {
   opId: number;
   type: PlaybackOperationType;
@@ -21,6 +44,18 @@ export interface PlaybackOperation {
 export class PlaybackOperationCoordinator {
   private seq = 0;
   private activeOp: PlaybackOperation | null = null;
+  private machineState: PlaybackMachineState = 'IDLE';
+
+  public getState(): PlaybackMachineState {
+    return this.machineState;
+  }
+
+  public transition(next: PlaybackMachineState, reason: string, extra?: Record<string, string | number | boolean | null | undefined>): void {
+    const prev = this.machineState;
+    if (prev === next) return;
+    this.machineState = next;
+    logPlaybackDiag('state_transition', { prev, next, reason, ...extra });
+  }
 
   public start(input: {
     type: PlaybackOperationType;

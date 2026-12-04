@@ -6,6 +6,7 @@ import {
   AdaptiveBufferController,
   classifyNetworkTier,
   computeTargetBufferSec,
+  getBackwardBufferedSec,
   getForwardBufferedSec,
   isTimestampBuffered,
   type TimeRangeLike,
@@ -34,25 +35,36 @@ test('AdaptiveBufferController classifies network tiers and adapts buffer target
   assert.equal(classifyNetworkTier(15, 0), 'fast');
   assert.equal(classifyNetworkTier(15, 2), 'unstable');
 
-  assert.equal(computeTargetBufferSec('slow', 1), 20);
-  assert.equal(computeTargetBufferSec('medium', 1), 35);
-  assert.equal(computeTargetBufferSec('fast', 1), 65);
+  assert.equal(computeTargetBufferSec('slow', 1), 25);
+  assert.equal(computeTargetBufferSec('medium', 1), 45);
+  assert.equal(computeTargetBufferSec('fast', 1), 60);
   assert.equal(computeTargetBufferSec('unstable', 1), 16);
-  assert.equal(computeTargetBufferSec('medium', 1.5), 53);
+  assert.equal(computeTargetBufferSec('medium', 1.5), 60);
 });
 
-test('getForwardBufferedSec and isTimestampBuffered measure playable buffered time accurately', () => {
+test('getForwardBufferedSec, getBackwardBufferedSec, and isTimestampBuffered measure rolling 60s window', () => {
   const ranges = makeRanges([
-    [0, 28],
-    [60, 85],
+    [10, 95],
+    [120, 180],
   ]);
-  assert.equal(getForwardBufferedSec(ranges, 10), 18);
-  assert.equal(getForwardBufferedSec(ranges, 40), 0);
-  assert.equal(getForwardBufferedSec(ranges, 65), 20);
+  assert.equal(getForwardBufferedSec(ranges, 50), 45);
+  assert.equal(getBackwardBufferedSec(ranges, 50), 40);
+  assert.equal(getForwardBufferedSec(ranges, 105), 0);
+  assert.equal(getBackwardBufferedSec(ranges, 105), 0);
+  assert.equal(getForwardBufferedSec(ranges, 130), 50);
+  assert.equal(getBackwardBufferedSec(ranges, 130), 10);
+
+  const ctrl = new AdaptiveBufferController({}, 12);
+  const snap = ctrl.getMetrics(ranges, 70, 1);
+  assert.equal(snap.backwardBufferedSec, 60);
+  assert.equal(snap.forwardBufferedSec, 25);
+  assert.equal(snap.targetBackwardSec, 60);
+  assert.equal(snap.targetBufferSec, 60);
+  ctrl.destroy();
 
   assert.equal(isTimestampBuffered(ranges, 15, 0.5), true);
-  assert.equal(isTimestampBuffered(ranges, 27.8, 0.5), false);
-  assert.equal(isTimestampBuffered(ranges, 45, 0.5), false);
+  assert.equal(isTimestampBuffered(ranges, 94.8, 0.5), false);
+  assert.equal(isTimestampBuffered(ranges, 105, 0.5), false);
 });
 
 test('AdaptiveBufferController stops preloading at target and aborts obsolete preloads on seek', async () => {

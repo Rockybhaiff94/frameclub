@@ -163,6 +163,7 @@ export function WatchPartyRoom({
   }
   const ticketRefreshPromiseRef = useRef<Promise<string | null> | null>(null);
   const ticketRecoveryTriedRef = useRef<boolean>(false);
+  const localCommandGuardUntilRef = useRef<number>(0);
   const [buffering, setBuffering] = useState<boolean>(true);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [hasDecodedFrame, setHasDecodedFrame] = useState<boolean>(false);
@@ -322,6 +323,11 @@ export function WatchPartyRoom({
       const video = videoRef.current;
       if (!video) return;
 
+      // Never fight an active audio-track switch; onCanPlay completes it with preserved play/pause state
+      if (opCoordinatorRef.current?.getActive()?.type === 'audio_switch') {
+        return;
+      }
+
       const nowMs = Date.now();
       const targetSec = computeJoinPosition(state, nowMs, clockOffsetRef.current);
 
@@ -461,11 +467,17 @@ export function WatchPartyRoom({
           }
           setWsConnected(true);
           setReconnecting(false);
-          if (typeof snap.playback.serverNowMs === 'number') {
-            clockOffsetRef.current = snap.playback.serverNowMs - Date.now();
+          const nowMs = Date.now();
+          const inLocalGuard = nowMs < localCommandGuardUntilRef.current;
+          const isStalePoll = snap.playback.lastSyncAtMs < lastAppliedPlaybackTsRef.current;
+          if (!inLocalGuard && !isStalePoll) {
+            if (typeof snap.playback.serverNowMs === 'number') {
+              clockOffsetRef.current = snap.playback.serverNowMs - nowMs;
+            }
+            lastAppliedPlaybackTsRef.current = snap.playback.lastSyncAtMs;
+            setPlayback(snap.playback);
+            syncVideoElement(snap.playback, false);
           }
-          setPlayback(snap.playback);
-          syncVideoElement(snap.playback, false);
           setParticipants(snap.participants);
           setMessages(snap.messages);
           if (snap.selectedLanguage) {
@@ -697,7 +709,11 @@ export function WatchPartyRoom({
         const movieTime =
           (audioCompatModeRef.current ? compatStartSecRef.current : 0) + video.currentTime;
         setDisplayTime(movieTime);
-        syncVideoElement(pb, false);
+        // Only run periodic drift correction while actively playing or out-of-sync with play state;
+        // never re-sync or reload a locally paused player.
+        if (pb.isPlaying || !video.paused) {
+          syncVideoElement(pb, false);
+        }
 
         // Runtime audio diagnostic check (missing track or unsupported codec -> auto-switch to AAC)
         const vExt = video as HTMLVideoElement & {
@@ -904,24 +920,52 @@ export function WatchPartyRoom({
 
   const handleTogglePlayPause = () => {
     const video = videoRef.current;
-    if (video) {
-      video.volume = volumeRef.current;
-      video.muted = userExplicitlyMutedRef.current;
-      if (!playback.isPlaying && video.paused) {
-        // Trigger play() synchronously inside the user gesture so browser audio policy succeeds
-        void video
-          .play()
-          .then(() => setNeedsUnmutePrompt(false))
-          .catch(() => {});
-      }
-    }
     const currentPos =
       video && video.readyState >= 1
         ? (audioCompatModeRef.current ? compatStartSecRef.current : 0) + video.currentTime
         : displayTime;
-    if (playback.isPlaying) {
+    const currentlyPlaying = playbackRef.current.isPlaying || Boolean(video && !video.paused);
+    const nowMs = Date.now();
+    localCommandGuardUntilRef.current = nowMs + 2500;
+
+    if (currentlyPlaying) {
+      if (video && !video.paused) {
+        video.pause();
+      }
+      const nextState: PlaybackSnapshot = {
+        ...playbackRef.current,
+        isPlaying: false,
+        positionSec: currentPos,
+        lastSyncAtMs: nowMs,
+      };
+      playbackRef.current = nextState;
+      lastAppliedPlaybackTsRef.current = nowMs;
+      setPlayback(nextState);
+      setDisplayTime(currentPos);
+      opCoordinatorRef.current?.transition('PAUSED', 'user_pause', { positionSec: currentPos });
       sendPlaybackCommand('pause', { positionSec: currentPos });
     } else {
+      const nextState: PlaybackSnapshot = {
+        ...playbackRef.current,
+        isPlaying: true,
+        positionSec: currentPos,
+        lastSyncAtMs: nowMs,
+      };
+      playbackRef.current = nextState;
+      lastAppliedPlaybackTsRef.current = nowMs;
+      setPlayback(nextState);
+      opCoordinatorRef.current?.transition('PLAYING', 'user_play', { positionSec: currentPos });
+      if (video) {
+        video.volume = volumeRef.current;
+        video.muted = userExplicitlyMutedRef.current;
+        if (video.paused) {
+          // Trigger play() synchronously inside the user gesture so browser audio policy succeeds
+          void video
+            .play()
+            .then(() => setNeedsUnmutePrompt(false))
+            .catch(() => {});
+        }
+      }
       sendPlaybackCommand('play', { positionSec: currentPos });
     }
   };

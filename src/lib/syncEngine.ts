@@ -78,7 +78,7 @@ export function evaluateDriftCorrection(
   const absDrift = Math.abs(driftSec);
 
   if (!state.isPlaying) {
-    if (absDrift > 0.6) {
+    if (absDrift > 1.5) {
       return { action: 'hard_seek', targetSec, driftSec };
     }
     return { action: 'none', targetSec, driftSec };
