@@ -364,7 +364,10 @@ export function WatchPartyRoom({
                 bufferControllerRef.current?.onSeekStart();
                 setCompatStartSec(nextStart);
               }
-            } else if (Math.abs(video.currentTime - localTarget) > 0.35) {
+            } else if (
+              Math.abs(video.currentTime - localTarget) > 0.35 &&
+              (alreadyBuffered || video.currentTime >= 0.5 || localTarget > 4.0)
+            ) {
               video.currentTime = localTarget;
             }
             setDisplayTime(targetSec);

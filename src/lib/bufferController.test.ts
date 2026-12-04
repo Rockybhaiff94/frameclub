@@ -216,6 +216,21 @@ test('Loopback Range proxy caches headers and preempts superseded FFmpeg seeks d
     `Local MKV seek benchmark: seek1=${ms1}ms (${b1.length}B), rapidSeek3=${ms3}ms (${b3.length}B), upstreamRangeCalls=${upstreamRequests}`
   );
 
+  // Verify A/V PTS alignment on transcoded seek output (no 1s audio gap after -ss)
+  const { spawnSync } = await import('node:child_process');
+  const ra = spawnSync(
+    ffmpeg,
+    ['-hide_banner', '-i', 'pipe:0', '-vn', '-af', 'ashowinfo', '-t', '0.5', '-f', 'null', '-'],
+    { input: b1, encoding: 'utf8' }
+  );
+  const audioPts = (ra.stderr || '')
+    .split(/\r?\n/)
+    .filter((l) => /pts_time:/.test(l))
+    .slice(0, 4)
+    .map((l) => Number(/pts_time:([\d.]+)/.exec(l)?.[1] ?? '99'));
+  assert.ok(audioPts.length >= 3, 'Expected at least 3 decoded audio frames');
+  assert.ok(audioPts[1] - audioPts[0] < 0.1, `Unexpected audio PTS gap after seek: ${audioPts.join(', ')}`);
+
   appServer.close();
   srcServer.close();
 });

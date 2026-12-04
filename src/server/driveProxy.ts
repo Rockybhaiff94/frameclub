@@ -1358,10 +1358,10 @@ export function streamTranscodedAacStream(
         '-analyzeduration',
         '1000000',
         '-fflags',
-        '+genpts+discardcorrupt',
+        '+discardcorrupt',
       ];
       if (seekSeconds > 0) {
-        args.push('-ss', String(seekSeconds));
+        args.push('-noaccurate_seek', '-ss', String(seekSeconds));
       }
       args.push(
         '-i',
