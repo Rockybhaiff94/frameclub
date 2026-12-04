@@ -563,6 +563,19 @@ export function WatchPartyRoom({
             return;
           }
 
+          if (type === 'media:drive_disconnected') {
+            setBuffering(false);
+            videoRef.current?.pause();
+            setRoom((prev) => ({
+              ...prev,
+              movie: { ...prev.movie, mediaSourceStatus: 'disconnected' },
+            }));
+            setVideoError(
+              'Drive Disconnected — Unable to reach the connected media source. Please reconnect your drive and try again.'
+            );
+            return;
+          }
+
           if (type === 'room:kicked') {
             const reason =
               typeof data.reason === 'string'
@@ -683,6 +696,16 @@ export function WatchPartyRoom({
   useEffect(() => {
     setEmojiPrefs(loadUserEmojiPrefs(currentUser.uid));
   }, [currentUser.uid]);
+
+  useEffect(() => {
+    if (room.movie.mediaSourceStatus === 'disconnected') {
+      setBuffering(false);
+      videoRef.current?.pause();
+      setVideoError(
+        'Drive Disconnected — Unable to reach the connected media source. Please reconnect your drive and try again.'
+      );
+    }
+  }, [room.movie.mediaSourceStatus]);
 
   // Server-authoritative HTTP presence heartbeat + unload beacon (handles Vercel serverless, browser close, & Discord Activity exit)
   useEffect(() => {

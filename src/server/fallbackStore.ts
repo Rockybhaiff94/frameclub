@@ -115,6 +115,7 @@ interface MemMovie {
   audioTracks: string[];
   subtitleTracks: string[];
   revokedAt: Date | null;
+  publicationStatus?: 'published' | 'unpublished' | 'deleted';
   viewsCount: number;
   likesCount: number;
   commentsCount: number;
@@ -158,7 +159,8 @@ interface MemRoom {
   passwordHash: string | null;
   allowCallMembers: boolean;
   allowedCallMemberIds: string[];
-  status: 'active' | 'ended';
+  status: 'active' | 'empty' | 'ending' | 'ended' | 'deleted';
+  emptySince?: Date | null;
   closeReason: string | null;
   allowMemberInvites: boolean;
   selectedLanguage?: string | null;
@@ -770,6 +772,11 @@ class InMemoryFallbackStore {
       m.sourceType !== 'drive' ||
       driveConnectedAccounts.length === 0 ||
       driveConnectedAccounts.some((a) => a.driveConnected && a.status === 'connected');
+    const publicationStatus: 'published' | 'unpublished' | 'deleted' =
+      m.publicationStatus ?? (m.revokedAt ? 'unpublished' : 'published');
+    const mediaSourceStatus: 'connected' | 'disconnected' = playbackAvailable
+      ? 'connected'
+      : 'disconnected';
 
     return {
       id: m.id,
@@ -796,7 +803,7 @@ class InMemoryFallbackStore {
       unlistedToken: userId === m.publisherUserId ? m.unlistedToken : null,
       movieToken,
       audioTracks: m.audioTracks,
-      publicationStatus: m.revokedAt ? 'unpublished' : 'published',
+      publicationStatus,
       isPublished: !m.revokedAt,
       playbackAvailable,
       price: 0,
@@ -809,7 +816,30 @@ class InMemoryFallbackStore {
       watchedAt: v?.watchedAt ? v.watchedAt.toISOString() : null,
       activeRoomCode: active?.code ?? null,
       activeRoomViewers: active?.viewers ?? 0,
+      mediaSourceStatus,
     };
+  }
+
+  public getMovieMediaSourceStatus(m: MemMovie): 'connected' | 'disconnected' {
+    if (m.sourceType !== 'drive') return 'connected';
+    const accounts = this.googleAccounts.get(m.publisherUserId) ?? [];
+    if (accounts.length === 0) return 'connected';
+    return accounts.some((a) => a.driveConnected && a.status === 'connected')
+      ? 'connected'
+      : 'disconnected';
+  }
+
+  public findCanonicalActiveRoom(movieId: number, hostUserId: number): MemRoom | null {
+    for (const room of this.rooms.values()) {
+      if (
+        room.movieId === movieId &&
+        room.hostUserId === hostUserId &&
+        (room.status === 'active' || room.status === 'empty')
+      ) {
+        return room;
+      }
+    }
+    return null;
   }
 
   private deduplicateMovieList(list: MemMovie[]): MemMovie[] {
@@ -845,14 +875,16 @@ class InMemoryFallbackStore {
     const activeRoomByMovie = new Map<number, { code: string; viewers: number }>();
     for (const room of this.rooms.values()) {
       if (room.status !== 'active' || room.visibility !== 'public') continue;
+      const movie = this.movies.get(room.movieId);
+      if (!movie || movie.revokedAt || movie.publicationStatus === 'unpublished' || movie.publicationStatus === 'deleted') {
+        continue;
+      }
+      if (this.getMovieMediaSourceStatus(movie) !== 'connected') continue;
       const online = wsHub.getOnlineCount(room.code);
-      const joined = Array.from(this.participants.get(room.id)?.values() ?? []).filter(
-        (p) => p.status === 'joined'
-      ).length;
-      const viewers = Math.max(1, online, joined);
+      if (online <= 0) continue;
       const prev = activeRoomByMovie.get(room.movieId);
-      if (!prev || viewers > prev.viewers) {
-        activeRoomByMovie.set(room.movieId, { code: room.code, viewers });
+      if (!prev || online > prev.viewers) {
+        activeRoomByMovie.set(room.movieId, { code: room.code, viewers: online });
       }
     }
 
@@ -876,15 +908,12 @@ class InMemoryFallbackStore {
 
     const activeRoomByMovie = new Map<number, { code: string; viewers: number }>();
     for (const room of this.rooms.values()) {
-      if (room.status !== 'active') continue;
+      if (room.status !== 'active' && room.status !== 'empty') continue;
       const online = wsHub.getOnlineCount(room.code);
-      const joined = Array.from(this.participants.get(room.id)?.values() ?? []).filter(
-        (p) => p.status === 'joined'
-      ).length;
-      const viewers = Math.max(1, online, joined);
+      if (online <= 0) continue;
       const prev = activeRoomByMovie.get(room.movieId);
-      if (!prev || viewers > prev.viewers) {
-        activeRoomByMovie.set(room.movieId, { code: room.code, viewers });
+      if (!prev || online > prev.viewers) {
+        activeRoomByMovie.set(room.movieId, { code: room.code, viewers: online });
       }
     }
 
@@ -1071,7 +1100,18 @@ class InMemoryFallbackStore {
     for (const room of activeRooms) {
       const movie = this.movies.get(room.movieId);
       const host = this.users.get(room.hostUserId);
-      if (!movie || movie.revokedAt) continue;
+      if (
+        !movie ||
+        movie.revokedAt ||
+        movie.publicationStatus === 'unpublished' ||
+        movie.publicationStatus === 'deleted'
+      ) {
+        continue;
+      }
+      if (this.getMovieMediaSourceStatus(movie) !== 'connected') continue;
+
+      const online = wsHub.getOnlineCount(room.code);
+      if (online <= 0) continue;
 
       const livePb = wsHub.getLivePlaybackSnapshot(room.code);
       const memPb = this.playback.get(room.id);
@@ -1083,11 +1123,6 @@ class InMemoryFallbackStore {
         lastSyncAtMs: memPb?.lastSyncAt ? memPb.lastSyncAt.getTime() : room.createdAt.getTime(),
         durationSec: movie.durationSec,
       };
-
-      const online = wsHub.getOnlineCount(room.code);
-      const joined = Array.from(this.participants.get(room.id)?.values() ?? []).filter(
-        (p) => p.status === 'joined'
-      ).length;
 
       summaries.push({
         id: room.id,
@@ -1310,6 +1345,7 @@ class InMemoryFallbackStore {
       allowCallMembers: input.allowCallMembers,
       allowedCallMemberIds: input.allowedCallMemberIds,
       status: 'active',
+      emptySince: null,
       closeReason: null,
       allowMemberInvites: input.allowMemberInvites,
       createdAt: new Date(),

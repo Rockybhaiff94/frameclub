@@ -52,7 +52,7 @@ export interface MovieItem {
   unlistedToken?: string | null;
   movieToken?: string;
   audioTracks?: string[];
-  publicationStatus?: 'published' | 'unpublished';
+  publicationStatus?: 'published' | 'unpublished' | 'deleted';
   isPublished?: boolean;
   playbackAvailable?: boolean;
   price?: number;
@@ -65,6 +65,7 @@ export interface MovieItem {
   watchedAt: string | null;
   activeRoomCode: string | null;
   activeRoomViewers: number;
+  mediaSourceStatus?: 'connected' | 'disconnected' | 'checking' | 'error';
 }
 
 export interface MovieCommentItem {
@@ -149,6 +150,10 @@ export interface ChatMessageItem {
   createdAt: string;
 }
 
+export type RoomSessionStatus = 'active' | 'empty' | 'ending' | 'ended' | 'deleted';
+export type MoviePublicationStatus = 'published' | 'unpublished' | 'deleted';
+export type MediaSourceStatus = 'connected' | 'disconnected' | 'checking' | 'error';
+
 export interface WatchRoomSummary {
   id: number;
   code: string;
@@ -167,7 +172,7 @@ export interface WatchRoomSummary {
   hasPassword: boolean;
   allowCallMembers?: boolean;
   allowedCallMemberIds?: string[];
-  status: 'active' | 'ended';
+  status: RoomSessionStatus;
   viewerCount: number;
   isPlaying: boolean;
   positionSec: number;

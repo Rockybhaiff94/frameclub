@@ -232,6 +232,9 @@ create table if not exists public.wp_watch_rooms (
   ended_at timestamptz
 );
 alter table public.wp_watch_rooms add column if not exists last_activity_at timestamptz not null default now();
+alter table public.wp_watch_rooms add column if not exists empty_since timestamptz;
+create index if not exists wp_watch_rooms_status_empty_idx on public.wp_watch_rooms(status, empty_since);
+create index if not exists wp_watch_rooms_movie_status_idx on public.wp_watch_rooms(movie_id, status);
 
 -- Temporary user Watch History (kept strictly separate from published movies; cleaned up weekly)
 create table if not exists public.wp_watch_history (

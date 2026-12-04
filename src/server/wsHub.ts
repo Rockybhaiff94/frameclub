@@ -20,6 +20,7 @@ import { selectDeterministicReplacementHost } from '../lib/sessionLifecycle.ts';
 import { isValidReactionEmoji, SlidingWindowRateLimiter } from '../lib/security.ts';
 import { resolveBearerUser } from './auth.ts';
 import { presenceRegistry } from './presenceRegistry.ts';
+import { syncRoomEmptyState } from './sessionLifecycleManager.ts';
 import {
   fallbackStore,
   isDbConnectionError,
@@ -312,6 +313,21 @@ export class WatchPartyWsHub {
     this.broadcastLobbyRefresh();
   }
 
+  public notifyDriveDisconnected(movieId: number): void {
+    for (const rt of this.rooms.values()) {
+      if (rt.playback.movieId === movieId) {
+        this.broadcastToRoom(rt.code, {
+          type: 'media:drive_disconnected',
+          roomCode: rt.code,
+          movieId,
+          title: 'Drive Disconnected',
+          message: 'Unable to reach the connected media source. Please reconnect your drive and try again.',
+        });
+      }
+    }
+    this.broadcastLobbyRefresh();
+  }
+
   public async notifyRoomEnded(
     roomCode: string,
     reason = 'The host closed this watch party session.'
@@ -500,8 +516,11 @@ export class WatchPartyWsHub {
 
     const buildFromFallback = (): ActiveRoomRuntime | null => {
       const room = fallbackStore.rooms.get(roomCode);
-      if (!room || room.status !== 'active') return null;
+      if (!room || (room.status !== 'active' && room.status !== 'empty')) return null;
       const movie = fallbackStore.movies.get(room.movieId);
+      if (!movie || movie.revokedAt || movie.publicationStatus === 'unpublished' || movie.publicationStatus === 'deleted') {
+        return null;
+      }
       const pb = fallbackStore.playback.get(room.id);
       const rawPos = pb?.positionSec ?? 0;
       const rawLastSync = pb?.lastSyncAt ? pb.lastSyncAt.getTime() : Date.now();
@@ -548,6 +567,7 @@ export class WatchPartyWsHub {
       if (!room) return null;
 
       const [movie] = await db.select().from(movies).where(eq(movies.id, room.movieId)).limit(1);
+      if (!movie || movie.revokedAt) return null;
       const [pb] = await db
         .select()
         .from(playbackStates)
@@ -653,6 +673,7 @@ export class WatchPartyWsHub {
       roomCode,
       platform: client.platform,
     });
+    void syncRoomEmptyState(roomCode, this).catch(() => {});
 
     const nowMs = Date.now();
     // Send authoritative state immediately so late joiner syncs to live timestamp
@@ -683,6 +704,7 @@ export class WatchPartyWsHub {
     rt.sockets.delete(client);
 
     void this.broadcastParticipants(code);
+    void syncRoomEmptyState(code, this).catch(() => {});
     this.broadcastLobbyRefresh();
 
     // If host disconnected and another participant is online, transfer host gracefully after 15s

@@ -149,7 +149,7 @@ export interface SbWatchRoomRow {
   allowed_call_member_ids_json: string;
   discord_instance_id: string | null;
   discord_channel_id: string | null;
-  status: 'active' | 'ended';
+  status: 'active' | 'empty' | 'ending' | 'ended' | 'deleted';
   close_reason: string | null;
   selected_language: string | null;
   playback_json: string;
@@ -708,7 +708,7 @@ export async function sbUpsertWatchRoom(input: {
   allowedCallMemberIds: string[];
   discordInstanceId: string | null;
   discordChannelId: string | null;
-  status: 'active' | 'ended';
+  status: 'active' | 'empty' | 'ending' | 'ended' | 'deleted';
   closeReason: string | null;
   selectedLanguage: string | null;
   playback: {
@@ -782,10 +782,92 @@ export async function sbGetWatchRoom(code: string): Promise<SbWatchRoomRow | nul
 export async function sbListActiveWatchRooms(): Promise<SbWatchRoomRow[]> {
   if (!isSupabaseUsersConfigured()) return [];
   const rows = await sbRequest<SbWatchRoomRow[]>(
-    'wp_watch_rooms?status=eq.active&order=updated_at.desc&limit=50',
+    'wp_watch_rooms?status=in.(active,empty)&order=updated_at.desc&limit=50',
     { method: 'GET', suppressNotFoundLog: true }
   );
   return rows ?? [];
+}
+
+export async function sbEndWatchRoomsForMovie(
+  movieId: number,
+  reason: string
+): Promise<boolean> {
+  if (!isSupabaseUsersConfigured()) return true;
+  const nowIso = new Date().toISOString();
+  const res = await sbRequestDetailed(
+    `wp_watch_rooms?movie_id=eq.${movieId}&status=in.(active,empty)`,
+    {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      suppressNotFoundLog: true,
+      body: JSON.stringify({
+        status: 'ended',
+        close_reason: reason,
+        ended_at: nowIso,
+        updated_at: nowIso,
+      }),
+    }
+  );
+  return res.ok;
+}
+
+export async function sbUpdateWatchRoomState(
+  code: string,
+  patch: {
+    status: 'active' | 'empty' | 'ending' | 'ended' | 'deleted';
+    emptySince?: string | null;
+    closeReason?: string | null;
+    endedAt?: string | null;
+  }
+): Promise<boolean> {
+  if (!isSupabaseUsersConfigured()) return true;
+  const nowIso = new Date().toISOString();
+  const body: Record<string, unknown> = {
+    status: patch.status,
+    updated_at: nowIso,
+  };
+  if (patch.emptySince !== undefined) body.empty_since = patch.emptySince;
+  if (patch.closeReason !== undefined) body.close_reason = patch.closeReason;
+  if (patch.endedAt !== undefined) body.ended_at = patch.endedAt;
+
+  let res = await sbRequestDetailed(
+    `wp_watch_rooms?code=eq.${encodeURIComponent(code.toUpperCase())}`,
+    {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      suppressNotFoundLog: true,
+      body: JSON.stringify(body),
+    }
+  );
+  if (!res.ok && res.message.includes('empty_since')) {
+    delete body.empty_since;
+    res = await sbRequestDetailed(
+      `wp_watch_rooms?code=eq.${encodeURIComponent(code.toUpperCase())}`,
+      {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        suppressNotFoundLog: true,
+        body: JSON.stringify(body),
+      }
+    );
+  }
+  return res.ok;
+}
+
+export async function sbDeletePublishedMovie(
+  movieId: number,
+  publisherUid: string
+): Promise<boolean> {
+  if (!isSupabaseUsersConfigured()) return true;
+  const res = await sbRequestDetailed(
+    `wp_published_movies?movie_id=eq.${movieId}&publisher_uid=eq.${encodeURIComponent(publisherUid)}`,
+    {
+      method: 'DELETE',
+      prefer: 'return=minimal',
+      suppressNotFoundLog: true,
+    }
+  );
+  return res.ok;
 }
 
 export interface SbWatchHistoryRow {

@@ -201,7 +201,8 @@ export const watchRooms = pgTable(
     passwordHash: text('password_hash'),
     allowCallMembers: boolean('allow_call_members').notNull().default(false),
     allowedCallMemberIdsJson: text('allowed_call_member_ids_json').notNull().default('[]'),
-    status: text('status').notNull().default('active'), // 'active' | 'ended'
+    status: text('status').notNull().default('active'), // 'active' | 'empty' | 'ending' | 'ended' | 'deleted'
+    emptySince: timestamp('empty_since'),
     closeReason: text('close_reason'),
     allowMemberInvites: boolean('allow_member_invites').notNull().default(true),
     createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -209,6 +210,8 @@ export const watchRooms = pgTable(
   },
   (table) => [
     index('watch_rooms_status_visibility_idx').on(table.status, table.visibility),
+    index('watch_rooms_status_empty_idx').on(table.status, table.emptySince),
+    index('watch_rooms_movie_status_idx').on(table.movieId, table.status),
     index('watch_rooms_discord_instance_idx').on(table.discordInstanceId),
   ]
 );
