@@ -248,6 +248,16 @@ export const api = {
     );
   },
 
+  refreshStreamTicket(movieId: number, roomCode?: string, movieToken?: string) {
+    return apiFetch<{ streamUrl: string; expiresAt?: number }>(
+      `/api/movies/${movieId}/stream-ticket`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ roomCode, movieToken }),
+      }
+    );
+  },
+
   deleteMovie(movieId: number) {
     return apiFetch<{ ok: boolean; deleted?: boolean; driveFilePreserved: boolean }>(
       `/api/movies/${movieId}`,

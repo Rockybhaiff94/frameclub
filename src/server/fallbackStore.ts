@@ -1782,7 +1782,7 @@ class InMemoryFallbackStore {
 
     const streamTicket =
       membership.status === 'joined'
-        ? createStreamTicket(this.buildStreamTicketPayload(movie, userId, room.id), 600)
+        ? createStreamTicket(this.buildStreamTicketPayload(movie, userId, room.id), 3600)
         : '';
 
     const joinedCount = participants.filter((p) => p.status === 'joined').length;

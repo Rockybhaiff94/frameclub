@@ -538,7 +538,7 @@ export async function buildRoomDetail(
 
     const streamTicket =
       membership.status === 'joined'
-        ? createStreamTicket({ movieId: movie.id, userId, roomId: room.id }, 600)
+        ? createStreamTicket({ movieId: movie.id, userId, roomId: room.id }, 3600)
         : '';
 
     const joinedCount = participants.filter((p) => p.status === 'joined').length;

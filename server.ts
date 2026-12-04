@@ -45,6 +45,7 @@ import {
   verifyPassword,
   verifySessionToken,
   verifyStreamTicket,
+  verifyStreamTicketDetailed,
 } from './src/lib/security.ts';
 import {
   detectAudioLanguagesFromTitle,
@@ -3635,11 +3636,15 @@ export async function createApp() {
           res.status(403).json({ error: 'You do not have permission to stream this private file.' });
           return;
         }
+        const ttlSec = 3600;
         const ticket = createStreamTicket(
           fallbackStore.buildStreamTicketPayload(movie, userId, authorizedRoomId),
-          600
+          ttlSec
         );
-        res.json({ streamUrl: `/api/movies/${movie.id}/stream?ticket=${encodeURIComponent(ticket)}` });
+        res.json({
+          streamUrl: `/api/movies/${movie.id}/stream?ticket=${encodeURIComponent(ticket)}`,
+          expiresAt: Date.now() + ttlSec * 1000,
+        });
         return;
       }
 
@@ -3682,9 +3687,11 @@ export async function createApp() {
         return;
       }
 
-      const ticket = createStreamTicket({ movieId: movie.id, userId, roomId: authorizedRoomId }, 600);
+      const ttlSec = 3600;
+      const ticket = createStreamTicket({ movieId: movie.id, userId, roomId: authorizedRoomId }, ttlSec);
       res.json({
         streamUrl: `/api/movies/${movie.id}/stream?ticket=${encodeURIComponent(ticket)}`,
+        expiresAt: Date.now() + ttlSec * 1000,
       });
     } catch (error) {
       console.error('Stream ticket issue failed:', error);
@@ -3890,8 +3897,16 @@ export async function createApp() {
     try {
       const movieId = Number.parseInt(String(req.params.id), 10);
       const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
-      const verified = ticket ? verifyStreamTicket(ticket, movieId) : null;
+      const ticketCheck = ticket ? verifyStreamTicketDetailed(ticket, movieId) : null;
+      const verified = ticketCheck && ticketCheck.ok ? ticketCheck.payload : null;
       if (!Number.isFinite(movieId) || (!verified && !req.authUser)) {
+        if (ticketCheck && !ticketCheck.ok && ticketCheck.reason === 'expired') {
+          res.status(401).json({
+            code: 'STREAM_TICKET_EXPIRED',
+            error: 'Streaming ticket expired. Renewing playback session...',
+          });
+          return;
+        }
         res.status(401).json({ error: 'Authentication or stream ticket required.' });
         return;
       }
@@ -4060,11 +4075,22 @@ export async function createApp() {
         return;
       }
 
-      const verified = verifyStreamTicket(ticket, movieId);
-      if (!verified) {
-        res.status(403).json({ error: 'Invalid or expired streaming ticket.' });
+      const ticketCheck = verifyStreamTicketDetailed(ticket, movieId);
+      if (!ticketCheck.ok) {
+        if (ticketCheck.reason === 'expired') {
+          res.status(401).json({
+            code: 'STREAM_TICKET_EXPIRED',
+            error: 'Streaming ticket expired. Renewing playback session...',
+          });
+          return;
+        }
+        res.status(403).json({
+          code: 'INVALID_STREAM_TICKET',
+          error: 'Invalid or expired streaming ticket.',
+        });
         return;
       }
+      const verified = ticketCheck.payload;
 
       const audioTrackIdx = Math.max(0, Number.parseInt(String(req.query.audioTrack ?? '0'), 10) || 0);
       const wantAudioCompat = req.query.audioCompat === 'aac' || audioTrackIdx > 0;

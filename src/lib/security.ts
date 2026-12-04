@@ -113,13 +113,17 @@ export function revokeRoomStreamTickets(roomId: number, ttlSeconds = 600): void 
   revokedRoomStreams.set(roomId, nowSec + ttlSeconds);
 }
 
-export function verifyStreamTicket(
+export type StreamTicketVerificationResult =
+  | { ok: true; payload: StreamTicketPayload }
+  | { ok: false; reason: 'invalid' | 'mismatch' | 'expired' | 'revoked' };
+
+export function verifyStreamTicketDetailed(
   ticket: string,
   expectedMovieId: number,
   nowSec = Math.floor(Date.now() / 1000)
-): StreamTicketPayload | null {
+): StreamTicketVerificationResult {
   const parts = ticket.split('.');
-  if (parts.length !== 2) return null;
+  if (parts.length !== 2) return { ok: false, reason: 'invalid' };
   const [encoded, sig] = parts;
   const expectedSig = crypto
     .createHmac('sha256', getSigningSecret())
@@ -129,22 +133,39 @@ export function verifyStreamTicket(
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-    return null;
+    return { ok: false, reason: 'invalid' };
   }
 
   try {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as StreamTicketPayload;
-    if (typeof parsed.movieId !== 'number' || typeof parsed.userId !== 'number') return null;
-    if (parsed.movieId !== expectedMovieId) return null;
-    if (typeof parsed.exp !== 'number' || parsed.exp < nowSec) return null;
+    if (typeof parsed.movieId !== 'number' || typeof parsed.userId !== 'number') {
+      return { ok: false, reason: 'invalid' };
+    }
+    if (parsed.movieId !== expectedMovieId) {
+      return { ok: false, reason: 'mismatch' };
+    }
+    if (typeof parsed.exp !== 'number' || parsed.exp < nowSec) {
+      return { ok: false, reason: 'expired' };
+    }
     if (typeof parsed.roomId === 'number') {
       const revokedUntil = revokedRoomStreams.get(parsed.roomId);
-      if (revokedUntil && revokedUntil >= nowSec) return null;
+      if (revokedUntil && revokedUntil >= nowSec) {
+        return { ok: false, reason: 'revoked' };
+      }
     }
-    return parsed;
+    return { ok: true, payload: parsed };
   } catch {
-    return null;
+    return { ok: false, reason: 'invalid' };
   }
+}
+
+export function verifyStreamTicket(
+  ticket: string,
+  expectedMovieId: number,
+  nowSec = Math.floor(Date.now() / 1000)
+): StreamTicketPayload | null {
+  const result = verifyStreamTicketDetailed(ticket, expectedMovieId, nowSec);
+  return result.ok ? result.payload : null;
 }
 
 export type SessionPlatform = 'discord_activity' | 'website';

@@ -62,6 +62,10 @@ import {
   isTimestampBuffered,
 } from '../lib/bufferController';
 import {
+  isTicketExpiringSoon,
+  PlaybackOperationCoordinator,
+} from '../lib/playbackOperations';
+import {
   openDiscordInviteDialog,
   resolveProxiedPath,
   type DiscordActivityContext,
@@ -153,6 +157,12 @@ export function WatchPartyRoom({
   const rapidSeekTimerRef = useRef<number | null>(null);
   const lastCompatSeekAtRef = useRef<number>(0);
   const lastAppliedPlaybackTsRef = useRef<number>(0);
+  const opCoordinatorRef = useRef<PlaybackOperationCoordinator | null>(null);
+  if (!opCoordinatorRef.current) {
+    opCoordinatorRef.current = new PlaybackOperationCoordinator();
+  }
+  const ticketRefreshPromiseRef = useRef<Promise<string | null> | null>(null);
+  const ticketRecoveryTriedRef = useRef<boolean>(false);
   const [buffering, setBuffering] = useState<boolean>(true);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [hasDecodedFrame, setHasDecodedFrame] = useState<boolean>(false);
@@ -662,6 +672,7 @@ export function WatchPartyRoom({
         window.clearTimeout(rapidSeekTimerRef.current);
         rapidSeekTimerRef.current = null;
       }
+      opCoordinatorRef.current?.cancelActive();
       bufferControllerRef.current?.destroy();
       wsRef.current?.close();
     };
@@ -905,11 +916,79 @@ export function WatchPartyRoom({
     }
   };
 
+  const ensureFreshStreamTicket = useCallback(
+    async (force = false): Promise<string | null> => {
+      const currentUrl = room.streamUrl;
+      if (!force && currentUrl && !isTicketExpiringSoon(currentUrl)) {
+        return currentUrl;
+      }
+      if (ticketRefreshPromiseRef.current) {
+        return ticketRefreshPromiseRef.current;
+      }
+      const p = api
+        .refreshStreamTicket(room.movieId, room.code)
+        .then((res) => {
+          if (res.streamUrl) {
+            ticketRecoveryTriedRef.current = false;
+            setRoom((prev) => ({ ...prev, streamUrl: res.streamUrl }));
+            return res.streamUrl;
+          }
+          return null;
+        })
+        .catch(() => null)
+        .finally(() => {
+          ticketRefreshPromiseRef.current = null;
+        });
+      ticketRefreshPromiseRef.current = p;
+      return p;
+    },
+    [room.movieId, room.code, room.streamUrl]
+  );
+
+  // Background tab / visibility recovery: renew approaching/expired ticket & recover stalled stream
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      void ensureFreshStreamTicket(false).then((freshUrl) => {
+        const v = videoRef.current;
+        if (!v) return;
+        const wasPlaying = playbackRef.current.isPlaying;
+        if (v.error || videoError) {
+          const resumeAt = Math.max(
+            0,
+            Math.floor(
+              (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
+                (Number.isFinite(v.currentTime) ? v.currentTime : displayTime)
+            )
+          );
+          opCoordinatorRef.current?.start({
+            type: 'session_recover',
+            targetPositionSec: resumeAt,
+            targetAudioTrackIdx: selectedAudioTrackIdx,
+            wasPlaying,
+          });
+          setVideoError(null);
+          setBuffering(true);
+          if (audioCompatModeRef.current) {
+            compatStartSecRef.current = resumeAt;
+            setCompatStartSec(resumeAt);
+          }
+          if (freshUrl) {
+            v.load();
+          }
+        }
+      });
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [displayTime, ensureFreshStreamTicket, selectedAudioTrackIdx, videoError]);
+
   const handleSeek = (newPos: number) => {
     const maxDur = videoDuration || playback.durationSec || 48;
     const clamped = Math.min(maxDur, Math.max(0, newPos));
     setDisplayTime(clamped);
     bufferControllerRef.current?.onSeekStart();
+    void ensureFreshStreamTicket(false);
 
     // Coalesce rapid consecutive seeks (e.g. 20:00 -> 35:00) so obsolete seeks are cancelled
     if (rapidSeekTimerRef.current !== null) {
@@ -1300,9 +1379,27 @@ export function WatchPartyRoom({
         0,
         Math.floor(
           (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
-            (video?.currentTime ?? displayTime)
+            (video && Number.isFinite(video.currentTime) ? video.currentTime : displayTime)
         )
       );
+      const wasPlaying = Boolean(
+        video ? !video.paused || playbackRef.current.isPlaying : playbackRef.current.isPlaying
+      );
+
+      // Pause video immediately while switching audio so video never advances ahead of audio
+      if (video && !video.paused) {
+        video.pause();
+      }
+      bufferControllerRef.current?.onSeekStart();
+      opCoordinatorRef.current?.start({
+        type: 'audio_switch',
+        targetPositionSec: resumeAt,
+        targetAudioTrackIdx: nextIdx,
+        wasPlaying,
+        label: matched?.label ?? label,
+      });
+      void ensureFreshStreamTicket(false);
+
       setSelectedAudioTrackIdx(nextIdx);
       setSelectedLanguage(matched?.label ?? label);
       setNativeAudioTracks(
@@ -1315,13 +1412,14 @@ export function WatchPartyRoom({
       );
       if (audioCompatModeRef.current || probedAudioTracks.length > 1) {
         initialSyncedRef.current = false;
+        compatStartSecRef.current = resumeAt;
+        lastCompatSeekAtRef.current = Date.now();
         setCompatStartSec(resumeAt);
         setAudioCompatMode(true);
         setBuffering(true);
       }
       setShowLanguageMenu(false);
       void api.setRoomLanguage(room.code, matched?.label ?? label).catch(() => {});
-      onNotify(`Audio track switched to ${matched?.label ?? label}.`);
       return;
     }
 
@@ -1522,7 +1620,29 @@ export function WatchPartyRoom({
         setVideoError(null);
         syncVideoElement(playbackRef.current, true);
       }}
-      onCanPlay={() => setBuffering(false)}
+      onCanPlay={(e) => {
+        setBuffering(false);
+        const v = e.currentTarget;
+        const pendingOp = opCoordinatorRef.current?.getActive();
+        if (pendingOp && (pendingOp.type === 'audio_switch' || pendingOp.type === 'session_recover')) {
+          if (pendingOp.targetAudioTrackIdx === selectedAudioTrackIdx) {
+            const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
+            if (completed) {
+              if (!audioCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
+                v.currentTime = completed.targetPositionSec;
+              }
+              if (completed.wasPlaying && v.paused) {
+                void v.play().catch(() => {});
+              } else if (!completed.wasPlaying && !v.paused) {
+                v.pause();
+              }
+              if (completed.type === 'audio_switch' && completed.label) {
+                onNotify(`Audio track switched to ${completed.label}.`);
+              }
+            }
+          }
+        }
+      }}
       onLoadedData={(e) => {
         setBuffering(false);
         if (e.currentTarget.videoWidth > 0 && e.currentTarget.readyState >= 2) {
@@ -1582,22 +1702,46 @@ export function WatchPartyRoom({
         setBuffering(false);
         setHasDecodedFrame(false);
         setPlayerState('failed');
-        const fallbackMsg =
-          room.movie.sourceType === 'drive'
-            ? 'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.'
-            : 'Video stream encountered an error. Click Retry Stream to recover.';
-        setVideoError(fallbackMsg);
+        setVideoError('Temporary stream interruption. Checking playback authorization...');
         if (effectiveStreamUrl) {
-          void fetch(effectiveStreamUrl, { headers: { Range: 'bytes=0-0' } })
+          const probeInit: RequestInit = audioCompatModeRef.current
+            ? { method: 'HEAD' }
+            : { headers: { Range: 'bytes=0-0' } };
+          void fetch(effectiveStreamUrl, probeInit)
             .then(async (resp) => {
-              if (!resp.ok && resp.status !== 206) {
+              if (resp.status === 401 || resp.status === 403) {
                 const payload = (await resp.json().catch(() => null)) as { error?: string; code?: string } | null;
+                if (
+                  (resp.status === 401 || payload?.code === 'STREAM_TICKET_EXPIRED') &&
+                  !ticketRecoveryTriedRef.current
+                ) {
+                  ticketRecoveryTriedRef.current = true;
+                  const renewed = await ensureFreshStreamTicket(true);
+                  if (renewed) {
+                    setVideoError(null);
+                    setBuffering(true);
+                    setPlayerState('loading');
+                    window.setTimeout(() => videoRef.current?.load(), 30);
+                    return;
+                  }
+                }
                 if (payload?.code === 'DRIVE_DISCONNECTED') {
                   setPlayerState('disconnected');
+                  setVideoError(
+                    payload.error ||
+                      'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.'
+                  );
+                  return;
                 }
-                if (payload?.error) {
-                  setVideoError(payload.error);
-                }
+                setVideoError(
+                  payload?.error || 'Stream authorization could not be verified. Click Retry Stream.'
+                );
+              } else if (!resp.ok && resp.status !== 206) {
+                const payload = (await resp.json().catch(() => null)) as { error?: string; code?: string } | null;
+                setVideoError(
+                  payload?.error ||
+                    `Temporary streaming error (${resp.status}). Click Retry Stream to resume.`
+                );
               } else {
                 await resp.body?.cancel().catch(() => {});
                 // Stream endpoint returned 200/206: Drive IS connected, so browser failed on container/codec (e.g. MKV/DDP)
@@ -1611,7 +1755,9 @@ export function WatchPartyRoom({
                 setVideoError('Media stream format is unsupported in this browser. Click Retry Stream to transcode.');
               }
             })
-            .catch(() => {});
+            .catch(() => {
+              setVideoError('Temporary network interruption. Click Retry Stream to resume.');
+            });
         }
       }}
       className="h-full w-full object-contain"
@@ -1801,7 +1947,29 @@ export function WatchPartyRoom({
                 setBuffering(false);
                 syncVideoElement(playbackRef.current, true);
               }}
-              onCanPlay={() => setBuffering(false)}
+              onCanPlay={(e) => {
+        setBuffering(false);
+        const v = e.currentTarget;
+        const pendingOp = opCoordinatorRef.current?.getActive();
+        if (pendingOp && (pendingOp.type === 'audio_switch' || pendingOp.type === 'session_recover')) {
+          if (pendingOp.targetAudioTrackIdx === selectedAudioTrackIdx) {
+            const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
+            if (completed) {
+              if (!audioCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
+                v.currentTime = completed.targetPositionSec;
+              }
+              if (completed.wasPlaying && v.paused) {
+                void v.play().catch(() => {});
+              } else if (!completed.wasPlaying && !v.paused) {
+                v.pause();
+              }
+              if (completed.type === 'audio_switch' && completed.label) {
+                onNotify(`Audio track switched to ${completed.label}.`);
+              }
+            }
+          }
+        }
+      }}
               onLoadedData={() => setBuffering(false)}
               onPlaying={() => setBuffering(false)}
               onWaiting={() => {
