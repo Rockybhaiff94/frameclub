@@ -128,6 +128,7 @@ import {
   cancelStreamsForMovie,
   cancelStreamsForRoom,
   fetchGoogleDriveFileMeta,
+  generatePreviewFrame,
   getCachedMediaProbe,
   listGoogleDriveVideos,
   probeMediaStreams,
@@ -4425,6 +4426,169 @@ export async function createApp() {
       console.error('Stream proxy error:', error);
       if (!res.headersSent) {
         res.status(500).json({ error: 'Streaming failed.' });
+      }
+    }
+  });
+
+  // Low-resolution JPEG thumbnail preview at a quantized timestamp for seek-bar hover previews
+  app.get('/api/movies/:id/preview-frame', async (req, res) => {
+    try {
+      const movieId = Number.parseInt(String(req.params.id), 10);
+      const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
+      if (!Number.isFinite(movieId) || !ticket) {
+        res.status(401).json({ error: 'Missing streaming authorization ticket.' });
+        return;
+      }
+
+      const ticketCheck = verifyStreamTicketDetailed(ticket, movieId);
+      if (!ticketCheck.ok) {
+        res.status(ticketCheck.reason === 'expired' ? 401 : 403).json({
+          code: ticketCheck.reason === 'expired' ? 'STREAM_TICKET_EXPIRED' : 'INVALID_STREAM_TICKET',
+          error: 'Invalid or expired streaming ticket.',
+        });
+        return;
+      }
+      const verified = ticketCheck.payload;
+      const tSec = Math.max(0, Number.parseFloat(String(req.query.t ?? '0')) || 0);
+
+      if (!resolveFfmpegBinary()) {
+        const backendOrigin = (
+          process.env.BACKEND_PUBLIC_URL || 'https://frameclub-backend.onrender.com'
+        ).replace(/\/+$/, '');
+        if (backendOrigin && req.headers['x-fc-transcode-hop'] !== '1') {
+          try {
+            const targetUrl = `${backendOrigin}/api/movies/${movieId}/preview-frame?ticket=${encodeURIComponent(ticket)}&t=${tSec}`;
+            const upstream = await fetch(targetUrl, {
+              headers: { 'x-fc-transcode-hop': '1' },
+            });
+            if (upstream.ok) {
+              const ab = await upstream.arrayBuffer();
+              res.status(200);
+              res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/jpeg');
+              res.setHeader('Cache-Control', 'private, max-age=300');
+              res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+              res.send(Buffer.from(ab));
+              return;
+            }
+          } catch {
+            // fall through to 503
+          }
+        }
+        res.status(503).json({ error: 'Preview frame extractor unavailable.' });
+        return;
+      }
+
+      const resolvePreviewSource = async (): Promise<TranscodeSource | null> => {
+        const resolveDriveSource = async (
+          ownerUserId: number,
+          ownerUid: string | undefined,
+          googleAccountId: number | null | undefined,
+          driveFileId: string
+        ): Promise<TranscodeSource | null> => {
+          if (!fallbackStore.getUserById(ownerUserId) && ownerUid) {
+            await hydrateUserFromSupabase(ownerUid);
+          }
+          const resolvedUser =
+            fallbackStore.getUserById(ownerUserId) ??
+            (ownerUid ? fallbackStore.usersByUid.get(ownerUid) : undefined);
+          const memMovie = fallbackStore.movies.get(movieId);
+          if (memMovie && fallbackStore.getMovieMediaSourceStatus(memMovie) === 'disconnected') {
+            return null;
+          }
+          let effectiveUserId = resolvedUser?.id ?? ownerUserId;
+          let resolved = await resolveValidDriveAccessToken(effectiveUserId, googleAccountId);
+          if (!resolved) {
+            const pubFallback = await resolvePublicDriveTokenFallback(driveFileId);
+            if (pubFallback) {
+              effectiveUserId = pubFallback.ownerId;
+              resolved = pubFallback.resolved;
+            }
+          }
+          if (!resolved) return null;
+          return {
+            type: 'drive',
+            driveFileId,
+            accessToken: resolved.accessToken,
+            refreshAccessToken: async () => {
+              const refreshed = await resolveValidDriveAccessToken(
+                effectiveUserId,
+                resolved.accountId,
+                true
+              );
+              return refreshed?.accessToken ?? null;
+            },
+          };
+        };
+
+        const resolveOpenOrLocal = (id: number, slug: string): TranscodeSource => {
+          const remote =
+            fallbackStore.customStreamUrls.get(id) ?? OPEN_CINEMA_STREAM_MAP.get(slug);
+          if (remote) return { type: 'remote', url: remote.url };
+          return {
+            type: 'local',
+            filePath: path.resolve(process.cwd(), 'public', 'media', 'cinema_reel.mp4'),
+          };
+        };
+
+        if (isUsingFallbackStore()) {
+          const movie = fallbackStore.movies.get(movieId);
+          if (movie?.revokedAt) return null;
+          if (movie && movie.sourceType === 'drive' && movie.driveFileRecordId) {
+            const dFile = fallbackStore.driveFiles.get(movie.driveFileRecordId);
+            if (!dFile || !dFile.sharingAuthorized || !dFile.canDownload) return null;
+            return resolveDriveSource(
+              dFile.ownerUserId,
+              verified.ownerUid,
+              dFile.googleAccountId,
+              dFile.driveFileId
+            );
+          }
+          if (!movie && verified.driveFileId && verified.ownerUid) {
+            return resolveDriveSource(0, verified.ownerUid, null, verified.driveFileId);
+          }
+          if (!movie) return null;
+          return resolveOpenOrLocal(movie.id, movie.slug);
+        }
+
+        const [movie] = await db.select().from(movies).where(eq(movies.id, movieId)).limit(1);
+        if (!movie || movie.revokedAt) return null;
+        if (movie.sourceType === 'drive' && movie.driveFileRecordId) {
+          const [dFile] = await db
+            .select()
+            .from(driveFiles)
+            .where(eq(driveFiles.id, movie.driveFileRecordId))
+            .limit(1);
+          if (!dFile || !dFile.sharingAuthorized || !dFile.canDownload) return null;
+          return resolveDriveSource(
+            dFile.ownerUserId,
+            verified.ownerUid,
+            dFile.googleAccountId,
+            dFile.driveFileId
+          );
+        }
+        return resolveOpenOrLocal(movie.id, movie.slug);
+      };
+
+      const source = await resolvePreviewSource();
+      if (!source) {
+        res.status(404).json({ error: 'Preview source unavailable.' });
+        return;
+      }
+
+      const jpeg = await generatePreviewFrame(source, tSec, `movie:${movieId}`);
+      if (!jpeg) {
+        res.status(503).json({ error: 'Preview frame busy or unavailable.' });
+        return;
+      }
+      res.status(200);
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.send(jpeg);
+    } catch (error) {
+      console.error('Preview frame error:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Preview frame generation failed.' });
       }
     }
   });

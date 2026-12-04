@@ -48,6 +48,7 @@ import { EmojiGlyph, RichEmojiText } from './RichEmojiText';
 import { EmojiPickerPopover } from './EmojiPickerPopover';
 import { MembersSidePanel } from './MembersSidePanel';
 import { getVolumeIconTier } from '../lib/audioPrefs';
+import { SeekPreviewTooltip, useSeekPreview } from './SeekPreviewTooltip';
 
 export interface FloatingReactionItem {
   id: string;
@@ -91,6 +92,7 @@ interface ImmersiveWatchPlayerProps {
   chatSending?: boolean;
   chatError?: string | null;
   overlayDurationMs?: number;
+  previewUrlBase?: string | null;
   videoNode?: ReactNode;
   onBack: () => void;
   onToggleFullscreen: () => void;
@@ -128,6 +130,7 @@ export function ImmersiveWatchPlayer({
   playback,
   displayTime,
   videoDuration,
+  previewUrlBase,
   volume,
   muted,
   needsUnmutePrompt,
@@ -354,6 +357,7 @@ export function ImmersiveWatchPlayer({
 
   const progressMax = Math.max(videoDuration || room.movie.durationSec || 1, 1);
   const progressClamped = Math.min(progressMax, Math.max(0, displayTime));
+  const seekPreview = useSeekPreview(progressMax, previewUrlBase);
 
   const hostParticipant = useMemo(
     () => participants.find((p) => p.userId === room.hostUserId) ?? null,
@@ -609,17 +613,27 @@ export function ImmersiveWatchPlayer({
           <span className="w-12 text-right font-mono text-[11px] font-semibold text-[#FFFDF8]">
             {formatTimecode(progressClamped)}
           </span>
-          <input
-            type="range"
-            min={0}
-            max={progressMax}
-            step={1}
-            value={progressClamped}
-            disabled={!isHost}
-            onChange={(e) => onSeekTo(Number(e.target.value))}
-            aria-label="Playback progress"
-            className="h-1.5 flex-1 cursor-pointer accent-[#E04332] disabled:cursor-default disabled:opacity-80"
-          />
+          <div
+            className="relative flex flex-1 items-center"
+            onMouseMove={seekPreview.handleMouseMove}
+            onMouseLeave={seekPreview.handleMouseLeave}
+          >
+            <SeekPreviewTooltip
+              hover={seekPreview.hover}
+              imageUrl={seekPreview.previewImageUrl}
+            />
+            <input
+              type="range"
+              min={0}
+              max={progressMax}
+              step={1}
+              value={progressClamped}
+              disabled={!isHost}
+              onChange={(e) => onSeekTo(Number(e.target.value))}
+              aria-label="Playback progress"
+              className="h-1.5 flex-1 cursor-pointer accent-[#E04332] disabled:cursor-default disabled:opacity-80"
+            />
+          </div>
           <span className="w-12 font-mono text-[11px] font-semibold text-white/75">
             {formatTimecode(progressMax)}
           </span>

@@ -93,3 +93,43 @@ test('verifyStreamTicketDetailed distinguishes expired tickets from tampered/rev
   assert.equal(isTicketExpiringSoon(url, Date.now(), 180), false);
   assert.equal(isTicketExpiringSoon(url, expMs! - 60_000, 180), true);
 });
+
+test('PlaybackOperationCoordinator coordinates seek pause-until-ready and preserves wasPlaying', () => {
+  const coord = new PlaybackOperationCoordinator();
+  // Rapid seek 1 while playing -> records wasPlaying: true
+  const s1 = coord.start({
+    type: 'seek',
+    targetPositionSec: 120,
+    targetAudioTrackIdx: 0,
+    wasPlaying: true,
+  });
+  // Rapid seek 2 supersedes seek 1 while preserving original wasPlaying
+  const existing = coord.getActive();
+  const preservedPlaying = existing?.type === 'seek' ? existing.wasPlaying : false;
+  const s2 = coord.start({
+    type: 'seek',
+    targetPositionSec: 360,
+    targetAudioTrackIdx: 0,
+    wasPlaying: preservedPlaying,
+  });
+  assert.equal(coord.isCurrent(s1.opId), false);
+  assert.equal(coord.isCurrent(s2.opId), true);
+  assert.equal(coord.complete(s1.opId), null);
+
+  const completed = coord.complete(s2.opId);
+  assert.ok(completed);
+  assert.equal(completed.type, 'seek');
+  assert.equal(completed.targetPositionSec, 360);
+  assert.equal(completed.wasPlaying, true);
+
+  // Seek while paused -> must stay paused when completed
+  const s3 = coord.start({
+    type: 'seek',
+    targetPositionSec: 500,
+    targetAudioTrackIdx: 0,
+    wasPlaying: false,
+  });
+  const completedPaused = coord.complete(s3.opId);
+  assert.ok(completedPaused);
+  assert.equal(completedPaused.wasPlaying, false);
+});

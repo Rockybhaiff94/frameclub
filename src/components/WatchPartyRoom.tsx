@@ -40,6 +40,7 @@ import type {
   WatchRoomDetail,
 } from '../types';
 import { api, ApiError, getAuthToken } from '../lib/api';
+import { SeekPreviewTooltip, useSeekPreview } from './SeekPreviewTooltip';
 import {
   loadUserEmojiPrefs,
   recordEmojiUsage,
@@ -323,8 +324,9 @@ export function WatchPartyRoom({
       const video = videoRef.current;
       if (!video) return;
 
-      // Never fight an active audio-track switch; onCanPlay completes it with preserved play/pause state
-      if (opCoordinatorRef.current?.getActive()?.type === 'audio_switch') {
+      // Never fight an active audio-track switch or session recovery; onCanPlay completes it with preserved play/pause state
+      const activeOpType = opCoordinatorRef.current?.getActive()?.type;
+      if (activeOpType === 'audio_switch' || activeOpType === 'session_recover') {
         return;
       }
 
@@ -430,7 +432,15 @@ export function WatchPartyRoom({
       }
 
       if (state.isPlaying) {
-        if (video.paused) {
+        const hasPendingSeek = opCoordinatorRef.current?.getActive()?.type === 'seek';
+        if (video.readyState < 3 || hasPendingSeek) {
+          // Keep video paused while initial load or target seek position is still buffering;
+          // onCanPlay will automatically start/resume playback once readyState >= 3.
+          if (!video.paused) {
+            video.pause();
+          }
+          setBuffering(true);
+        } else if (video.paused) {
           video.volume = volumeRef.current;
           video.muted = userExplicitlyMutedRef.current;
           video
@@ -1060,6 +1070,19 @@ export function WatchPartyRoom({
     const clamped = Math.min(maxDur, Math.max(0, newPos));
     const nowMs = Date.now();
     localCommandGuardUntilRef.current = nowMs + 2500;
+    const existingOp = opCoordinatorRef.current?.getActive();
+    const video = videoRef.current;
+    // Preserve original play intent across rapid consecutive seeks
+    const wasPlaying =
+      existingOp?.type === 'seek'
+        ? existingOp.wasPlaying
+        : Boolean(playbackRef.current.isPlaying || (video && !video.paused));
+
+    if (video && !video.paused) {
+      video.pause();
+    }
+    setBuffering(true);
+
     const nextState: PlaybackSnapshot = {
       ...playbackRef.current,
       positionSec: clamped,
@@ -1069,6 +1092,12 @@ export function WatchPartyRoom({
     lastAppliedPlaybackTsRef.current = nowMs;
     setDisplayTime(clamped);
     bufferControllerRef.current?.onSeekStart();
+    opCoordinatorRef.current?.start({
+      type: 'seek',
+      targetPositionSec: clamped,
+      targetAudioTrackIdx: selectedAudioTrackIdx,
+      wasPlaying,
+    });
     opCoordinatorRef.current?.transition('SEEKING', 'user_seek', { targetSec: clamped });
     void ensureFreshStreamTicket(false);
 
@@ -1619,6 +1648,20 @@ export function WatchPartyRoom({
   const isSourceUnavailable =
     room.movie.mediaSourceStatus === 'disconnected' || !room.streamUrl;
 
+  const previewUrlBase = useMemo(() => {
+    if (isSourceUnavailable || !room.streamUrl) return null;
+    const isVercelWebsite =
+      typeof window !== 'undefined' &&
+      !discord.inDiscord &&
+      window.location.hostname.endsWith('.vercel.app');
+    const target = isVercelWebsite
+      ? `https://frameclub-backend.onrender.com${room.streamUrl}`
+      : baseStreamPath;
+    return target.replace(/\/stream(\?|$)/, '/preview-frame$1');
+  }, [baseStreamPath, discord.inDiscord, isSourceUnavailable, room.streamUrl]);
+
+  const seekPreview = useSeekPreview(effectiveDuration, previewUrlBase);
+
   useEffect(() => {
     setHasDecodedFrame(false);
     if (!isSourceUnavailable) {
@@ -1727,6 +1770,29 @@ export function WatchPartyRoom({
         setBuffering(false);
         const v = e.currentTarget;
         const pendingOp = opCoordinatorRef.current?.getActive();
+        if (pendingOp && pendingOp.type === 'seek') {
+          const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
+          if (completed) {
+            if (!audioCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
+              v.currentTime = completed.targetPositionSec;
+            }
+            if (completed.wasPlaying && playbackRef.current.isPlaying && v.paused) {
+              v.volume = volumeRef.current;
+              v.muted = userExplicitlyMutedRef.current;
+              void v
+                .play()
+                .then(() => {
+                  setNeedsUnmutePrompt(false);
+                })
+                .catch(() => {
+                  setNeedsUnmutePrompt(true);
+                });
+            } else if ((!completed.wasPlaying || !playbackRef.current.isPlaying) && !v.paused) {
+              v.pause();
+            }
+          }
+          return;
+        }
         if (pendingOp && (pendingOp.type === 'audio_switch' || pendingOp.type === 'session_recover')) {
           if (pendingOp.targetAudioTrackIdx === selectedAudioTrackIdx) {
             const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
@@ -1735,7 +1801,16 @@ export function WatchPartyRoom({
                 v.currentTime = completed.targetPositionSec;
               }
               if (completed.wasPlaying && v.paused) {
-                void v.play().catch(() => {});
+                v.volume = volumeRef.current;
+                v.muted = userExplicitlyMutedRef.current;
+                void v
+                  .play()
+                  .then(() => {
+                    setNeedsUnmutePrompt(false);
+                  })
+                  .catch(() => {
+                    setNeedsUnmutePrompt(true);
+                  });
               } else if (!completed.wasPlaying && !v.paused) {
                 v.pause();
               }
@@ -1743,6 +1818,40 @@ export function WatchPartyRoom({
                 onNotify(`Audio track switched to ${completed.label}.`);
               }
             }
+          }
+          return;
+        }
+        // Automatically start/resume playback once initial buffering/sync finishes
+        if (playbackRef.current.isPlaying && v.paused && !videoError && !isSourceUnavailable) {
+          v.volume = volumeRef.current;
+          v.muted = userExplicitlyMutedRef.current;
+          void v
+            .play()
+            .then(() => {
+              setNeedsUnmutePrompt(false);
+            })
+            .catch(() => {
+              setNeedsUnmutePrompt(true);
+            });
+        }
+      }}
+      onSeeked={(e) => {
+        const v = e.currentTarget;
+        const pendingOp = opCoordinatorRef.current?.getActive();
+        if (pendingOp && pendingOp.type === 'seek' && v.readyState >= 3) {
+          setBuffering(false);
+          const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
+          if (completed && completed.wasPlaying && playbackRef.current.isPlaying && v.paused) {
+            v.volume = volumeRef.current;
+            v.muted = userExplicitlyMutedRef.current;
+            void v
+              .play()
+              .then(() => {
+                setNeedsUnmutePrompt(false);
+              })
+              .catch(() => {
+                setNeedsUnmutePrompt(true);
+              });
           }
         }
       }}
@@ -2054,6 +2163,29 @@ export function WatchPartyRoom({
         setBuffering(false);
         const v = e.currentTarget;
         const pendingOp = opCoordinatorRef.current?.getActive();
+        if (pendingOp && pendingOp.type === 'seek') {
+          const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
+          if (completed) {
+            if (!audioCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
+              v.currentTime = completed.targetPositionSec;
+            }
+            if (completed.wasPlaying && playbackRef.current.isPlaying && v.paused) {
+              v.volume = volumeRef.current;
+              v.muted = userExplicitlyMutedRef.current;
+              void v
+                .play()
+                .then(() => {
+                  setNeedsUnmutePrompt(false);
+                })
+                .catch(() => {
+                  setNeedsUnmutePrompt(true);
+                });
+            } else if ((!completed.wasPlaying || !playbackRef.current.isPlaying) && !v.paused) {
+              v.pause();
+            }
+          }
+          return;
+        }
         if (pendingOp && (pendingOp.type === 'audio_switch' || pendingOp.type === 'session_recover')) {
           if (pendingOp.targetAudioTrackIdx === selectedAudioTrackIdx) {
             const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
@@ -2062,7 +2194,16 @@ export function WatchPartyRoom({
                 v.currentTime = completed.targetPositionSec;
               }
               if (completed.wasPlaying && v.paused) {
-                void v.play().catch(() => {});
+                v.volume = volumeRef.current;
+                v.muted = userExplicitlyMutedRef.current;
+                void v
+                  .play()
+                  .then(() => {
+                    setNeedsUnmutePrompt(false);
+                  })
+                  .catch(() => {
+                    setNeedsUnmutePrompt(true);
+                  });
               } else if (!completed.wasPlaying && !v.paused) {
                 v.pause();
               }
@@ -2070,6 +2211,40 @@ export function WatchPartyRoom({
                 onNotify(`Audio track switched to ${completed.label}.`);
               }
             }
+          }
+          return;
+        }
+        // Automatically start/resume playback once initial buffering/sync finishes
+        if (playbackRef.current.isPlaying && v.paused && !videoError && !isSourceUnavailable) {
+          v.volume = volumeRef.current;
+          v.muted = userExplicitlyMutedRef.current;
+          void v
+            .play()
+            .then(() => {
+              setNeedsUnmutePrompt(false);
+            })
+            .catch(() => {
+              setNeedsUnmutePrompt(true);
+            });
+        }
+      }}
+      onSeeked={(e) => {
+        const v = e.currentTarget;
+        const pendingOp = opCoordinatorRef.current?.getActive();
+        if (pendingOp && pendingOp.type === 'seek' && v.readyState >= 3) {
+          setBuffering(false);
+          const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
+          if (completed && completed.wasPlaying && playbackRef.current.isPlaying && v.paused) {
+            v.volume = volumeRef.current;
+            v.muted = userExplicitlyMutedRef.current;
+            void v
+              .play()
+              .then(() => {
+                setNeedsUnmutePrompt(false);
+              })
+              .catch(() => {
+                setNeedsUnmutePrompt(true);
+              });
           }
         }
       }}
@@ -2271,6 +2446,7 @@ export function WatchPartyRoom({
                   audioDiagnostic={audioDiagnostic}
                   buffering={buffering}
                   videoError={videoError}
+                  previewUrlBase={previewUrlBase}
                   participants={participants}
                   messages={messages}
                   reactions={reactions}
@@ -2399,17 +2575,27 @@ export function WatchPartyRoom({
                 <span className="w-12 font-mono text-xs font-semibold tabular-nums text-[#1C1917]">
                   {formatTimecode(displayTime)}
                 </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={effectiveDuration}
-                  step={0.5}
-                  value={Math.min(effectiveDuration, displayTime)}
-                  disabled={!isHost}
-                  onChange={(e) => handleSeek(Number(e.target.value))}
-                  aria-label="Movie playback timeline"
-                  className="cinema-range flex-1 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
-                />
+                <div
+                  className="relative flex flex-1 items-center"
+                  onMouseMove={seekPreview.handleMouseMove}
+                  onMouseLeave={seekPreview.handleMouseLeave}
+                >
+                  <SeekPreviewTooltip
+                    hover={seekPreview.hover}
+                    imageUrl={seekPreview.previewImageUrl}
+                  />
+                  <input
+                    type="range"
+                    min={0}
+                    max={effectiveDuration}
+                    step={0.5}
+                    value={Math.min(effectiveDuration, displayTime)}
+                    disabled={!isHost}
+                    onChange={(e) => handleSeek(Number(e.target.value))}
+                    aria-label="Movie playback timeline"
+                    className="cinema-range flex-1 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+                  />
+                </div>
                 <span className="w-12 text-right font-mono text-xs tabular-nums text-[#57534E]">
                   {formatTimecode(effectiveDuration)}
                 </span>

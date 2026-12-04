@@ -1473,3 +1473,194 @@ export function streamTranscodedAacStream(
   })();
   return true;
 }
+
+interface PreviewFrameCacheEntry {
+  jpeg: Buffer;
+  expiresAt: number;
+}
+
+const PREVIEW_FRAME_TTL_MS = 10 * 60 * 1000;
+const PREVIEW_FRAME_MAX_ENTRIES = 120;
+const PREVIEW_FRAME_MAX_BYTES = 8 * 1024 * 1024;
+const PREVIEW_QUANTIZE_SEC = 10;
+const previewFrameCache = new Map<string, PreviewFrameCacheEntry>();
+const inFlightPreviewFrames = new Map<string, Promise<Buffer | null>>();
+let previewFrameCacheBytes = 0;
+let activePreviewGenerations = 0;
+const MAX_PREVIEW_CONCURRENCY = 1;
+
+function quantizePreviewSecond(timeSec: number): number {
+  const safe = Math.max(0, Number.isFinite(timeSec) ? timeSec : 0);
+  return Math.floor(safe / PREVIEW_QUANTIZE_SEC) * PREVIEW_QUANTIZE_SEC;
+}
+
+function getCachedPreviewFrame(key: string): Buffer | null {
+  const entry = previewFrameCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    previewFrameCacheBytes -= entry.jpeg.length;
+    previewFrameCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  previewFrameCache.delete(key);
+  previewFrameCache.set(key, entry);
+  return entry.jpeg;
+}
+
+function setCachedPreviewFrame(key: string, jpeg: Buffer): void {
+  const existing = previewFrameCache.get(key);
+  if (existing) {
+    previewFrameCacheBytes -= existing.jpeg.length;
+    previewFrameCache.delete(key);
+  }
+  while (
+    previewFrameCache.size > 0 &&
+    (previewFrameCache.size >= PREVIEW_FRAME_MAX_ENTRIES ||
+      previewFrameCacheBytes + jpeg.length > PREVIEW_FRAME_MAX_BYTES)
+  ) {
+    const oldestKey = previewFrameCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = previewFrameCache.get(oldestKey);
+    if (oldest) previewFrameCacheBytes -= oldest.jpeg.length;
+    previewFrameCache.delete(oldestKey);
+  }
+  previewFrameCache.set(key, {
+    jpeg,
+    expiresAt: Date.now() + PREVIEW_FRAME_TTL_MS,
+  });
+  previewFrameCacheBytes += jpeg.length;
+}
+
+/**
+ * Extracts a single low-resolution JPEG thumbnail at a 10-second quantized timestamp
+ * using FFmpeg and the shared loopback HTTP Range proxy (which caches MKV headers/Cues).
+ * Bounded by an 8 MB LRU cache and MAX_PREVIEW_CONCURRENCY = 1 so playback is never starved.
+ */
+export async function generatePreviewFrame(
+  source: TranscodeSource,
+  timeSec: number,
+  cachePrefix = 'movie'
+): Promise<Buffer | null> {
+  const qSec = quantizePreviewSecond(timeSec);
+  const key = `${cachePrefix}:${qSec}`;
+  const cached = getCachedPreviewFrame(key);
+  if (cached) return cached;
+
+  const existingFlight = inFlightPreviewFrames.get(key);
+  if (existingFlight) return existingFlight;
+
+  const ffmpegBin = resolveFfmpegBinary();
+  if (!ffmpegBin) return null;
+
+  // Never starve active video playback with concurrent preview extraction
+  if (activePreviewGenerations >= MAX_PREVIEW_CONCURRENCY) {
+    return null;
+  }
+
+  const task = (async (): Promise<Buffer | null> => {
+    activePreviewGenerations += 1;
+    const ac = new AbortController();
+    const timeout = setTimeout(() => ac.abort(), 12_000);
+    let closeLoopback: (() => void) | null = null;
+    try {
+      let inputTarget: string;
+      let isLoopback = false;
+      if (source.type === 'local') {
+        inputTarget = source.filePath;
+      } else {
+        const loopback = await startLoopbackRangeProxy(source, ac.signal);
+        inputTarget = loopback.url;
+        closeLoopback = loopback.close;
+        isLoopback = true;
+      }
+
+      const args = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-noaccurate_seek',
+        '-ss',
+        String(qSec),
+        '-i',
+        inputTarget,
+        '-frames:v',
+        '1',
+        '-vf',
+        'scale=160:-2',
+        '-q:v',
+        '6',
+        '-f',
+        'image2',
+        'pipe:1',
+      ];
+
+      const jpeg = await new Promise<Buffer | null>((resolve) => {
+        const proc = spawn(ffmpegBin, args, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          ...(isLoopback
+            ? {
+                env: {
+                  ...process.env,
+                  HTTP_PROXY: '',
+                  HTTPS_PROXY: '',
+                  http_proxy: '',
+                  https_proxy: '',
+                  NO_PROXY: '127.0.0.1,localhost',
+                },
+              }
+            : {}),
+        });
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const finish = (buf: Buffer | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(buf);
+        };
+        const onAbort = () => {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          finish(null);
+        };
+        ac.signal.addEventListener('abort', onAbort, { once: true });
+
+        proc.stdout?.on('data', (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
+        proc.on('close', (code) => {
+          ac.signal.removeEventListener('abort', onAbort);
+          const out = Buffer.concat(chunks);
+          if (code === 0 && out.length > 0) {
+            finish(out);
+          } else {
+            finish(null);
+          }
+        });
+        proc.on('error', () => {
+          ac.signal.removeEventListener('abort', onAbort);
+          finish(null);
+        });
+      });
+
+      if (jpeg && jpeg.length > 0) {
+        setCachedPreviewFrame(key, jpeg);
+        return jpeg;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeout);
+      if (closeLoopback) closeLoopback();
+      activePreviewGenerations = Math.max(0, activePreviewGenerations - 1);
+      inFlightPreviewFrames.delete(key);
+    }
+  })();
+
+  inFlightPreviewFrames.set(key, task);
+  return task;
+}

@@ -234,3 +234,69 @@ test('Loopback Range proxy caches headers and preempts superseded FFmpeg seeks d
   appServer.close();
   srcServer.close();
 });
+
+test('generatePreviewFrame extracts JPEG and serves subsequent quantized requests from cache', async () => {
+  const { generatePreviewFrame, resolveFfmpegBinary } = await import('../server/driveProxy');
+  const ffmpeg = resolveFfmpegBinary();
+  if (!ffmpeg) return;
+
+  const http = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const gen = spawn(ffmpeg, [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc=duration=12:size=320x180:rate=12',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'ultrafast',
+    '-f',
+    'matroska',
+    'pipe:1',
+  ]);
+  const chunks: Buffer[] = [];
+  gen.stdout.on('data', (c: Buffer) => chunks.push(c));
+  await new Promise((r) => gen.on('close', r));
+  const mkv = Buffer.concat(chunks);
+
+  let upstreamRequests = 0;
+  const srcServer = http.createServer((req, res) => {
+    upstreamRequests += 1;
+    const range = req.headers.range;
+    if (range) {
+      const m = /bytes=(\d+)-(\d*)/.exec(range);
+      const start = Number(m?.[1] || 0);
+      const end = m?.[2] ? Math.min(Number(m[2]), mkv.length - 1) : mkv.length - 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${mkv.length}`,
+        'Content-Length': String(end - start + 1),
+        'Accept-Ranges': 'bytes',
+      });
+      res.end(mkv.subarray(start, end + 1));
+    } else {
+      res.writeHead(200, { 'Content-Length': String(mkv.length), 'Accept-Ranges': 'bytes' });
+      res.end(mkv);
+    }
+  });
+  await new Promise<void>((r) => srcServer.listen(0, '127.0.0.1', r));
+  const srcPort = (srcServer.address() as { port: number }).port;
+  const mediaUrl = `http://127.0.0.1:${srcPort}/preview-test.mkv`;
+
+  const jpeg1 = await generatePreviewFrame({ type: 'remote', url: mediaUrl }, 3, 'test-preview');
+  assert.ok(jpeg1 && jpeg1.length > 100, 'Expected non-empty JPEG preview frame');
+  assert.equal(jpeg1[0], 0xff);
+  assert.equal(jpeg1[1], 0xd8);
+
+  const reqsAfterFirst = upstreamRequests;
+  // Quantized to 10s bucket, so t=7 hits the exact same cached frame with 0 upstream calls
+  const jpeg2 = await generatePreviewFrame({ type: 'remote', url: mediaUrl }, 7, 'test-preview');
+  assert.ok(jpeg2);
+  assert.equal(upstreamRequests, reqsAfterFirst);
+  assert.equal(Buffer.compare(jpeg1, jpeg2), 0);
+
+  srcServer.close();
+});
