@@ -172,6 +172,7 @@ export function WatchPartyRoom({
   const [showSoloLeaveModal, setShowSoloLeaveModal] = useState<boolean>(false);
   const [selectedNextHostId, setSelectedNextHostId] = useState<number>(0);
   const [leaveError, setLeaveError] = useState<string | null>(null);
+  const ticketRecoveryAttemptsRef = useRef<number>(0);
   const tabSessionIdRef = useRef<string>(
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? `tab_${crypto.randomUUID()}`
@@ -1385,6 +1386,7 @@ export function WatchPartyRoom({
       preload="auto"
       muted={muted}
       onLoadedMetadata={(e) => {
+        ticketRecoveryAttemptsRef.current = 0;
         const v = e.currentTarget;
         v.volume = volumeRef.current;
         v.muted = userExplicitlyMutedRef.current;
@@ -1398,7 +1400,10 @@ export function WatchPartyRoom({
       }}
       onCanPlay={() => setBuffering(false)}
       onLoadedData={() => setBuffering(false)}
-      onPlaying={() => setBuffering(false)}
+      onPlaying={() => {
+        ticketRecoveryAttemptsRef.current = 0;
+        setBuffering(false);
+      }}
       onTimeUpdate={(e) => {
         setDisplayTime(
           (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
@@ -1418,8 +1423,26 @@ export function WatchPartyRoom({
             .then(async (resp) => {
               if (!resp.ok && resp.status !== 206) {
                 const payload = (await resp.json().catch(() => null)) as { error?: string } | null;
-                if (payload?.error) {
-                  setVideoError(payload.error);
+                const msg = payload?.error || '';
+                const isTicketIssue =
+                  (resp.status === 401 || resp.status === 403) && /ticket|expired/i.test(msg);
+                if (isTicketIssue && ticketRecoveryAttemptsRef.current < 2) {
+                  ticketRecoveryAttemptsRef.current += 1;
+                  const resumePos = Math.max(
+                    0,
+                    Math.floor(
+                      (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
+                        (videoRef.current?.currentTime ?? displayTime)
+                    )
+                  );
+                  if (audioCompatModeRef.current) {
+                    setCompatStartSec(resumePos);
+                  }
+                  void handleRetryStream();
+                  return;
+                }
+                if (msg) {
+                  setVideoError(msg);
                 }
               } else {
                 await resp.body?.cancel().catch(() => {});
@@ -1617,7 +1640,10 @@ export function WatchPartyRoom({
               }}
               onCanPlay={() => setBuffering(false)}
               onLoadedData={() => setBuffering(false)}
-              onPlaying={() => setBuffering(false)}
+              onPlaying={() => {
+        ticketRecoveryAttemptsRef.current = 0;
+        setBuffering(false);
+      }}
               onWaiting={() => setBuffering(true)}
               className="h-full w-full object-contain"
             />

@@ -27,11 +27,13 @@ import {
   watchRooms,
 } from './src/db/schema.ts';
 import {
+  computeStreamTicketTtl,
   createDriveSetupToken,
   createOAuthLoginStateToken,
   createSessionToken,
   createStreamTicket,
   decryptSecret,
+  diagnoseStreamTicketFailure,
   encryptSecret,
   evaluateRoomAccess,
   hashPassword,
@@ -3371,7 +3373,7 @@ export async function createApp() {
         }
         const ticket = createStreamTicket(
           fallbackStore.buildStreamTicketPayload(movie, userId, authorizedRoomId),
-          600
+          computeStreamTicketTtl(movie.durationSec)
         );
         res.json({ streamUrl: `/api/movies/${movie.id}/stream?ticket=${encodeURIComponent(ticket)}` });
         return;
@@ -3416,7 +3418,10 @@ export async function createApp() {
         return;
       }
 
-      const ticket = createStreamTicket({ movieId: movie.id, userId, roomId: authorizedRoomId }, 600);
+      const ticket = createStreamTicket(
+        { movieId: movie.id, userId, roomId: authorizedRoomId },
+        computeStreamTicketTtl(movie.durationSec)
+      );
       res.json({
         streamUrl: `/api/movies/${movie.id}/stream?ticket=${encodeURIComponent(ticket)}`,
       });
@@ -3753,6 +3758,8 @@ export async function createApp() {
 
       const verified = verifyStreamTicket(ticket, movieId);
       if (!verified) {
+        const reason = diagnoseStreamTicketFailure(ticket, movieId);
+        console.warn(`Stream ticket rejected: movieId=${movieId} reason=${reason}`);
         res.status(403).json({ error: 'Invalid or expired streaming ticket.' });
         return;
       }

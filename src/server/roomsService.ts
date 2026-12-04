@@ -12,7 +12,7 @@ import {
   watchlists,
   watchRooms,
 } from '../db/schema.ts';
-import { createStreamTicket } from '../lib/security.ts';
+import { computeStreamTicketTtl, createStreamTicket } from '../lib/security.ts';
 import { computeExpectedPosition } from '../lib/syncEngine.ts';
 import type {
   ChatMessageItem,
@@ -515,7 +515,10 @@ export async function buildRoomDetail(
 
     const streamTicket =
       membership.status === 'joined'
-        ? createStreamTicket({ movieId: movie.id, userId, roomId: room.id }, 600)
+        ? createStreamTicket(
+            { movieId: movie.id, userId, roomId: room.id },
+            computeStreamTicketTtl(movie.durationSec)
+          )
         : '';
 
     const joinedCount = participants.filter((p) => p.status === 'joined').length;

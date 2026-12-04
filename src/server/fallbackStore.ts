@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  computeStreamTicketTtl,
   createMovieToken,
   createStreamTicket,
   decryptSecret,
@@ -1704,7 +1705,10 @@ class InMemoryFallbackStore {
 
     const streamTicket =
       membership.status === 'joined'
-        ? createStreamTicket(this.buildStreamTicketPayload(movie, userId, room.id), 600)
+        ? createStreamTicket(
+            this.buildStreamTicketPayload(movie, userId, room.id),
+            computeStreamTicketTtl(movie.durationSec)
+          )
         : '';
 
     const joinedCount = participants.filter((p) => p.status === 'joined').length;

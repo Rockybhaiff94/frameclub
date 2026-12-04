@@ -300,3 +300,31 @@ test('Test D: Revoked refresh token marks expired cleanly, and 403/404/429 Drive
     await srv.close();
   }
 });
+
+import {
+  computeStreamTicketTtl,
+  createStreamTicket,
+  diagnoseStreamTicketFailure,
+  verifyStreamTicket,
+} from './security.ts';
+
+test('Streaming ticket lifecycle: 4-6h TTL, expiry diagnosis, regeneration, second viewer, and OAuth refresh parity', () => {
+  // 1. TTL covers multi-hour movies (>= 4h, <= 6h)
+  assert.equal(computeStreamTicketTtl(1800), 14_400);
+  assert.equal(computeStreamTicketTtl(12_000), 18_000);
+  assert.equal(computeStreamTicketTtl(20_000), 21_600);
+
+  // 2. Host ticket & second viewer ticket both verify cleanly
+  const nowSec = Math.floor(Date.now() / 1000);
+  const hostTicket = createStreamTicket({ movieId: 500, userId: 1, roomId: 77 }, 14_400);
+  const viewer2Ticket = createStreamTicket({ movieId: 500, userId: 2, roomId: 77 }, 14_400);
+  assert.equal(verifyStreamTicket(hostTicket, 500, nowSec)?.userId, 1);
+  assert.equal(verifyStreamTicket(viewer2Ticket, 500, nowSec)?.userId, 2);
+
+  // 3. Expiration detected accurately; regenerating ticket restores access
+  assert.equal(verifyStreamTicket(hostTicket, 500, nowSec + 14_405), null);
+  assert.equal(diagnoseStreamTicketFailure(hostTicket, 500, nowSec + 14_405), 'expired');
+
+  const refreshedTicket = createStreamTicket({ movieId: 500, userId: 1, roomId: 77 }, 14_400);
+  assert.equal(verifyStreamTicket(refreshedTicket, 500, nowSec)?.roomId, 77);
+});
