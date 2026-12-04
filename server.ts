@@ -3895,13 +3895,26 @@ export async function createApp() {
           if (ownerUid && (fallbackStore.googleAccounts.get(dFile.ownerUserId)?.length ?? 0) === 0) {
             await hydrateUserFromSupabase(ownerUid);
           }
+          let resolvedOwnerId = dFile.ownerUserId;
           let resolved = await resolveValidDriveAccessToken(dFile.ownerUserId, dFile.googleAccountId);
           if (!resolved) {
             const pubFallback = await resolvePublicDriveTokenFallback(dFile.driveFileId);
-            if (pubFallback) resolved = pubFallback.resolved;
+            if (pubFallback) {
+              resolved = pubFallback.resolved;
+              resolvedOwnerId = pubFallback.ownerId;
+            }
           }
           if (resolved) {
-            probeSource = { type: 'drive', driveFileId: dFile.driveFileId, accessToken: resolved.accessToken };
+            const acctId = resolved.accountId;
+            probeSource = {
+              type: 'drive',
+              driveFileId: dFile.driveFileId,
+              accessToken: resolved.accessToken,
+              refreshAccessToken: async () => {
+                const refreshed = await resolveValidDriveAccessToken(resolvedOwnerId, acctId, true);
+                return refreshed?.accessToken ?? null;
+              },
+            };
             cacheKey = `drive:${dFile.driveFileId}`;
           }
         }
@@ -3910,13 +3923,26 @@ export async function createApp() {
           await hydrateUserFromSupabase(verified.ownerUid);
         }
         const owner = fallbackStore.usersByUid.get(verified.ownerUid);
+        let resolvedOwnerId = owner?.id ?? 0;
         let resolved = owner ? await resolveValidDriveAccessToken(owner.id, null) : null;
         if (!resolved) {
           const pubFallback = await resolvePublicDriveTokenFallback(verified.driveFileId);
-          if (pubFallback) resolved = pubFallback.resolved;
+          if (pubFallback) {
+            resolved = pubFallback.resolved;
+            resolvedOwnerId = pubFallback.ownerId;
+          }
         }
         if (resolved) {
-          probeSource = { type: 'drive', driveFileId: verified.driveFileId, accessToken: resolved.accessToken };
+          const acctId = resolved.accountId;
+          probeSource = {
+            type: 'drive',
+            driveFileId: verified.driveFileId,
+            accessToken: resolved.accessToken,
+            refreshAccessToken: async () => {
+              const refreshed = await resolveValidDriveAccessToken(resolvedOwnerId, acctId, true);
+              return refreshed?.accessToken ?? null;
+            },
+          };
           cacheKey = `drive:${verified.driveFileId}`;
         }
       } else if (memMovie) {
@@ -3939,7 +3965,16 @@ export async function createApp() {
           if (dFile) {
             const resolved = await resolveValidDriveAccessToken(dFile.ownerUserId, dFile.googleAccountId);
             if (resolved) {
-              probeSource = { type: 'drive', driveFileId: dFile.driveFileId, accessToken: resolved.accessToken };
+              const acctId = resolved.accountId;
+              probeSource = {
+                type: 'drive',
+                driveFileId: dFile.driveFileId,
+                accessToken: resolved.accessToken,
+                refreshAccessToken: async () => {
+                  const refreshed = await resolveValidDriveAccessToken(dFile.ownerUserId, acctId, true);
+                  return refreshed?.accessToken ?? null;
+                },
+              };
               cacheKey = `drive:${dFile.driveFileId}`;
             }
           }
@@ -4105,12 +4140,22 @@ export async function createApp() {
           return;
         }
         if (wantAudioCompat) {
+          const driveTranscodeSource: TranscodeSource = {
+            type: 'drive',
+            driveFileId,
+            accessToken: resolved.accessToken,
+            refreshAccessToken: async () => {
+              const refreshed = await resolveValidDriveAccessToken(
+                effectiveUserId,
+                resolved.accountId,
+                true
+              );
+              return refreshed?.accessToken ?? null;
+            },
+          };
           const cachedProbe =
             getCachedMediaProbe(`drive:${driveFileId}`) ??
-            (await probeMediaStreams(
-              { type: 'drive', driveFileId, accessToken: resolved.accessToken },
-              `drive:${driveFileId}`
-            ));
+            (await probeMediaStreams(driveTranscodeSource, `drive:${driveFileId}`));
           const chosenTrack = cachedProbe?.audioTracks[audioTrackIdx];
           const copyAudioIfCompatible = Boolean(
             chosenTrack && chosenTrack.codec === 'aac' && chosenTrack.channels <= 2
@@ -4119,7 +4164,7 @@ export async function createApp() {
             streamTranscodedAacStream(
               req,
               res,
-              { type: 'drive', driveFileId, accessToken: resolved.accessToken },
+              driveTranscodeSource,
               compatStartSec,
               {
                 movieId,
@@ -4264,7 +4309,19 @@ export async function createApp() {
               streamTranscodedAacStream(
                 req,
                 res,
-                { type: 'drive', driveFileId: dFile.driveFileId, accessToken: fallbackToken },
+                {
+                  type: 'drive',
+                  driveFileId: dFile.driveFileId,
+                  accessToken: fallbackToken,
+                  refreshAccessToken: async () => {
+                    const refreshed = await resolveValidDriveAccessToken(
+                      dFile.ownerUserId,
+                      dFile.googleAccountId,
+                      true
+                    );
+                    return refreshed?.accessToken ?? null;
+                  },
+                },
                 compatStartSec,
                 {
                   movieId: movie.id,

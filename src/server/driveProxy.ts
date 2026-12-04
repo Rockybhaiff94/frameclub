@@ -612,7 +612,12 @@ export function resolveFfmpegBinary(): string | null {
 }
 
 export type TranscodeSource =
-  | { type: 'drive'; driveFileId: string; accessToken: string }
+  | {
+      type: 'drive';
+      driveFileId: string;
+      accessToken: string;
+      refreshAccessToken?: () => Promise<string | null>;
+    }
   | { type: 'remote'; url: string }
   | { type: 'local'; filePath: string };
 
@@ -826,17 +831,28 @@ async function fetchSourceProbeBuffer(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15_000);
   try {
-    const headers: Record<string, string> = {
-      Range: `bytes=0-${maxBytes - 1}`,
+    const doFetch = async () => {
+      const headers: Record<string, string> = {
+        Range: `bytes=0-${maxBytes - 1}`,
+      };
+      if (source.type === 'drive') {
+        headers.Authorization = `Bearer ${source.accessToken}`;
+      }
+      return fetch(buildSourceUrl(source), {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
     };
-    if (source.type === 'drive') {
-      headers.Authorization = `Bearer ${source.accessToken}`;
+
+    let resp = await doFetch();
+    if (resp.status === 401 && source.type === 'drive' && source.refreshAccessToken) {
+      const fresh = await source.refreshAccessToken().catch(() => null);
+      if (fresh) {
+        source.accessToken = fresh;
+        resp = await doFetch();
+      }
     }
-    const resp = await fetch(buildSourceUrl(source), {
-      method: 'GET',
-      headers,
-      signal: controller.signal,
-    });
     if (!resp.ok && resp.status !== 206) {
       console.warn(`Media probe upstream HTTP ${resp.status} for ${source.type}`);
       return null;
@@ -951,6 +967,24 @@ async function startLoopbackRangeProxy(
 ): Promise<{ url: string; close: () => void }> {
   const tokenPath = `/src-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const sockets = new Set<import('node:net').Socket>();
+  let refreshInFlight: Promise<string | null> | null = null;
+
+  const refreshTokenOnce = async (): Promise<string | null> => {
+    if (source.type !== 'drive' || !source.refreshAccessToken) return null;
+    if (!refreshInFlight) {
+      refreshInFlight = source
+        .refreshAccessToken()
+        .then((fresh) => {
+          if (fresh) source.accessToken = fresh;
+          return fresh;
+        })
+        .catch(() => null)
+        .finally(() => {
+          refreshInFlight = null;
+        });
+    }
+    return refreshInFlight;
+  };
 
   const server = http.createServer(async (proxyReq, proxyRes) => {
     if (proxyReq.url !== tokenPath) {
@@ -969,19 +1003,28 @@ async function startLoopbackRangeProxy(
     proxyReq.on('close', () => reqController.abort());
 
     try {
-      const headers: Record<string, string> = {};
-      if (source.type === 'drive') {
-        headers.Authorization = `Bearer ${source.accessToken}`;
-      }
-      if (typeof proxyReq.headers.range === 'string' && proxyReq.headers.range) {
-        headers.Range = proxyReq.headers.range;
-      }
+      const doFetch = async () => {
+        const headers: Record<string, string> = {};
+        if (source.type === 'drive') {
+          headers.Authorization = `Bearer ${source.accessToken}`;
+        }
+        if (typeof proxyReq.headers.range === 'string' && proxyReq.headers.range) {
+          headers.Range = proxyReq.headers.range;
+        }
+        return fetch(buildSourceUrl(source), {
+          method: proxyReq.method === 'HEAD' ? 'HEAD' : 'GET',
+          headers,
+          signal: reqController.signal,
+        });
+      };
 
-      const upstream = await fetch(buildSourceUrl(source), {
-        method: proxyReq.method === 'HEAD' ? 'HEAD' : 'GET',
-        headers,
-        signal: reqController.signal,
-      });
+      let upstream = await doFetch();
+      if (upstream.status === 401 && source.type === 'drive' && source.refreshAccessToken) {
+        const fresh = await refreshTokenOnce();
+        if (fresh) {
+          upstream = await doFetch();
+        }
+      }
 
       const respHeaders: Record<string, string> = {};
       for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
