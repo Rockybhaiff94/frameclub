@@ -808,6 +808,62 @@ export function getCachedMediaProbe(cacheKey: string): MediaProbeSummary | null 
   return cached;
 }
 
+function buildSourceUrl(source: Exclude<TranscodeSource, { type: 'local' }>): string {
+  return source.type === 'drive'
+    ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(source.driveFileId)}?alt=media&supportsAllDrives=true`
+    : source.url;
+}
+
+function redactAuthHeader(text: string): string {
+  return text.replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]');
+}
+
+async function fetchSourceProbeBuffer(
+  source: Exclude<TranscodeSource, { type: 'local' }>,
+  maxBytes = 2 * 1024 * 1024
+): Promise<Buffer | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const headers: Record<string, string> = {
+      Range: `bytes=0-${maxBytes - 1}`,
+    };
+    if (source.type === 'drive') {
+      headers.Authorization = `Bearer ${source.accessToken}`;
+    }
+    const resp = await fetch(buildSourceUrl(source), {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+    if (!resp.ok && resp.status !== 206) {
+      console.warn(`Media probe upstream HTTP ${resp.status} for ${source.type}`);
+      return null;
+    }
+    const reader = resp.body?.getReader();
+    if (!reader) {
+      const ab = await resp.arrayBuffer();
+      return Buffer.from(ab.slice(0, maxBytes));
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const buf = Buffer.from(value);
+      chunks.push(buf);
+      total += buf.length;
+    }
+    void reader.cancel().catch(() => {});
+    return Buffer.concat(chunks, Math.min(total, maxBytes));
+  } catch (err) {
+    console.warn(`Media probe upstream fetch error for ${source.type}:`, (err as Error)?.message || err);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function probeMediaStreams(
   source: TranscodeSource,
   cacheKey: string
@@ -818,20 +874,21 @@ export async function probeMediaStreams(
   const ffmpegBin = resolveFfmpegBinary();
   if (!ffmpegBin) return null;
 
+  let probeInputBuffer: Buffer | null = null;
   const args: string[] = ['-hide_banner'];
-  if (source.type === 'drive') {
-    args.push('-headers', `Authorization: Bearer ${source.accessToken}\r\n`);
+  if (source.type === 'local') {
+    args.push('-i', source.filePath);
+  } else {
+    // Feed initial bytes via Node fetch -> pipe:0 so ffmpeg does not depend on static TLS/CA bundles.
+    probeInputBuffer = await fetchSourceProbeBuffer(source);
+    if (!probeInputBuffer || probeInputBuffer.length === 0) return null;
+    args.push('-i', 'pipe:0');
   }
-  const inputTarget =
-    source.type === 'drive'
-      ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(source.driveFileId)}?alt=media&supportsAllDrives=true`
-      : source.type === 'remote'
-        ? source.url
-        : source.filePath;
-  args.push('-i', inputTarget);
 
   const probeText = await new Promise<string>((resolve) => {
-    const proc = spawn(ffmpegBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const proc = spawn(ffmpegBin, args, {
+      stdio: probeInputBuffer ? ['pipe', 'ignore', 'pipe'] : ['ignore', 'ignore', 'pipe'],
+    });
     let stderr = '';
     const timer = setTimeout(() => {
       try {
@@ -842,7 +899,14 @@ export async function probeMediaStreams(
       resolve(stderr);
     }, 15_000);
 
-    proc.stderr.on('data', (chunk) => {
+    if (probeInputBuffer && proc.stdin) {
+      proc.stdin.on('error', () => {
+        // Ignore EPIPE when ffmpeg exits after reading container header
+      });
+      proc.stdin.end(probeInputBuffer);
+    }
+
+    proc.stderr?.on('data', (chunk) => {
       stderr += chunk.toString();
       if (stderr.includes('At least one output file must be specified') || stderr.length > 32_768) {
         clearTimeout(timer);
@@ -864,7 +928,12 @@ export async function probeMediaStreams(
     });
   });
 
-  if (!probeText || !/Input #0,/i.test(probeText)) return null;
+  if (!probeText || !/Input #0,/i.test(probeText)) {
+    if (probeText.trim()) {
+      console.warn(`Media probe failed (${cacheKey}): ${redactAuthHeader(probeText.trim()).slice(-280)}`);
+    }
+    return null;
+  }
   const summary = parseFfmpegProbeOutput(probeText);
   mediaProbeCache.set(cacheKey, summary);
   return summary;
@@ -895,100 +964,233 @@ export function streamTranscodedAacStream(
     return true;
   }
 
-  const audioTrackIdx = Math.max(0, Math.floor(context?.audioTrackIndex ?? 0));
-  const args: string[] = ['-hide_banner', '-loglevel', 'warning'];
-  if (source.type === 'drive') {
-    args.push('-headers', `Authorization: Bearer ${source.accessToken}\r\n`);
-  }
-  if (Number.isFinite(startSec) && startSec > 0.5) {
-    args.push('-ss', String(Math.floor(startSec)));
-  }
-
-  const inputTarget =
-    source.type === 'drive'
-      ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(source.driveFileId)}?alt=media&supportsAllDrives=true`
-      : source.type === 'remote'
-        ? source.url
-        : source.filePath;
-
-  args.push(
-    '-i',
-    inputTarget,
-    '-map',
-    '0:v:0',
-    '-map',
-    `0:a:${audioTrackIdx}?`,
-    '-c:v',
-    'copy',
-    ...(context?.copyAudioIfCompatible
-      ? ['-c:a', 'copy']
-      : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']),
-    '-movflags',
-    'frag_keyframe+empty_moov+default_base_moof',
-    '-f',
-    'mp4',
-    'pipe:1'
-  );
-
-  res.status(200);
-  res.setHeader('Content-Type', 'video/mp4');
-  res.setHeader('Cache-Control', 'private, no-store');
-  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-
   if (req.method === 'HEAD') {
+    res.status(200);
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.end();
     return true;
   }
 
-  const proc = spawn(ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const audioTrackIdx = Math.max(0, Math.floor(context?.audioTrackIndex ?? 0));
   const streamId = `ff-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  let errSnippet = '';
-  proc.stderr.on('data', (chunk) => {
-    if (errSnippet.length < 400) {
-      errSnippet += chunk.toString();
-    }
-  });
-  proc.on('close', (code) => {
-    if (code && code !== 0 && !res.writableEnded && errSnippet.trim()) {
-      console.error(
-        `FFmpeg transcode warning/error (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} code=${code}): ${errSnippet.trim().slice(0, 240)}`
-      );
-    }
+  const seekSeconds = Number.isFinite(startSec) && startSec > 0.5 ? Math.floor(startSec) : 0;
+
+  let clientClosed = false;
+  let activeCleanup: (() => void) | null = null;
+  const onClientClose = () => {
+    clientClosed = true;
+    activeCleanup?.();
+  };
+  req.on('close', onClientClose);
+  res.on('finish', () => {
+    activeCleanup?.();
   });
 
-  const cleanup = () => {
-    activeStreams.delete(streamId);
-    if (!proc.killed) {
-      try {
-        proc.kill('SIGKILL');
-      } catch {
-        // Ignore already-exited process
+  const startAttempt = (usePipe: boolean, canFallbackToPipe: boolean) => {
+    if (clientClosed || res.writableEnded) return;
+
+    const args: string[] = ['-hide_banner', '-loglevel', 'warning'];
+    if (usePipe) {
+      args.push('-i', 'pipe:0');
+      if (seekSeconds > 0) {
+        args.push('-ss', String(seekSeconds));
       }
+    } else {
+      if (source.type === 'drive') {
+        args.push('-headers', `Authorization: Bearer ${source.accessToken}\r\n`);
+      }
+      if (seekSeconds > 0) {
+        args.push('-ss', String(seekSeconds));
+      }
+      const inputTarget =
+        source.type === 'drive'
+          ? buildSourceUrl(source)
+          : source.type === 'remote'
+            ? source.url
+            : source.filePath;
+      args.push('-i', inputTarget);
     }
+
+    args.push(
+      '-map',
+      '0:v:0',
+      '-map',
+      `0:a:${audioTrackIdx}?`,
+      '-c:v',
+      'copy',
+      ...(context?.copyAudioIfCompatible
+        ? ['-c:a', 'copy']
+        : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']),
+      '-movflags',
+      'frag_keyframe+empty_moov+default_base_moof',
+      '-f',
+      'mp4',
+      'pipe:1'
+    );
+
+    const fetchController = usePipe ? new AbortController() : null;
+    const proc = spawn(ffmpegBin, args, {
+      stdio: usePipe ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
+    });
+
+    let errSnippet = '';
+    let emittedBytes = false;
+    let cleanedUp = false;
+
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      activeStreams.delete(streamId);
+      fetchController?.abort();
+      if (!proc.killed) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // Ignore already-exited process
+        }
+      }
+    };
+    activeCleanup = cleanup;
+
+    if (context) {
+      activeStreams.set(streamId, {
+        id: streamId,
+        movieId: context.movieId,
+        roomId: context.roomId,
+        abort: () => {
+          clientClosed = true;
+          cleanup();
+          if (!res.writableEnded) res.end();
+        },
+      });
+    }
+
+    if (usePipe && source.type !== 'local' && proc.stdin) {
+      proc.stdin.on('error', () => {
+        // Ignore EPIPE when ffmpeg terminates
+      });
+      void (async () => {
+        try {
+          const headers: Record<string, string> = {};
+          if (source.type === 'drive') {
+            headers.Authorization = `Bearer ${source.accessToken}`;
+          }
+          const upstream = await fetch(buildSourceUrl(source), {
+            method: 'GET',
+            headers,
+            signal: fetchController!.signal,
+          });
+          if (!upstream.ok || !upstream.body) {
+            console.warn(
+              `FFmpeg pipe upstream HTTP ${upstream.status} (movie=${context?.movieId ?? '?'} track=${audioTrackIdx})`
+            );
+            proc.stdin?.end();
+            return;
+          }
+          const reader = upstream.body.getReader();
+          while (!cleanedUp && !clientClosed) {
+            const { done, value } = await reader.read();
+            if (done || !value) break;
+            if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writableEnded) break;
+            const ok = proc.stdin.write(Buffer.from(value));
+            if (!ok) {
+              await new Promise<void>((resolve) => {
+                const doneDrain = () => resolve();
+                proc.stdin?.once('drain', doneDrain);
+                proc.stdin?.once('close', doneDrain);
+                proc.stdin?.once('error', doneDrain);
+              });
+            }
+          }
+          void reader.cancel().catch(() => {});
+          if (proc.stdin && !proc.stdin.destroyed && !proc.stdin.writableEnded) {
+            proc.stdin.end();
+          }
+        } catch (err) {
+          if (!cleanedUp && !clientClosed && (err as Error)?.name !== 'AbortError') {
+            console.warn(
+              `FFmpeg pipe upstream error (movie=${context?.movieId ?? '?'} track=${audioTrackIdx}):`,
+              (err as Error)?.message || err
+            );
+          }
+          if (proc.stdin && !proc.stdin.destroyed && !proc.stdin.writableEnded) {
+            proc.stdin.end();
+          }
+        }
+      })();
+    }
+
+    proc.stderr?.on('data', (chunk) => {
+      if (errSnippet.length < 400) {
+        errSnippet += chunk.toString();
+      }
+    });
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      if (clientClosed || res.writableEnded) return;
+      if (!emittedBytes) {
+        emittedBytes = true;
+        if (!res.headersSent) {
+          res.status(200);
+          res.setHeader('Content-Type', 'video/mp4');
+          res.setHeader('Cache-Control', 'private, no-store');
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        }
+      }
+      if (!res.write(chunk)) {
+        proc.stdout?.pause();
+        res.once('drain', () => {
+          if (!cleanedUp && !clientClosed) proc.stdout?.resume();
+        });
+      }
+    });
+
+    proc.on('close', (code) => {
+      cleanup();
+      if (!emittedBytes && errSnippet.trim()) {
+        console.error(
+          `FFmpeg transcode failed before output (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} pipe=${usePipe} code=${code}): ${redactAuthHeader(errSnippet.trim()).slice(0, 280)}`
+        );
+      } else if (code && code !== 0 && errSnippet.trim()) {
+        console.error(
+          `FFmpeg transcode warning/error (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} code=${code}): ${redactAuthHeader(errSnippet.trim()).slice(0, 280)}`
+        );
+      }
+
+      if (!emittedBytes && canFallbackToPipe && !clientClosed && !res.headersSent) {
+        startAttempt(true, false);
+        return;
+      }
+
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Audio compatibility transcode failed to start.' });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+
+    proc.on('error', () => {
+      cleanup();
+      if (!emittedBytes && canFallbackToPipe && !clientClosed && !res.headersSent) {
+        startAttempt(true, false);
+        return;
+      }
+      if (!res.headersSent) {
+        res.status(502).end();
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
   };
 
-  if (context) {
-    activeStreams.set(streamId, {
-      id: streamId,
-      movieId: context.movieId,
-      roomId: context.roomId,
-      abort: () => {
-        cleanup();
-        if (!res.writableEnded) res.end();
-      },
-    });
+  if (source.type === 'local') {
+    startAttempt(false, false);
+  } else if (seekSeconds === 0) {
+    startAttempt(true, false);
+  } else {
+    startAttempt(false, true);
   }
-
-  req.on('close', cleanup);
-  res.on('finish', cleanup);
-  proc.on('error', () => {
-    cleanup();
-    if (!res.headersSent) {
-      res.status(502).end();
-    } else if (!res.writableEnded) {
-      res.end();
-    }
-  });
-  proc.stdout.pipe(res);
   return true;
 }
