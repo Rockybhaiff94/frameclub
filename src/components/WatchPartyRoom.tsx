@@ -172,6 +172,11 @@ export function WatchPartyRoom({
   const [showSoloLeaveModal, setShowSoloLeaveModal] = useState<boolean>(false);
   const [selectedNextHostId, setSelectedNextHostId] = useState<number>(0);
   const [leaveError, setLeaveError] = useState<string | null>(null);
+  const tabSessionIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `tab_${crypto.randomUUID()}`
+      : `tab_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+  );
 
   // Invite & host settings UI state
   const [showInvitePanel, setShowInvitePanel] = useState<boolean>(false);
@@ -679,6 +684,27 @@ export function WatchPartyRoom({
     setEmojiPrefs(loadUserEmojiPrefs(currentUser.uid));
   }, [currentUser.uid]);
 
+  // Server-authoritative HTTP presence heartbeat + unload beacon (handles Vercel serverless, browser close, & Discord Activity exit)
+  useEffect(() => {
+    const sessionId = tabSessionIdRef.current;
+    const sendBeat = () => {
+      void api.heartbeatRoom(room.code, sessionId).catch(() => {});
+    };
+    sendBeat();
+    const timer = window.setInterval(sendBeat, 12_000);
+    const onUnload = () => {
+      api.disconnectPresence(room.code, sessionId);
+    };
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+      api.disconnectPresence(room.code, sessionId);
+    };
+  }, [room.code]);
+
   // Probe real movie streams (container, audio codecs, Hindi/English tracks) with backend caching
   useEffect(() => {
     let active = true;
@@ -689,7 +715,13 @@ export function WatchPartyRoom({
     void api
       .getMovieMediaInfo(room.movieId, ticket)
       .then((info) => {
-        if (!active || !info.audioTracks?.length) return;
+        if (!active) return;
+        if (!info.audioTracks?.length) {
+          if (info.container && info.container !== 'unknown') {
+            setAudioDiagnostic('No audio track found in this video source.');
+          }
+          return;
+        }
         setProbedAudioTracks(info.audioTracks);
         if (info.needsAudioTranscode && !audioCompatModeRef.current) {
           setAudioCompatMode(true);
@@ -1231,8 +1263,9 @@ export function WatchPartyRoom({
         const resumeAt = Math.max(
           0,
           Math.floor(
-            (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
-              (video?.currentTime ?? displayTime)
+            video && video.readyState >= 1
+              ? (audioCompatModeRef.current ? compatStartSecRef.current : 0) + video.currentTime
+              : displayTime
           )
         );
         initialSyncedRef.current = false;
@@ -1302,6 +1335,47 @@ export function WatchPartyRoom({
     return `${streamTarget}${sep}audioCompat=aac&audioTrack=${selectedAudioTrackIdx}&start=${Math.max(0, Math.floor(compatStartSec))}`;
   }, [baseStreamPath, room.streamUrl, discord.inDiscord, audioCompatMode, selectedAudioTrackIdx, compatStartSec]);
 
+  const handleRetryStream = async () => {
+    setVideoError(null);
+    setAudioDiagnostic(null);
+    setBuffering(true);
+    try {
+      const fresh = await api.getRoom(room.code);
+      setRoom(fresh.room);
+      setPlayback(fresh.room.playback);
+      setParticipants(fresh.room.participants);
+      const rawUrl = fresh.room.streamUrl || '';
+      const qIdx = rawUrl.indexOf('ticket=');
+      const freshTicket =
+        qIdx >= 0 ? decodeURIComponent(rawUrl.slice(qIdx + 7).split('&')[0] || '') : undefined;
+      if (freshTicket) {
+        const info = await api.getMovieMediaInfo(fresh.room.movieId, freshTicket).catch(() => null);
+        if (info?.audioTracks?.length) {
+          setProbedAudioTracks(info.audioTracks);
+          if (info.needsAudioTranscode && !audioCompatModeRef.current) {
+            setAudioCompatMode(true);
+          }
+        }
+      }
+      initialSyncedRef.current = false;
+      window.setTimeout(() => {
+        const v = videoRef.current;
+        if (v) {
+          v.volume = volumeRef.current;
+          v.muted = userExplicitlyMutedRef.current;
+          v.load();
+        }
+      }, 40);
+    } catch (err) {
+      setBuffering(false);
+      setVideoError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to refresh stream authorization. Please verify Google Drive connection.'
+      );
+    }
+  };
+
   const sharedVideoNode = (
     <video
       ref={videoRef}
@@ -1312,7 +1386,8 @@ export function WatchPartyRoom({
       muted={muted}
       onLoadedMetadata={(e) => {
         const v = e.currentTarget;
-        v.volume = volume;
+        v.volume = volumeRef.current;
+        v.muted = userExplicitlyMutedRef.current;
         if (!audioCompatMode && Number.isFinite(v.duration) && v.duration > 0) {
           setVideoDuration(v.duration);
         }
@@ -1333,11 +1408,25 @@ export function WatchPartyRoom({
       onWaiting={() => setBuffering(true)}
       onError={() => {
         setBuffering(false);
-        setVideoError(
+        const fallbackMsg =
           room.movie.sourceType === 'drive'
             ? 'Unable to stream this Google Drive file. Verify the publisher still has Google Drive connected.'
-            : 'Video stream encountered an error. Click Resync to retry.'
-        );
+            : 'Video stream encountered an error. Click Retry Stream to recover.';
+        setVideoError(fallbackMsg);
+        if (effectiveStreamUrl) {
+          void fetch(effectiveStreamUrl, { headers: { Range: 'bytes=0-0' } })
+            .then(async (resp) => {
+              if (!resp.ok && resp.status !== 206) {
+                const payload = (await resp.json().catch(() => null)) as { error?: string } | null;
+                if (payload?.error) {
+                  setVideoError(payload.error);
+                }
+              } else {
+                await resp.body?.cancel().catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }
       }}
       className="h-full w-full object-contain"
     >
@@ -1713,12 +1802,7 @@ export function WatchPartyRoom({
                     onNotify('Resynchronized player to room timeline.');
                   }}
                   onRetryStream={() => {
-                    const v = videoRef.current;
-                    if (v) {
-                      setVideoError(null);
-                      setBuffering(true);
-                      v.load();
-                    }
+                    void handleRetryStream();
                   }}
                   onPlayPause={handleTogglePlayPause}
                   onSeekRelative={handleSkip}
@@ -1807,8 +1891,7 @@ export function WatchPartyRoom({
                       <button
                         type="button"
                         onClick={() => {
-                          setVideoError(null);
-                          videoRef.current?.load();
+                          void handleRetryStream();
                         }}
                         className="paper-btn-primary rounded-xl px-4 py-2 text-xs font-bold"
                       >

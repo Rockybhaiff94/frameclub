@@ -232,10 +232,9 @@ export async function getMovieCatalogForUser(
     const activeRoomByMovie = new Map<number, { code: string; viewers: number }>();
     for (const room of activeRoomRows) {
       const online = wsHub.getOnlineCount(room.code);
-      const count = Math.max(1, online);
       const prev = activeRoomByMovie.get(room.movieId);
-      if (!prev || count > prev.viewers) {
-        activeRoomByMovie.set(room.movieId, { code: room.code, viewers: count });
+      if (!prev || online > prev.viewers) {
+        activeRoomByMovie.set(room.movieId, { code: room.code, viewers: online });
       }
     }
 
@@ -342,7 +341,6 @@ export async function listPublicLiveRooms(wsHub: WatchPartyWsHub): Promise<Watch
 
       const projectedPos = computeExpectedPosition(state, nowMs);
       const online = wsHub.getOnlineCount(room.code);
-      const dbJoined = joinedCounts.get(room.id) ?? 1;
 
       let allowedCallMemberIds: string[] = [];
       try {
@@ -371,7 +369,7 @@ export async function listPublicLiveRooms(wsHub: WatchPartyWsHub): Promise<Watch
         allowCallMembers: Boolean(room.allowCallMembers),
         allowedCallMemberIds,
         status: room.status as WatchRoomSummary['status'],
-        viewerCount: Math.max(online, dbJoined),
+        viewerCount: online,
         isPlaying: state.isPlaying,
         positionSec: projectedPos,
         playbackRate: state.playbackRate,
@@ -549,7 +547,7 @@ export async function buildRoomDetail(
       allowedCallMemberIds,
       status: room.status as WatchRoomDetail['status'],
       allowMemberInvites: room.allowMemberInvites,
-      viewerCount: Math.max(onlineIds.size, joinedCount),
+      viewerCount: onlineIds.size,
       isPlaying: playback.isPlaying,
       positionSec: computeExpectedPosition(playback, nowMs),
       playbackRate: playback.playbackRate,
@@ -582,7 +580,7 @@ export async function buildRoomDetail(
         lastPositionSec: viewRow[0]?.lastPositionSec ?? 0,
         watchedAt: viewRow[0]?.watchedAt ? viewRow[0].watchedAt.toISOString() : null,
         activeRoomCode: room.code,
-        activeRoomViewers: Math.max(onlineIds.size, joinedCount),
+        activeRoomViewers: onlineIds.size,
       },
       playback,
       participants,

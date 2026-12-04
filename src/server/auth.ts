@@ -28,6 +28,7 @@ export interface AuthedRequest extends Request {
     email: string | null;
     avatarUrl: string | null;
     provider: 'guest' | 'discord' | 'google' | 'firebase' | 'supabase';
+    platform?: 'discord_activity' | 'website';
     appRole?: string;
   };
 }
@@ -266,6 +267,10 @@ export async function resolveBearerUser(rawToken: string): Promise<AuthedRequest
         email: u.email,
         avatarUrl: u.avatarUrl,
         provider: session.provider,
+        platform:
+          session.platform === 'discord_activity'
+            ? ('discord_activity' as const)
+            : ('website' as const),
       };
     };
 
@@ -283,6 +288,10 @@ export async function resolveBearerUser(rawToken: string): Promise<AuthedRequest
         email: u.email,
         avatarUrl: u.avatarUrl,
         provider: session.provider,
+        platform:
+          session.platform === 'discord_activity'
+            ? ('discord_activity' as const)
+            : ('website' as const),
       };
     } catch (error) {
       if (isDbConnectionError(error)) {

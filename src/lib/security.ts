@@ -147,10 +147,13 @@ export function verifyStreamTicket(
   }
 }
 
+export type SessionPlatform = 'discord_activity' | 'website';
+
 export interface SessionTokenPayload {
   uid: string;
   userId: number;
   provider: 'guest' | 'discord' | 'google' | 'firebase' | 'supabase';
+  platform?: SessionPlatform;
   username?: string;
   displayName?: string;
   avatarUrl?: string | null;

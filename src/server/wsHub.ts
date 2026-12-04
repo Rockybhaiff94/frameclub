@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { Server as HttpServer } from 'node:http';
 import { and, desc, eq } from 'drizzle-orm';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -18,6 +19,7 @@ import {
 import { selectDeterministicReplacementHost } from '../lib/sessionLifecycle.ts';
 import { isValidReactionEmoji, SlidingWindowRateLimiter } from '../lib/security.ts';
 import { resolveBearerUser } from './auth.ts';
+import { presenceRegistry } from './presenceRegistry.ts';
 import {
   fallbackStore,
   isDbConnectionError,
@@ -28,12 +30,15 @@ import type { ChatMessageItem, PlaybackSnapshot, RoomParticipantInfo } from '../
 
 interface ConnectedClient {
   ws: WebSocket;
+  sessionId: string;
   userId: number;
   uid: string;
   displayName: string;
   avatarUrl: string | null;
+  platform: 'discord_activity' | 'website';
   roomCode: string | null;
   subscribedLobby: boolean;
+  isAlive: boolean;
 }
 
 interface ActiveRoomRuntime {
@@ -52,6 +57,7 @@ export class WatchPartyWsHub {
   private chatLimiter = new SlidingWindowRateLimiter(12, 10_000);
   private playbackLimiter = new SlidingWindowRateLimiter(30, 5_000);
   private heartbeatInterval: ReturnType<typeof setInterval>;
+  private wsSweepInterval: ReturnType<typeof setInterval>;
 
   constructor(server: HttpServer) {
     this.wss = new WebSocketServer({ server, path: '/ws' });
@@ -89,6 +95,30 @@ export class WatchPartyWsHub {
       }
     }, 4000);
     this.heartbeatInterval.unref?.();
+
+    // Dead-socket & stale-presence sweep every 15 seconds (handles crashed browsers / network drops)
+    this.wsSweepInterval = setInterval(() => {
+      for (const client of Array.from(this.clients)) {
+        if (!client.isAlive) {
+          this.detachClientFromRoom(client);
+          this.clients.delete(client);
+          try {
+            client.ws.terminate();
+          } catch {
+            // Ignore termination error
+          }
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          client.ws.ping();
+        } catch {
+          // Ignore ping errors; next sweep or close event cleans up
+        }
+      }
+      presenceRegistry.expireStaleSessions();
+    }, 15_000);
+    this.wsSweepInterval.unref?.();
   }
 
   public async applyHttpPlaybackCommand(
@@ -159,18 +189,15 @@ export class WatchPartyWsHub {
   }
 
   public getOnlineCount(roomCode: string): number {
-    const rt = this.rooms.get(roomCode);
-    if (!rt) return 0;
-    const uniqueUsers = new Set<number>();
-    for (const c of rt.sockets) uniqueUsers.add(c.userId);
-    return uniqueUsers.size;
+    return this.getOnlineUserIds(roomCode).size;
   }
 
   public getOnlineUserIds(roomCode: string): Set<number> {
+    const set = presenceRegistry.getActiveUserIds(roomCode);
     const rt = this.rooms.get(roomCode);
-    const set = new Set<number>();
-    if (!rt) return set;
-    for (const c of rt.sockets) set.add(c.userId);
+    if (rt) {
+      for (const c of rt.sockets) set.add(c.userId);
+    }
     return set;
   }
 
@@ -360,12 +387,15 @@ export class WatchPartyWsHub {
           }
           client = {
             ws,
+            sessionId: `ws_${crypto.randomUUID()}`,
             userId: user.id,
             uid: user.uid,
             displayName: user.displayName,
             avatarUrl: user.avatarUrl,
+            platform: user.platform === 'discord_activity' ? 'discord_activity' : 'website',
             roomCode: null,
             subscribedLobby: Boolean(msg.subscribeLobby ?? true),
+            isAlive: true,
           };
           this.clients.add(client);
           this.send(ws, {
@@ -377,6 +407,17 @@ export class WatchPartyWsHub {
         }
 
         if (type === 'ping') {
+          if (client) {
+            client.isAlive = true;
+            if (client.roomCode) {
+              presenceRegistry.heartbeatSession({
+                sessionId: client.sessionId,
+                userId: client.userId,
+                roomCode: client.roomCode,
+                platform: client.platform,
+              });
+            }
+          }
           this.send(ws, {
             type: 'pong',
             clientSentAt: msg.clientSentAt,
@@ -428,6 +469,20 @@ export class WatchPartyWsHub {
         }
       } catch (err) {
         console.error('WS message handling error:', err);
+      }
+    });
+
+    ws.on('pong', () => {
+      if (client) {
+        client.isAlive = true;
+        if (client.roomCode) {
+          presenceRegistry.heartbeatSession({
+            sessionId: client.sessionId,
+            userId: client.userId,
+            roomCode: client.roomCode,
+            platform: client.platform,
+          });
+        }
       }
     });
 
@@ -591,6 +646,13 @@ export class WatchPartyWsHub {
 
     client.roomCode = roomCode;
     runtime.sockets.add(client);
+    presenceRegistry.heartbeatSession({
+      sessionId: client.sessionId,
+      userId: client.userId,
+      roomId: runtime.roomId,
+      roomCode,
+      platform: client.platform,
+    });
 
     const nowMs = Date.now();
     // Send authoritative state immediately so late joiner syncs to live timestamp
@@ -612,8 +674,12 @@ export class WatchPartyWsHub {
     const code = client.roomCode;
     if (!code) return;
     client.roomCode = null;
+    presenceRegistry.disconnectSession(client.sessionId);
     const rt = this.rooms.get(code);
-    if (!rt) return;
+    if (!rt) {
+      this.broadcastLobbyRefresh();
+      return;
+    }
     rt.sockets.delete(client);
 
     void this.broadcastParticipants(code);
@@ -997,7 +1063,7 @@ export class WatchPartyWsHub {
     });
   }
 
-  private async broadcastParticipants(roomCode: string): Promise<void> {
+  public async broadcastParticipants(roomCode: string): Promise<void> {
     const rt = this.rooms.get(roomCode);
     if (!rt) return;
 

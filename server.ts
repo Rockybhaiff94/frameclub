@@ -61,9 +61,11 @@ import {
   optionalAuth,
   requireAuth,
   requireVerifiedAuth,
+  resolveBearerUser,
   upsertUserRecord,
   type AuthedRequest,
 } from './src/server/auth.ts';
+import { presenceRegistry } from './src/server/presenceRegistry.ts';
 import {
   buildBotDmAuthorizeUrl,
   checkAndPersistBotDmAccess,
@@ -309,6 +311,7 @@ export async function createApp() {
         uid: user.uid,
         userId: user.id,
         provider: 'guest',
+        platform: 'website',
         username: user.username,
         displayName: user.displayName,
         avatarUrl: user.avatarUrl,
@@ -623,6 +626,7 @@ export async function createApp() {
             uid: record.uid,
             userId: record.id,
             provider: 'discord',
+            platform: 'discord_activity',
             username: record.username,
             displayName: record.displayName,
             avatarUrl: record.avatarUrl,
@@ -814,6 +818,7 @@ export async function createApp() {
           uid: record.uid,
           userId: record.id,
           provider: 'discord',
+          platform: 'website',
           username: record.username,
           displayName: record.displayName,
           avatarUrl: record.avatarUrl,
@@ -1085,6 +1090,7 @@ export async function createApp() {
         uid: record.uid,
         userId: record.id,
         provider: 'discord',
+        platform: 'website',
         username: record.username,
         displayName: record.displayName,
         avatarUrl: record.avatarUrl,
@@ -1302,6 +1308,7 @@ export async function createApp() {
             uid: record.uid,
             userId: record.id,
             provider: 'google',
+            platform: 'website',
             username: record.username,
             displayName: record.displayName,
             avatarUrl: record.avatarUrl,
@@ -5322,10 +5329,79 @@ export async function createApp() {
   });
 
   // Explicit Leave Session: removes leaving user, preserves room & playback, transfers host deterministically or randomly
+  app.post('/api/rooms/:code/heartbeat', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const code = String(req.params.code).trim().toUpperCase();
+      const userId = req.authUser!.id;
+      const rawSessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+      const sessionId =
+        rawSessionId && /^[a-zA-Z0-9_-]{8,128}$/.test(rawSessionId)
+          ? rawSessionId
+          : `http_${userId}_${code}`;
+      // Platform is derived strictly from the server-verified session token, never from client claims
+      const platform = req.authUser!.platform === 'discord_activity' ? 'discord_activity' : 'website';
+
+      const session = presenceRegistry.heartbeatSession({
+        sessionId,
+        userId,
+        roomCode: code,
+        platform,
+      });
+      if (isUsingFallbackStore()) {
+        const room = fallbackStore.rooms.get(code);
+        const part = room ? fallbackStore.participants.get(room.id)?.get(userId) : undefined;
+        if (part) part.lastSeenAt = new Date();
+      }
+      res.json({
+        ok: true,
+        sessionId: session.sessionId,
+        platform: session.platform,
+        viewerCount: wsHub.getOnlineCount(code),
+      });
+    } catch (error) {
+      console.error('Presence heartbeat failed:', error);
+      res.status(500).json({ error: 'Failed to update presence heartbeat.' });
+    }
+  });
+
+  app.post('/api/rooms/:code/presence/disconnect', async (req, res) => {
+    try {
+      const code = String(req.params.code).trim().toUpperCase();
+      const authHeader = req.headers.authorization;
+      const bodyToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      const rawToken =
+        authHeader && authHeader.startsWith('Bearer ')
+          ? authHeader.slice('Bearer '.length).trim()
+          : bodyToken;
+      if (!rawToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const user = await resolveBearerUser(rawToken);
+      if (!user) {
+        res.status(401).json({ error: 'Invalid or expired session token.' });
+        return;
+      }
+      const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+      if (sessionId) {
+        presenceRegistry.disconnectSession(sessionId);
+      } else {
+        presenceRegistry.disconnectUserFromRoom(code, user.id);
+      }
+      await wsHub.broadcastParticipants(code).catch(() => {});
+      wsHub.broadcastLobbyRefresh();
+      res.json({ ok: true, viewerCount: wsHub.getOnlineCount(code) });
+    } catch (error) {
+      console.error('Presence disconnect failed:', error);
+      res.status(500).json({ error: 'Failed to clear presence.' });
+    }
+  });
+
   app.post('/api/rooms/:code/leave', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const code = String(req.params.code).trim().toUpperCase();
       const userId = req.authUser!.id;
+      presenceRegistry.disconnectUserFromRoom(code, userId);
       const selectionMode = req.body?.mode === 'random' ? 'random' : 'deterministic';
       const livePb = wsHub.getLivePlaybackSnapshot(code);
       const livePos = livePb ? computeExpectedPosition(livePb, Date.now()) : 0;
@@ -5572,6 +5648,7 @@ export async function createApp() {
           .where(eq(watchHistory.roomCode, room.code));
 
         cancelStreamsForRoom(room.id);
+        presenceRegistry.clearRoom(room.code);
         await wsHub.notifyRoomEnded(
           room.code,
           'The host closed this watch party session. The movie remains available in the library.'
@@ -5586,6 +5663,7 @@ export async function createApp() {
             return;
           }
           cancelStreamsForRoom(closed.id);
+          presenceRegistry.clearRoom(closed.code);
           await wsHub.notifyRoomEnded(
             closed.code,
             'The host closed this watch party session. The movie remains available in the library.'

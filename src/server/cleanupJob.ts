@@ -17,7 +17,6 @@ export interface WeeklyCleanupResult {
 }
 
 const RETENTION_DAYS = 7;
-const INACTIVE_ACCOUNT_DAYS = 90;
 
 /**
  * Explicit weekly cleanup routine:
@@ -29,13 +28,11 @@ const INACTIVE_ACCOUNT_DAYS = 90;
 export async function runWeeklyCleanup(now = new Date()): Promise<WeeklyCleanupResult> {
   const cutoffDate = new Date(now.getTime() - RETENTION_DAYS * 24 * 60 * 60 * 1000);
   const cutoffIso = encodeURIComponent(cutoffDate.toISOString());
-  const inactiveCutoffDate = new Date(now.getTime() - INACTIVE_ACCOUNT_DAYS * 24 * 60 * 60 * 1000);
-  const inactiveCutoffIso = encodeURIComponent(inactiveCutoffDate.toISOString());
   let deletedHistoryCount = 0;
   let deletedRoomsCount = 0;
   let deletedInvitesCount = 0;
   let deletedInMemoryCount = 0;
-  let deletedInactiveUsersCount = 0;
+  const deletedInactiveUsersCount = 0;
 
   try {
     // 1. Clean temporary in-memory history, expired invites, and old ended rooms (never active rooms or published movies)
@@ -54,38 +51,6 @@ export async function runWeeklyCleanup(now = new Date()): Promise<WeeklyCleanupR
         { method: 'DELETE', prefer: 'return=representation', suppressNotFoundLog: true }
       );
       deletedRoomsCount += deletedEndedRooms?.length ?? 0;
-
-      // 2b. Controlled 90-day inactive account cleanup (0-89 days remain fully intact)
-      const inactiveCandidates = await sbRequest<{ id: number; uid: string; last_seen_at?: string | null }[]>(
-        `wp_users?last_seen_at=lt.${inactiveCutoffIso}&select=id,uid,last_seen_at&limit=50`,
-        { method: 'GET', suppressNotFoundLog: true }
-      );
-      if (Array.isArray(inactiveCandidates)) {
-        for (const candidate of inactiveCandidates) {
-          // Pre-deletion check: confirm user has not returned since scan
-          const freshRows = await sbRequest<{ id: number; last_seen_at?: string | null }[]>(
-            `wp_users?id=eq.${candidate.id}&select=id,last_seen_at&limit=1`,
-            { method: 'GET', suppressNotFoundLog: true }
-          );
-          const fresh = freshRows?.[0];
-          const lastSeenMs = fresh?.last_seen_at ? Date.parse(fresh.last_seen_at) : NaN;
-          if (!fresh || !Number.isFinite(lastSeenMs) || lastSeenMs >= inactiveCutoffDate.getTime()) {
-            continue;
-          }
-          // Preserve published movies without orphaned owner references
-          await sbRequest(`wp_published_movies?owner_user_id=eq.${candidate.id}`, {
-            method: 'PATCH',
-            prefer: 'return=minimal',
-            suppressNotFoundLog: true,
-            body: JSON.stringify({ owner_user_id: null }),
-          });
-          const deletedUser = await sbRequest<{ id: number }[]>(
-            `wp_users?id=eq.${candidate.id}&last_seen_at=lt.${inactiveCutoffIso}`,
-            { method: 'DELETE', prefer: 'return=representation', suppressNotFoundLog: true }
-          );
-          deletedInactiveUsersCount += deletedUser?.length ?? 0;
-        }
-      }
 
       await sbRequest('wp_cleanup_logs', {
         method: 'POST',
@@ -140,7 +105,7 @@ export async function runWeeklyCleanup(now = new Date()): Promise<WeeklyCleanupR
       deletedInMemoryCount,
       deletedInactiveUsersCount,
       preservedNote:
-        'Preserved active/0-89d users, OAuth links, published movies, referenced thumbnails, active rooms, audit logs, and financial records.',
+        'Preserved all user accounts, OAuth links, published movies, referenced thumbnails, active rooms, audit logs, and financial records.',
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Weekly cleanup error';

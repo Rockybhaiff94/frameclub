@@ -257,6 +257,12 @@ export async function proxyGoogleDriveStream(
       });
       return;
     }
+    if (upstream.status === 404) {
+      res.status(404).json({
+        error: 'Source video file was not found on Google Drive or sharing access was removed.',
+      });
+      return;
+    }
     if (upstream.status === 416) {
       res.status(416).end();
       return;
@@ -361,6 +367,12 @@ export async function proxyRemoteVideoStream(
   clearTimeout(timeout);
 
   if (!upstream.ok && upstream.status !== 206) {
+    if (upstream.status === 404) {
+      res.status(404).json({
+        error: 'Source video file was not found or is no longer accessible.',
+      });
+      return true;
+    }
     if (upstream.status === 416) {
       res.status(416).end();
       return true;

@@ -485,6 +485,41 @@ export const api = {
     );
   },
 
+  heartbeatRoom(code: string, sessionId: string) {
+    return apiFetch<{ ok: boolean; sessionId: string; platform: string; viewerCount: number }>(
+      `/api/rooms/${encodeURIComponent(code)}/heartbeat`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ sessionId }),
+      }
+    );
+  },
+
+  disconnectPresence(code: string, sessionId: string) {
+    const token = getAuthToken();
+    const url = resolveProxiedPath(`/api/rooms/${encodeURIComponent(code)}/presence/disconnect`);
+    const payload = JSON.stringify({ sessionId, token });
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        const blob = new Blob([payload], { type: 'application/json' });
+        if (navigator.sendBeacon(url, blob)) return;
+      }
+    } catch {
+      // Fallback to fetch keepalive
+    }
+    if (typeof fetch === 'function') {
+      void fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: payload,
+        keepalive: true,
+      }).catch(() => {});
+    }
+  },
+
   listWatchHistory() {
     return apiFetch<{ history: WatchHistoryEntry[] }>('/api/history');
   },
