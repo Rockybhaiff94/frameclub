@@ -495,8 +495,18 @@ export function WatchPartyRoom({
       httpPollTimer = setInterval(() => void poll(), 2000);
     };
 
+    const isVercelServerless =
+      !discord.inDiscord &&
+      typeof window !== 'undefined' &&
+      window.location.hostname.endsWith('.vercel.app');
+
     const connect = () => {
       if (closedByCleanup) return;
+      if (isVercelServerless) {
+        // Vercel serverless functions do not support WebSocket upgrades; use HTTP sync immediately
+        startHttpPolling();
+        return;
+      }
       const token = getAuthToken();
       if (!token) return;
 
