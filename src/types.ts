@@ -52,7 +52,7 @@ export interface MovieItem {
   unlistedToken?: string | null;
   movieToken?: string;
   audioTracks?: string[];
-  publicationStatus?: 'published' | 'unpublished';
+  publicationStatus?: 'published' | 'unpublished' | 'deleted';
   isPublished?: boolean;
   playbackAvailable?: boolean;
   price?: number;
@@ -65,6 +65,32 @@ export interface MovieItem {
   watchedAt: string | null;
   activeRoomCode: string | null;
   activeRoomViewers: number;
+  privateMovieId?: number | null;
+  publicationId?: string | null;
+  mediaSourceStatus?: 'connected' | 'disconnected' | 'checking' | 'error';
+}
+
+export type PlayerLifecycleState =
+  | 'metadata_loaded'
+  | 'source_validated'
+  | 'loading'
+  | 'buffering'
+  | 'playing'
+  | 'paused'
+  | 'ended'
+  | 'disconnected'
+  | 'failed';
+
+export interface PlaybackRequestItem {
+  id: number;
+  privateMovieId: number;
+  movieTitle: string;
+  ownerUserId: number;
+  requesterUserId: number;
+  requesterName: string;
+  status: 'pending' | 'approved' | 'rejected';
+  roomCode: string | null;
+  createdAt: string;
 }
 
 export interface MovieCommentItem {
@@ -149,6 +175,10 @@ export interface ChatMessageItem {
   createdAt: string;
 }
 
+export type RoomSessionStatus = 'active' | 'empty' | 'ending' | 'ended' | 'deleted';
+export type MoviePublicationStatus = 'published' | 'unpublished' | 'deleted';
+export type MediaSourceStatus = 'connected' | 'disconnected' | 'checking' | 'error';
+
 export interface WatchRoomSummary {
   id: number;
   code: string;
@@ -167,7 +197,7 @@ export interface WatchRoomSummary {
   hasPassword: boolean;
   allowCallMembers?: boolean;
   allowedCallMemberIds?: string[];
-  status: 'active' | 'ended';
+  status: RoomSessionStatus;
   viewerCount: number;
   isPlaying: boolean;
   positionSec: number;

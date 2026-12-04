@@ -118,6 +118,8 @@ create table if not exists public.wp_published_movies (
 
 -- Safe idempotent migration if wp_published_movies was created previously
 alter table public.wp_published_movies add column if not exists owner_user_id bigint;
+alter table public.wp_published_movies add column if not exists private_movie_id bigint;
+alter table public.wp_published_movies add column if not exists publication_id text;
 alter table public.wp_published_movies add column if not exists public_id text;
 alter table public.wp_published_movies add column if not exists drive_connection_ref text;
 alter table public.wp_published_movies add column if not exists price numeric(10,2) not null default 0;
@@ -232,6 +234,9 @@ create table if not exists public.wp_watch_rooms (
   ended_at timestamptz
 );
 alter table public.wp_watch_rooms add column if not exists last_activity_at timestamptz not null default now();
+alter table public.wp_watch_rooms add column if not exists empty_since timestamptz;
+create index if not exists wp_watch_rooms_status_empty_idx on public.wp_watch_rooms(status, empty_since);
+create index if not exists wp_watch_rooms_movie_status_idx on public.wp_watch_rooms(movie_id, status);
 
 -- Temporary user Watch History (kept strictly separate from published movies; cleaned up weekly)
 create table if not exists public.wp_watch_history (

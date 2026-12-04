@@ -232,6 +232,7 @@ export async function getMovieCatalogForUser(
     const activeRoomByMovie = new Map<number, { code: string; viewers: number }>();
     for (const room of activeRoomRows) {
       const online = wsHub.getOnlineCount(room.code);
+      if (online <= 0) continue;
       const prev = activeRoomByMovie.get(room.movieId);
       if (!prev || online > prev.viewers) {
         activeRoomByMovie.set(room.movieId, { code: room.code, viewers: online });
@@ -341,6 +342,7 @@ export async function listPublicLiveRooms(wsHub: WatchPartyWsHub): Promise<Watch
 
       const projectedPos = computeExpectedPosition(state, nowMs);
       const online = wsHub.getOnlineCount(room.code);
+      if (online <= 0) continue;
 
       let allowedCallMemberIds: string[] = [];
       try {

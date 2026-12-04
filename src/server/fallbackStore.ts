@@ -115,10 +115,46 @@ interface MemMovie {
   audioTracks: string[];
   subtitleTracks: string[];
   revokedAt: Date | null;
+  publicationStatus?: 'published' | 'unpublished' | 'deleted';
+  publicationId?: string | null;
+  privateMovieId?: number | null;
   viewsCount: number;
   likesCount: number;
   commentsCount: number;
   isFeatured: boolean;
+  createdAt: Date;
+}
+
+interface MemPrivateMovie {
+  id: number;
+  ownerUserId: number;
+  driveFileRecordId: number;
+  driveFileId: string;
+  title: string;
+  description: string;
+  genre: string;
+  releaseYear: number;
+  durationSec: number;
+  posterUrl: string;
+  backdropUrl: string;
+  mediaFormat: string;
+  qualityLabel: string;
+  audioTracks: string[];
+  subtitleTracks: string[];
+  allowRequests: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+interface MemPlaybackRequest {
+  id: number;
+  privateMovieId: number;
+  movieTitle: string;
+  ownerUserId: number;
+  requesterUserId: number;
+  requesterName: string;
+  status: 'pending' | 'approved' | 'rejected';
+  roomCode: string | null;
   createdAt: Date;
 }
 
@@ -158,7 +194,8 @@ interface MemRoom {
   passwordHash: string | null;
   allowCallMembers: boolean;
   allowedCallMemberIds: string[];
-  status: 'active' | 'ended';
+  status: 'active' | 'empty' | 'ending' | 'ended' | 'deleted';
+  emptySince?: Date | null;
   closeReason: string | null;
   allowMemberInvites: boolean;
   selectedLanguage?: string | null;
@@ -334,6 +371,8 @@ class InMemoryFallbackStore {
   public googleAccountsById = new Map<number, MemGoogleAccount>();
   public discordAccounts = new Map<number, MemDiscordAccount>();
   public driveFiles = new Map<number, MemDriveFile>();
+  public privateMovies = new Map<number, MemPrivateMovie>();
+  public playbackRequests = new Map<number, MemPlaybackRequest>();
   public movies = new Map<number, MemMovie>();
   public comments = new Map<number, MemMovieComment[]>(); // movieId -> comments[]
   public reports: MemMovieReport[] = [];
@@ -770,6 +809,11 @@ class InMemoryFallbackStore {
       m.sourceType !== 'drive' ||
       driveConnectedAccounts.length === 0 ||
       driveConnectedAccounts.some((a) => a.driveConnected && a.status === 'connected');
+    const publicationStatus: 'published' | 'unpublished' | 'deleted' =
+      m.publicationStatus ?? (m.revokedAt ? 'unpublished' : 'published');
+    const mediaSourceStatus: 'connected' | 'disconnected' = playbackAvailable
+      ? 'connected'
+      : 'disconnected';
 
     return {
       id: m.id,
@@ -796,7 +840,7 @@ class InMemoryFallbackStore {
       unlistedToken: userId === m.publisherUserId ? m.unlistedToken : null,
       movieToken,
       audioTracks: m.audioTracks,
-      publicationStatus: m.revokedAt ? 'unpublished' : 'published',
+      publicationStatus,
       isPublished: !m.revokedAt,
       playbackAvailable,
       price: 0,
@@ -809,7 +853,32 @@ class InMemoryFallbackStore {
       watchedAt: v?.watchedAt ? v.watchedAt.toISOString() : null,
       activeRoomCode: active?.code ?? null,
       activeRoomViewers: active?.viewers ?? 0,
+      privateMovieId: m.privateMovieId ?? m.driveFileRecordId ?? null,
+      publicationId: m.publicationId ?? `pub_${m.id}`,
+      mediaSourceStatus,
     };
+  }
+
+  public getMovieMediaSourceStatus(m: MemMovie): 'connected' | 'disconnected' {
+    if (m.sourceType !== 'drive') return 'connected';
+    const accounts = this.googleAccounts.get(m.publisherUserId) ?? [];
+    if (accounts.length === 0) return 'connected';
+    return accounts.some((a) => a.driveConnected && a.status === 'connected')
+      ? 'connected'
+      : 'disconnected';
+  }
+
+  public findCanonicalActiveRoom(movieId: number, hostUserId: number): MemRoom | null {
+    for (const room of this.rooms.values()) {
+      if (
+        room.movieId === movieId &&
+        room.hostUserId === hostUserId &&
+        (room.status === 'active' || room.status === 'empty')
+      ) {
+        return room;
+      }
+    }
+    return null;
   }
 
   private deduplicateMovieList(list: MemMovie[]): MemMovie[] {
@@ -837,6 +906,9 @@ class InMemoryFallbackStore {
       .filter(
         (m) =>
           !m.revokedAt &&
+          m.publicationStatus !== 'unpublished' &&
+          m.publicationStatus !== 'deleted' &&
+          this.getMovieMediaSourceStatus(m) === 'connected' &&
           (m.visibility === 'public' || (userId !== null && m.publisherUserId === userId))
       )
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
@@ -845,14 +917,16 @@ class InMemoryFallbackStore {
     const activeRoomByMovie = new Map<number, { code: string; viewers: number }>();
     for (const room of this.rooms.values()) {
       if (room.status !== 'active' || room.visibility !== 'public') continue;
+      const movie = this.movies.get(room.movieId);
+      if (!movie || movie.revokedAt || movie.publicationStatus === 'unpublished' || movie.publicationStatus === 'deleted') {
+        continue;
+      }
+      if (this.getMovieMediaSourceStatus(movie) !== 'connected') continue;
       const online = wsHub.getOnlineCount(room.code);
-      const joined = Array.from(this.participants.get(room.id)?.values() ?? []).filter(
-        (p) => p.status === 'joined'
-      ).length;
-      const viewers = Math.max(1, online, joined);
+      if (online <= 0) continue;
       const prev = activeRoomByMovie.get(room.movieId);
-      if (!prev || viewers > prev.viewers) {
-        activeRoomByMovie.set(room.movieId, { code: room.code, viewers });
+      if (!prev || online > prev.viewers) {
+        activeRoomByMovie.set(room.movieId, { code: room.code, viewers: online });
       }
     }
 
@@ -876,15 +950,12 @@ class InMemoryFallbackStore {
 
     const activeRoomByMovie = new Map<number, { code: string; viewers: number }>();
     for (const room of this.rooms.values()) {
-      if (room.status !== 'active') continue;
+      if (room.status !== 'active' && room.status !== 'empty') continue;
       const online = wsHub.getOnlineCount(room.code);
-      const joined = Array.from(this.participants.get(room.id)?.values() ?? []).filter(
-        (p) => p.status === 'joined'
-      ).length;
-      const viewers = Math.max(1, online, joined);
+      if (online <= 0) continue;
       const prev = activeRoomByMovie.get(room.movieId);
-      if (!prev || viewers > prev.viewers) {
-        activeRoomByMovie.set(room.movieId, { code: room.code, viewers });
+      if (!prev || online > prev.viewers) {
+        activeRoomByMovie.set(room.movieId, { code: room.code, viewers: online });
       }
     }
 
@@ -1071,7 +1142,18 @@ class InMemoryFallbackStore {
     for (const room of activeRooms) {
       const movie = this.movies.get(room.movieId);
       const host = this.users.get(room.hostUserId);
-      if (!movie || movie.revokedAt) continue;
+      if (
+        !movie ||
+        movie.revokedAt ||
+        movie.publicationStatus === 'unpublished' ||
+        movie.publicationStatus === 'deleted'
+      ) {
+        continue;
+      }
+      if (this.getMovieMediaSourceStatus(movie) !== 'connected') continue;
+
+      const online = wsHub.getOnlineCount(room.code);
+      if (online <= 0) continue;
 
       const livePb = wsHub.getLivePlaybackSnapshot(room.code);
       const memPb = this.playback.get(room.id);
@@ -1083,11 +1165,6 @@ class InMemoryFallbackStore {
         lastSyncAtMs: memPb?.lastSyncAt ? memPb.lastSyncAt.getTime() : room.createdAt.getTime(),
         durationSec: movie.durationSec,
       };
-
-      const online = wsHub.getOnlineCount(room.code);
-      const joined = Array.from(this.participants.get(room.id)?.values() ?? []).filter(
-        (p) => p.status === 'joined'
-      ).length;
 
       summaries.push({
         id: room.id,
@@ -1310,6 +1387,7 @@ class InMemoryFallbackStore {
       allowCallMembers: input.allowCallMembers,
       allowedCallMemberIds: input.allowedCallMemberIds,
       status: 'active',
+      emptySince: null,
       closeReason: null,
       allowMemberInvites: input.allowMemberInvites,
       createdAt: new Date(),
@@ -2329,10 +2407,40 @@ class InMemoryFallbackStore {
       : undefined;
     const owner = this.getUserById(input.publisherUserId);
 
-    // Idempotency: one active movie per (owner, driveFileId)
+    // Preserve original private movie record independently of public publication lifecycle
+    let privateMovieId: number | null = incomingDriveFile ? incomingDriveFile.id : null;
+    if (incomingDriveFile) {
+      const existingPriv = this.privateMovies.get(incomingDriveFile.id);
+      const privRecord: MemPrivateMovie = {
+        id: incomingDriveFile.id,
+        ownerUserId: input.publisherUserId,
+        driveFileRecordId: incomingDriveFile.id,
+        driveFileId: incomingDriveFile.driveFileId,
+        title: input.title,
+        description: input.description,
+        genre: input.genre,
+        releaseYear: input.releaseYear,
+        durationSec: input.durationSec,
+        posterUrl: input.posterUrl,
+        backdropUrl: input.backdropUrl,
+        mediaFormat: input.mediaFormat,
+        qualityLabel: input.qualityLabel,
+        audioTracks: input.audioTracks,
+        subtitleTracks: input.subtitleTracks,
+        allowRequests: existingPriv?.allowRequests ?? true,
+        createdAt: existingPriv?.createdAt ?? new Date(),
+        updatedAt: new Date(),
+      };
+      this.privateMovies.set(privRecord.id, privRecord);
+      privateMovieId = privRecord.id;
+    }
+
+    // Idempotency: only coalesce if an active (non-unpublished) publication already exists
     if (incomingDriveFile?.driveFileId) {
       const existing = Array.from(this.movies.values()).find((m) => {
-        if (m.sourceType !== 'drive' || !m.driveFileRecordId) return false;
+        if (m.sourceType !== 'drive' || !m.driveFileRecordId || m.revokedAt || m.publicationStatus === 'unpublished') {
+          return false;
+        }
         const mOwner = this.getUserById(m.publisherUserId);
         const sameOwner =
           m.publisherUserId === input.publisherUserId ||
@@ -2342,23 +2450,12 @@ class InMemoryFallbackStore {
         return df?.driveFileId === incomingDriveFile.driveFileId;
       });
       if (existing) {
-        if (!existing.revokedAt) {
-          logPublishLifecycle('duplicate_movie_prevented', {
-            correlationId: 'mem-publish',
-            userId: owner?.uid ?? input.publisherUserId,
-            driveFileId: incomingDriveFile.driveFileId,
-            movieId: existing.id,
-          });
-          return existing;
-        }
-        existing.title = input.title;
-        existing.description = input.description;
-        existing.genre = input.genre;
-        existing.posterUrl = input.posterUrl;
-        existing.backdropUrl = input.backdropUrl;
-        existing.visibility = input.visibility;
-        existing.audioTracks = input.audioTracks;
-        existing.revokedAt = null;
+        logPublishLifecycle('duplicate_movie_prevented', {
+          correlationId: 'mem-publish',
+          userId: owner?.uid ?? input.publisherUserId,
+          driveFileId: incomingDriveFile.driveFileId,
+          movieId: existing.id,
+        });
         return existing;
       }
     }
@@ -2366,15 +2463,19 @@ class InMemoryFallbackStore {
     const deterministicId =
       typeof input.canonicalId === 'number' && Number.isFinite(input.canonicalId) && !this.movies.has(input.canonicalId)
         ? input.canonicalId
-        : owner?.uid && incomingDriveFile?.driveFileId
+        : owner?.uid && incomingDriveFile?.driveFileId && !this.retiredPublicationIds?.has(computeDeterministicMovieId(owner.uid, incomingDriveFile.driveFileId))
           ? computeDeterministicMovieId(owner.uid, incomingDriveFile.driveFileId)
           : this.nextMovieId++;
     const resolvedId = !this.movies.has(deterministicId) ? deterministicId : this.nextMovieId++;
+    const publicationId = `pub_${crypto.randomUUID()}`;
 
     const { canonicalId: _ignored, unlistedToken: providedUnlistedToken, ...rest } = input;
     const created: MemMovie = {
       ...rest,
       id: resolvedId,
+      publicationId,
+      privateMovieId,
+      publicationStatus: 'published',
       unlistedToken: providedUnlistedToken ?? crypto.randomBytes(10).toString('base64url'),
       revokedAt: null,
       viewsCount: 0,
@@ -2388,8 +2489,57 @@ class InMemoryFallbackStore {
     this.addAuditLog(input.publisherUserId, 'movie.published', 'movie', String(created.id), {
       visibility: created.visibility,
       sourceType: created.sourceType,
+      publicationId,
+      privateMovieId,
     });
     return created;
+  }
+
+  public retiredPublicationIds = new Set<number>();
+  private nextPlaybackRequestId = 1;
+
+  public getPrivateMoviesForOwner(ownerUserId: number) {
+    return Array.from(this.privateMovies.values())
+      .filter((p) => p.ownerUserId === ownerUserId)
+      .map((p) => {
+        const accounts = this.googleAccounts.get(ownerUserId) ?? [];
+        const mediaSourceStatus: 'connected' | 'disconnected' =
+          accounts.length > 0 && !accounts.some((a) => a.driveConnected && a.status === 'connected')
+            ? 'disconnected'
+            : 'connected';
+        return { ...p, mediaSourceStatus };
+      });
+  }
+
+  public createPlaybackRequest(privateMovieId: number, requester: MemUser): MemPlaybackRequest | null {
+    const priv = this.privateMovies.get(privateMovieId);
+    if (!priv || !priv.allowRequests) return null;
+    const req: MemPlaybackRequest = {
+      id: this.nextPlaybackRequestId++,
+      privateMovieId: priv.id,
+      movieTitle: priv.title,
+      ownerUserId: priv.ownerUserId,
+      requesterUserId: requester.id,
+      requesterName: requester.displayName,
+      status: 'pending',
+      roomCode: null,
+      createdAt: new Date(),
+    };
+    this.playbackRequests.set(req.id, req);
+    return req;
+  }
+
+  public decidePlaybackRequest(
+    requestId: number,
+    ownerUserId: number,
+    decision: 'approved' | 'rejected',
+    roomCode: string | null = null
+  ): MemPlaybackRequest | null {
+    const req = this.playbackRequests.get(requestId);
+    if (!req || req.ownerUserId !== ownerUserId) return null;
+    req.status = decision;
+    if (roomCode) req.roomCode = roomCode;
+    return req;
   }
 }
 

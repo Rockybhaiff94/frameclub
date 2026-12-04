@@ -33,6 +33,7 @@ import type {
   ChatMessageItem,
   DiscordCustomEmoji,
   PlaybackSnapshot,
+  PlayerLifecycleState,
   ProbedAudioTrack,
   RoomParticipantInfo,
   UserProfile,
@@ -139,6 +140,8 @@ export function WatchPartyRoom({
   const compatTriedRef = useRef<boolean>(audioCompatMode);
   const [buffering, setBuffering] = useState<boolean>(true);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [hasDecodedFrame, setHasDecodedFrame] = useState<boolean>(false);
+  const [playerState, setPlayerState] = useState<PlayerLifecycleState>('loading');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [immersiveMode, setImmersiveMode] = useState<boolean>(false);
   const [showNormalMembersPanel, setShowNormalMembersPanel] = useState<boolean>(false);
@@ -563,6 +566,19 @@ export function WatchPartyRoom({
             return;
           }
 
+          if (type === 'media:drive_disconnected') {
+            setBuffering(false);
+            videoRef.current?.pause();
+            setRoom((prev) => ({
+              ...prev,
+              movie: { ...prev.movie, mediaSourceStatus: 'disconnected' },
+            }));
+            setVideoError(
+              'Drive Disconnected — Unable to reach the connected media source. Please reconnect your drive and try again.'
+            );
+            return;
+          }
+
           if (type === 'room:kicked') {
             const reason =
               typeof data.reason === 'string'
@@ -683,6 +699,16 @@ export function WatchPartyRoom({
   useEffect(() => {
     setEmojiPrefs(loadUserEmojiPrefs(currentUser.uid));
   }, [currentUser.uid]);
+
+  useEffect(() => {
+    if (room.movie.mediaSourceStatus === 'disconnected') {
+      setBuffering(false);
+      videoRef.current?.pause();
+      setVideoError(
+        'Drive Disconnected — Unable to reach the connected media source. Please reconnect your drive and try again.'
+      );
+    }
+  }, [room.movie.mediaSourceStatus]);
 
   // Server-authoritative HTTP presence heartbeat + unload beacon (handles Vercel serverless, browser close, & Discord Activity exit)
   useEffect(() => {
@@ -1335,11 +1361,49 @@ export function WatchPartyRoom({
     return `${streamTarget}${sep}audioCompat=aac&audioTrack=${selectedAudioTrackIdx}&start=${Math.max(0, Math.floor(compatStartSec))}`;
   }, [baseStreamPath, room.streamUrl, discord.inDiscord, audioCompatMode, selectedAudioTrackIdx, compatStartSec]);
 
+  const isSourceUnavailable =
+    room.movie.mediaSourceStatus === 'disconnected' || !room.streamUrl;
+
+  useEffect(() => {
+    setHasDecodedFrame(false);
+    if (!isSourceUnavailable) {
+      setPlayerState('loading');
+    } else {
+      setPlayerState('disconnected');
+    }
+  }, [effectiveStreamUrl, isSourceUnavailable]);
+
   const handleRetryStream = async () => {
     setVideoError(null);
     setAudioDiagnostic(null);
+    setHasDecodedFrame(false);
     setBuffering(true);
+    setPlayerState('loading');
     try {
+      // Genuine backend source validation before attempting playback
+      const validation = await api.validateMovieSource(room.movieId).catch((err) => ({
+        ok: false as const,
+        status: 'disconnected',
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.',
+      }));
+      if (!validation.ok) {
+        setBuffering(false);
+        setPlayerState('disconnected');
+        setRoom((prev) => ({
+          ...prev,
+          movie: { ...prev.movie, mediaSourceStatus: 'disconnected' },
+        }));
+        setVideoError(
+          validation.error ||
+            'Drive Disconnected — Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.'
+        );
+        return;
+      }
+
+      setPlayerState('source_validated');
       const fresh = await api.getRoom(room.code);
       setRoom(fresh.room);
       setPlayback(fresh.room.playback);
@@ -1368,6 +1432,7 @@ export function WatchPartyRoom({
       }, 40);
     } catch (err) {
       setBuffering(false);
+      setPlayerState('failed');
       setVideoError(
         err instanceof Error
           ? err.message
@@ -1379,8 +1444,14 @@ export function WatchPartyRoom({
   const sharedVideoNode = (
     <video
       ref={videoRef}
-      src={effectiveStreamUrl}
-      poster={resolveProxiedPath(room.movie.backdropUrl)}
+      data-player-state={playerState}
+      data-has-decoded-frame={hasDecodedFrame ? 'true' : 'false'}
+      src={isSourceUnavailable || videoError ? undefined : effectiveStreamUrl}
+      poster={
+        !hasDecodedFrame && !isSourceUnavailable && !videoError
+          ? resolveProxiedPath(room.movie.backdropUrl)
+          : undefined
+      }
       playsInline
       preload="auto"
       muted={muted}
@@ -1392,13 +1463,29 @@ export function WatchPartyRoom({
           setVideoDuration(v.duration);
         }
         inspectNativeAudioTracks(v);
+        setPlayerState('metadata_loaded');
         setBuffering(false);
         setVideoError(null);
         syncVideoElement(playbackRef.current, true);
       }}
       onCanPlay={() => setBuffering(false)}
-      onLoadedData={() => setBuffering(false)}
-      onPlaying={() => setBuffering(false)}
+      onLoadedData={(e) => {
+        setBuffering(false);
+        if (e.currentTarget.videoWidth > 0 && e.currentTarget.readyState >= 2) {
+          setHasDecodedFrame(true);
+        }
+      }}
+      onPlaying={(e) => {
+        setBuffering(false);
+        if (e.currentTarget.videoWidth > 0 && e.currentTarget.readyState >= 2) {
+          setHasDecodedFrame(true);
+          setPlayerState('playing');
+        }
+      }}
+      onPause={() => {
+        if (!videoError && !isSourceUnavailable) setPlayerState('paused');
+      }}
+      onEnded={() => setPlayerState('ended')}
       onTimeUpdate={(e) => {
         setDisplayTime(
           (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
@@ -1408,21 +1495,35 @@ export function WatchPartyRoom({
       onWaiting={() => setBuffering(true)}
       onError={() => {
         setBuffering(false);
+        setHasDecodedFrame(false);
+        setPlayerState('failed');
         const fallbackMsg =
           room.movie.sourceType === 'drive'
-            ? 'Unable to stream this Google Drive file. Verify the publisher still has Google Drive connected.'
+            ? 'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.'
             : 'Video stream encountered an error. Click Retry Stream to recover.';
         setVideoError(fallbackMsg);
         if (effectiveStreamUrl) {
           void fetch(effectiveStreamUrl, { headers: { Range: 'bytes=0-0' } })
             .then(async (resp) => {
               if (!resp.ok && resp.status !== 206) {
-                const payload = (await resp.json().catch(() => null)) as { error?: string } | null;
+                const payload = (await resp.json().catch(() => null)) as { error?: string; code?: string } | null;
+                if (payload?.code === 'DRIVE_DISCONNECTED') {
+                  setPlayerState('disconnected');
+                }
                 if (payload?.error) {
                   setVideoError(payload.error);
                 }
               } else {
                 await resp.body?.cancel().catch(() => {});
+                // Stream endpoint returned 200/206: Drive IS connected, so browser failed on container/codec (e.g. MKV/DDP)
+                if (!audioCompatModeRef.current && !compatTriedRef.current) {
+                  compatTriedRef.current = true;
+                  setVideoError(null);
+                  setBuffering(true);
+                  setAudioCompatMode(true);
+                  return;
+                }
+                setVideoError('Media stream format is unsupported in this browser. Click Retry Stream to transcode.');
               }
             })
             .catch(() => {});

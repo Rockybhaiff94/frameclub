@@ -67,6 +67,13 @@ import {
 } from './src/server/auth.ts';
 import { presenceRegistry } from './src/server/presenceRegistry.ts';
 import {
+  permanentlyDeleteMovieCascade,
+  reconcileRoomsOnStartup,
+  sweepExpiredEmptyRooms,
+  syncRoomEmptyState,
+  unpublishMovieLifecycle,
+} from './src/server/sessionLifecycleManager.ts';
+import {
   buildBotDmAuthorizeUrl,
   checkAndPersistBotDmAccess,
   handleDiscordInteraction,
@@ -85,6 +92,7 @@ import {
   resolvePublicAppOrigin,
   resolveValidDriveAccessToken,
   revokeGoogleTokenBestEffort,
+  validateDriveSourceAccess,
 } from './src/server/googleDriveOAuth.ts';
 import {
   isSupabaseUsersConfigured,
@@ -1806,7 +1814,10 @@ export async function createApp() {
         await revokeGoogleTokenBestEffort(tok);
       }
       if (isUsingFallbackStore()) {
-        for (const movieId of disconnectRes.affectedMovieIds) cancelStreamsForMovie(movieId);
+        for (const movieId of disconnectRes.affectedMovieIds) {
+          cancelStreamsForMovie(movieId);
+          wsHub.notifyDriveDisconnected(movieId);
+        }
       } else {
         try {
           await db
@@ -1822,11 +1833,17 @@ export async function createApp() {
             .select({ id: movies.id })
             .from(movies)
             .where(and(eq(movies.publisherUserId, userId), eq(movies.sourceType, 'drive')));
-          for (const m of ownedMovies) cancelStreamsForMovie(m.id);
+          for (const m of ownedMovies) {
+            cancelStreamsForMovie(m.id);
+            wsHub.notifyDriveDisconnected(m.id);
+          }
         } catch (err) {
           if (isDbConnectionError(err)) {
             markDbFallbackActive();
-            for (const movieId of disconnectRes.affectedMovieIds) cancelStreamsForMovie(movieId);
+            for (const movieId of disconnectRes.affectedMovieIds) {
+              cancelStreamsForMovie(movieId);
+              wsHub.notifyDriveDisconnected(movieId);
+            }
           } else {
             throw err;
           }
@@ -2782,7 +2799,262 @@ export async function createApp() {
     }
   });
 
-  // Remove movie from FRAME CLUB library without deleting the original Google Drive file
+  // Unpublish movie (preserves metadata for later re-publish, immediately removes from public listings & ends active rooms)
+  app.post('/api/movies/:id/unpublish', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const movieId = Number.parseInt(String(req.params.id), 10);
+      if (!Number.isFinite(movieId)) {
+        res.status(400).json({ error: 'Invalid movie ID.' });
+        return;
+      }
+      const result = await unpublishMovieLifecycle(
+        movieId,
+        req.authUser!.id,
+        req.authUser!.uid,
+        wsHub
+      );
+      if (!result.ok) {
+        res.status(403).json({ error: 'Only the movie owner can unpublish this movie.' });
+        return;
+      }
+      res.json({ ok: true, publicationStatus: 'unpublished', terminatedSessions: result.terminatedSessions, deletedPublicationId: result.deletedPublicationId });
+    } catch (error) {
+      console.error('POST /api/movies/:id/unpublish failed:', error);
+      res.status(502).json({ error: 'Unable to unpublish movie.' });
+    }
+  });
+
+  // Genuine backend source validation for Retry Stream / preflight checks
+  app.post('/api/movies/:id/validate-source', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const movieId = Number.parseInt(String(req.params.id), 10);
+      if (!Number.isFinite(movieId)) {
+        res.status(400).json({ error: 'Invalid movie ID.' });
+        return;
+      }
+      const memMovie = fallbackStore.movies.get(movieId);
+      if (!memMovie || memMovie.revokedAt || memMovie.publicationStatus === 'unpublished') {
+        res.status(404).json({ ok: false, code: 'MOVIE_UNAVAILABLE', error: 'This movie publication is no longer available.' });
+        return;
+      }
+      if (memMovie.sourceType !== 'drive') {
+        res.json({ ok: true, status: 'connected' });
+        return;
+      }
+      const dFile = memMovie.driveFileRecordId ? fallbackStore.driveFiles.get(memMovie.driveFileRecordId) : null;
+      if (!dFile) {
+        res.status(403).json({
+          ok: false,
+          code: 'DRIVE_DISCONNECTED',
+          status: 'disconnected',
+          error: 'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.',
+        });
+        return;
+      }
+      const ownerUser = fallbackStore.getUserById(dFile.ownerUserId);
+      if (ownerUser?.uid && (fallbackStore.googleAccounts.get(dFile.ownerUserId)?.length ?? 0) === 0) {
+        await hydrateUserFromSupabase(ownerUser.uid);
+      }
+      let check = await validateDriveSourceAccess(dFile.ownerUserId, dFile.googleAccountId, dFile.driveFileId);
+      if (!check.ok) {
+        const pubFallback = await resolvePublicDriveTokenFallback(dFile.driveFileId);
+        if (pubFallback) {
+          check = await validateDriveSourceAccess(pubFallback.ownerId, pubFallback.resolved.accountId, dFile.driveFileId);
+        }
+      }
+      if (!check.ok) {
+        res.status(403).json({
+          ok: false,
+          code: 'DRIVE_DISCONNECTED',
+          status: check.status,
+          error: check.error,
+        });
+        return;
+      }
+      res.json({ ok: true, status: 'connected' });
+    } catch (error) {
+      console.error('POST /api/movies/:id/validate-source failed:', error);
+      res.status(500).json({ ok: false, error: 'Unable to validate media source.' });
+    }
+  });
+
+  // Owner's preserved private movies (remains intact across unpublish and Drive disconnect)
+  app.get('/api/drive/private-movies', requireVerifiedAuth, async (req: AuthedRequest, res) => {
+    try {
+      const list = fallbackStore.getPrivateMoviesForOwner(req.authUser!.id);
+      res.json({ privateMovies: list });
+    } catch (error) {
+      console.error('GET /api/drive/private-movies failed:', error);
+      res.status(500).json({ error: 'Unable to load private movies.' });
+    }
+  });
+
+  // Republish from a preserved private movie record -> creates a brand-new publicationId & movieId
+  app.post('/api/private-movies/:privateMovieId/republish', requireVerifiedAuth, async (req: AuthedRequest, res) => {
+    try {
+      const privateMovieId = Number.parseInt(String(req.params.privateMovieId), 10);
+      const priv = fallbackStore.privateMovies.get(privateMovieId);
+      if (!priv || priv.ownerUserId !== req.authUser!.id) {
+        res.status(404).json({ error: 'Private movie record not found.' });
+        return;
+      }
+      const check = await validateDriveSourceAccess(req.authUser!.id, null, priv.driveFileId);
+      if (!check.ok) {
+        res.status(403).json({
+          code: 'DRIVE_DISCONNECTED',
+          error: check.error,
+        });
+        return;
+      }
+      const visibility =
+        req.body?.visibility === 'private' || req.body?.visibility === 'unlisted'
+          ? req.body.visibility
+          : 'public';
+      const published = fallbackStore.publishDriveMovie({
+        slug: `${priv.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}-${crypto.randomBytes(3).toString('hex')}`,
+        title: typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim() : priv.title,
+        description:
+          typeof req.body?.description === 'string' && req.body.description.trim()
+            ? req.body.description.trim()
+            : priv.description,
+        genre: priv.genre,
+        releaseYear: priv.releaseYear,
+        durationSec: priv.durationSec,
+        posterUrl: priv.posterUrl,
+        backdropUrl: priv.backdropUrl,
+        sourceType: 'drive',
+        driveFileRecordId: priv.driveFileRecordId,
+        publisherUserId: req.authUser!.id,
+        publisherName: req.authUser!.displayName,
+        visibility,
+        sharingConsentConfirmed: true,
+        mediaFormat: priv.mediaFormat,
+        qualityLabel: priv.qualityLabel,
+        audioTracks: priv.audioTracks,
+        subtitleTracks: priv.subtitleTracks,
+      });
+      if (isSupabaseUsersConfigured()) {
+        await sbPublishMovieIdempotent({
+          correlationId: crypto.randomUUID(),
+          movieId: published.id,
+          slug: published.slug,
+          ownerUserId: req.authUser!.id,
+          publisherUid: req.authUser!.uid,
+          publisherName: req.authUser!.displayName,
+          driveFileId: priv.driveFileId,
+          googleAccountId: check.accountId,
+          mimeType: check.meta.mimeType || 'video/mp4',
+          sizeBytes: check.meta.size ?? '0',
+          title: published.title,
+          description: published.description,
+          genre: published.genre,
+          releaseYear: published.releaseYear,
+          durationSec: published.durationSec,
+          posterUrl: published.posterUrl,
+          visibility: published.visibility,
+          unlistedToken: published.unlistedToken,
+          mediaFormat: published.mediaFormat,
+          qualityLabel: published.qualityLabel,
+          audioTracks: published.audioTracks,
+        });
+      }
+      wsHub.broadcastLobbyRefresh();
+      res.status(201).json({ movie: fallbackStore.formatMovieItem(published, req.authUser!.id) });
+    } catch (error) {
+      console.error('POST /api/private-movies/:privateMovieId/republish failed:', error);
+      res.status(500).json({ error: 'Unable to republish movie.' });
+    }
+  });
+
+  // Request-to-play from a private movie source (uses privateMovieId + ownerUserId; never exposes Drive file IDs/tokens)
+  app.post('/api/private-movies/:privateMovieId/request-play', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const privateMovieId = Number.parseInt(String(req.params.privateMovieId), 10);
+      const requester = fallbackStore.getUserById(req.authUser!.id);
+      if (!requester) {
+        res.status(401).json({ error: 'User session not found.' });
+        return;
+      }
+      const created = fallbackStore.createPlaybackRequest(privateMovieId, requester);
+      if (!created) {
+        res.status(404).json({ error: 'Private movie not found or requests are disabled.' });
+        return;
+      }
+      res.status(201).json({
+        request: {
+          id: created.id,
+          privateMovieId: created.privateMovieId,
+          movieTitle: created.movieTitle,
+          ownerUserId: created.ownerUserId,
+          requesterUserId: created.requesterUserId,
+          requesterName: created.requesterName,
+          status: created.status,
+          roomCode: created.roomCode,
+          createdAt: created.createdAt.toISOString(),
+        },
+      });
+    } catch (error) {
+      console.error('POST /api/private-movies/:privateMovieId/request-play failed:', error);
+      res.status(500).json({ error: 'Unable to submit playback request.' });
+    }
+  });
+
+  app.get('/api/playback-requests', requireAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.id;
+    const list = Array.from(fallbackStore.playbackRequests.values())
+      .filter((r) => r.ownerUserId === uid || r.requesterUserId === uid)
+      .map((r) => ({
+        id: r.id,
+        privateMovieId: r.privateMovieId,
+        movieTitle: r.movieTitle,
+        ownerUserId: r.ownerUserId,
+        requesterUserId: r.requesterUserId,
+        requesterName: r.requesterName,
+        status: r.status,
+        roomCode: r.roomCode,
+        createdAt: r.createdAt.toISOString(),
+      }));
+    res.json({ requests: list });
+  });
+
+  app.post('/api/playback-requests/:id/decide', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const requestId = Number.parseInt(String(req.params.id), 10);
+      const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
+      const existing = fallbackStore.playbackRequests.get(requestId);
+      if (!existing || existing.ownerUserId !== req.authUser!.id) {
+        res.status(404).json({ error: 'Playback request not found.' });
+        return;
+      }
+      if (decision === 'approved') {
+        const priv = fallbackStore.privateMovies.get(existing.privateMovieId);
+        if (!priv) {
+          res.status(404).json({ error: 'Original private movie record not found.' });
+          return;
+        }
+        const check = await validateDriveSourceAccess(req.authUser!.id, null, priv.driveFileId);
+        if (!check.ok) {
+          res.status(403).json({
+            code: 'DRIVE_DISCONNECTED',
+            error: check.error,
+          });
+          return;
+        }
+      }
+      const updated = fallbackStore.decidePlaybackRequest(
+        requestId,
+        req.authUser!.id,
+        decision,
+        typeof req.body?.roomCode === 'string' ? req.body.roomCode : null
+      );
+      res.json({ request: updated });
+    } catch (error) {
+      console.error('POST /api/playback-requests/:id/decide failed:', error);
+      res.status(500).json({ error: 'Unable to update playback request.' });
+    }
+  });
+
+  // Permanently delete movie and all movie-specific records (preserves external Google Drive files & unrelated users)
   app.delete('/api/movies/:id', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const movieId = Number.parseInt(String(req.params.id), 10);
@@ -2791,70 +3063,26 @@ export async function createApp() {
         return;
       }
       const userId = req.authUser!.id;
-
-      if (isUsingFallbackStore()) {
-        if (!fallbackStore.movies.has(movieId) && isSupabaseUsersConfigured()) {
-          const ownerRes = await sbListPublishedMoviesForOwnerResult(req.authUser!.uid);
-          if (ownerRes.ok) {
-            for (const row of ownerRes.rows) fallbackStore.hydratePublishedMovieRow(row);
-          }
+      if (isUsingFallbackStore() && !fallbackStore.movies.has(movieId) && isSupabaseUsersConfigured()) {
+        const ownerRes = await sbListPublishedMoviesForOwnerResult(req.authUser!.uid);
+        if (ownerRes.ok) {
+          for (const row of ownerRes.rows) fallbackStore.hydratePublishedMovieRow(row);
         }
-        const revokedRemote = await sbRevokePublishedMovie(movieId, req.authUser!.uid);
-        if (!revokedRemote) {
-          res.status(502).json({ error: 'Unable to update publication status in database.' });
-          return;
-        }
-        const ok = fallbackStore.removeMovieFromLibrary(movieId, userId);
-        if (!ok) {
-          res.status(403).json({ error: 'Only the movie owner can remove this movie.' });
-          return;
-        }
-        cancelStreamsForMovie(movieId);
-        await wsHub.notifyMovieRevoked(movieId);
-        res.json({ ok: true, driveFilePreserved: true });
+      }
+      const result = await permanentlyDeleteMovieCascade(
+        movieId,
+        userId,
+        req.authUser!.uid,
+        wsHub
+      );
+      if (!result.ok) {
+        res.status(403).json({ error: 'Only the movie owner can delete this movie.' });
         return;
       }
-
-      try {
-        const [existing] = await db.select().from(movies).where(eq(movies.id, movieId)).limit(1);
-        if (!existing || existing.publisherUserId !== userId) {
-          res.status(403).json({ error: 'Only the movie owner can remove this movie.' });
-          return;
-        }
-        await db.update(movies).set({ revokedAt: new Date() }).where(eq(movies.id, movieId));
-        if (existing.driveFileRecordId) {
-          await db
-            .update(driveFiles)
-            .set({ sharingAuthorized: false, updatedAt: new Date() })
-            .where(eq(driveFiles.id, existing.driveFileRecordId));
-        }
-        await db.insert(auditLogs).values({
-          actorUserId: userId,
-          action: 'movie.removed_from_library',
-          resourceType: 'movie',
-          resourceId: String(movieId),
-        });
-        cancelStreamsForMovie(movieId);
-        await wsHub.notifyMovieRevoked(movieId);
-        res.json({ ok: true, driveFilePreserved: true });
-      } catch (err) {
-        if (isDbConnectionError(err)) {
-          markDbFallbackActive();
-          const ok = fallbackStore.removeMovieFromLibrary(movieId, userId);
-          if (!ok) {
-            res.status(403).json({ error: 'Only the movie owner can remove this movie.' });
-            return;
-          }
-          cancelStreamsForMovie(movieId);
-          await wsHub.notifyMovieRevoked(movieId);
-          res.json({ ok: true, driveFilePreserved: true });
-          return;
-        }
-        throw err;
-      }
+      res.json({ ok: true, deleted: true, driveFilePreserved: true });
     } catch (error) {
       console.error('DELETE /api/movies/:id failed:', error);
-      res.status(500).json({ error: 'Unable to remove movie from library.' });
+      res.status(500).json({ error: 'Unable to delete movie from library.' });
     }
   });
 
@@ -3663,7 +3891,15 @@ export async function createApp() {
       if (memMovie?.sourceType === 'drive' && memMovie.driveFileRecordId) {
         const dFile = fallbackStore.driveFiles.get(memMovie.driveFileRecordId);
         if (dFile) {
-          const resolved = await resolveValidDriveAccessToken(dFile.ownerUserId, dFile.googleAccountId);
+          const ownerUid = verified?.ownerUid ?? fallbackStore.getUserById(dFile.ownerUserId)?.uid;
+          if (ownerUid && (fallbackStore.googleAccounts.get(dFile.ownerUserId)?.length ?? 0) === 0) {
+            await hydrateUserFromSupabase(ownerUid);
+          }
+          let resolved = await resolveValidDriveAccessToken(dFile.ownerUserId, dFile.googleAccountId);
+          if (!resolved) {
+            const pubFallback = await resolvePublicDriveTokenFallback(dFile.driveFileId);
+            if (pubFallback) resolved = pubFallback.resolved;
+          }
           if (resolved) {
             probeSource = { type: 'drive', driveFileId: dFile.driveFileId, accessToken: resolved.accessToken };
             cacheKey = `drive:${dFile.driveFileId}`;
@@ -3844,6 +4080,14 @@ export async function createApp() {
         const resolvedUser =
           fallbackStore.getUserById(ownerUserId) ??
           (ownerUid ? fallbackStore.usersByUid.get(ownerUid) : undefined);
+        const memMovie = fallbackStore.movies.get(movieId);
+        if (memMovie && fallbackStore.getMovieMediaSourceStatus(memMovie) === 'disconnected') {
+          res.status(403).json({
+            code: 'DRIVE_DISCONNECTED',
+            error: 'Unable to reach the connected media source. Please reconnect your drive and try again.',
+          });
+          return;
+        }
         let effectiveUserId = resolvedUser?.id ?? ownerUserId;
         let resolved = await resolveValidDriveAccessToken(effectiveUserId, googleAccountId);
         if (!resolved) {
@@ -3855,7 +4099,8 @@ export async function createApp() {
         }
         if (!resolved) {
           res.status(403).json({
-            error: 'Publisher Google Drive session is offline. Reconnect Google Drive to stream.',
+            code: 'DRIVE_DISCONNECTED',
+            error: 'Unable to reach the connected media source. Please reconnect your drive and try again.',
           });
           return;
         }
@@ -4159,6 +4404,24 @@ export async function createApp() {
           });
           return;
         }
+        if (movie.sourceType === 'drive' && fallbackStore.getMovieMediaSourceStatus(movie) === 'disconnected') {
+          res.status(403).json({
+            code: 'DRIVE_DISCONNECTED',
+            error: 'Unable to reach the connected media source. Please reconnect your drive and try again.',
+          });
+          return;
+        }
+        if (!customCode) {
+          const canonical = fallbackStore.findCanonicalActiveRoom(movie.id, user.id);
+          if (canonical) {
+            await syncRoomEmptyState(canonical.code, wsHub);
+            const detail = fallbackStore.buildRoomDetail(canonical.code, user.id, wsHub);
+            if (detail) {
+              res.status(200).json({ room: detail, reusedCanonical: true });
+              return;
+            }
+          }
+        }
         const code = customCode || generateRoomCode();
         const existingRoom = fallbackStore.rooms.get(code);
         if (existingRoom && existingRoom.status === 'active') {
@@ -4226,6 +4489,30 @@ export async function createApp() {
           return;
         }
 
+        if (movie.sourceType === 'drive') {
+          const accs = await db
+            .select()
+            .from(googleAccounts)
+            .where(eq(googleAccounts.userId, movie.publisherUserId));
+          if (accs.length > 0 && !accs.some((a) => a.driveConnected && a.status === 'connected')) {
+            res.status(403).json({
+              code: 'DRIVE_DISCONNECTED',
+              error: 'Unable to reach the connected media source. Please reconnect your drive and try again.',
+            });
+            return;
+          }
+        }
+        if (!customCode) {
+          const canonical = fallbackStore.findCanonicalActiveRoom(movie.id, user.id);
+          if (canonical) {
+            await syncRoomEmptyState(canonical.code, wsHub);
+            const detail = fallbackStore.buildRoomDetail(canonical.code, user.id, wsHub);
+            if (detail) {
+              res.status(200).json({ room: detail, reusedCanonical: true });
+              return;
+            }
+          }
+        }
         const code = customCode || generateRoomCode();
         if (customCode) {
           const [conflict] = await db
@@ -5347,6 +5634,7 @@ export async function createApp() {
         roomCode: code,
         platform,
       });
+      await syncRoomEmptyState(code, wsHub);
       if (isUsingFallbackStore()) {
         const room = fallbackStore.rooms.get(code);
         const part = room ? fallbackStore.participants.get(room.id)?.get(userId) : undefined;
@@ -5388,6 +5676,7 @@ export async function createApp() {
       } else {
         presenceRegistry.disconnectUserFromRoom(code, user.id);
       }
+      await syncRoomEmptyState(code, wsHub);
       await wsHub.broadcastParticipants(code).catch(() => {});
       wsHub.broadcastLobbyRefresh();
       res.json({ ok: true, viewerCount: wsHub.getOnlineCount(code) });
@@ -5860,6 +6149,11 @@ export async function createApp() {
         }
       });
     }
+    // Reconcile active/empty rooms on startup & run 20-minute empty-room sweep every 30s
+    void reconcileRoomsOnStartup(wsHub).catch(() => {});
+    setInterval(() => {
+      void sweepExpiredEmptyRooms(wsHub).catch(() => {});
+    }, 30_000).unref();
     // Persistent Node weekly cleanup scheduler (every 7 days)
     setInterval(() => {
       void runWeeklyCleanup();

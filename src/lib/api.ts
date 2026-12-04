@@ -218,10 +218,29 @@ export const api = {
     });
   },
 
+  unpublishMovie(movieId: number) {
+    return apiFetch<{
+      ok: boolean;
+      publicationStatus: string;
+      terminatedSessions: number;
+      deletedPublicationId?: string | null;
+    }>(`/api/movies/${movieId}/unpublish`, { method: 'POST' });
+  },
+
+  validateMovieSource(movieId: number) {
+    return apiFetch<{ ok: boolean; status: string; code?: string; error?: string }>(
+      `/api/movies/${movieId}/validate-source`,
+      { method: 'POST' }
+    );
+  },
+
   deleteMovie(movieId: number) {
-    return apiFetch<{ ok: boolean; driveFilePreserved: boolean }>(`/api/movies/${movieId}`, {
-      method: 'DELETE',
-    });
+    return apiFetch<{ ok: boolean; deleted?: boolean; driveFilePreserved: boolean }>(
+      `/api/movies/${movieId}`,
+      {
+        method: 'DELETE',
+      }
+    );
   },
 
   addMovieComment(movieId: number, content: string) {
