@@ -1561,7 +1561,7 @@ export async function generatePreviewFrame(
   const task = (async (): Promise<Buffer | null> => {
     activePreviewGenerations += 1;
     const ac = new AbortController();
-    const timeout = setTimeout(() => ac.abort(), 12_000);
+    const timeout = setTimeout(() => ac.abort(), 20_000);
     let closeLoopback: (() => void) | null = null;
     try {
       let inputTarget: string;
@@ -1579,7 +1579,6 @@ export async function generatePreviewFrame(
         '-hide_banner',
         '-loglevel',
         'error',
-        '-noaccurate_seek',
         '-ss',
         String(qSec),
         '-i',
@@ -1591,7 +1590,7 @@ export async function generatePreviewFrame(
         '-q:v',
         '6',
         '-f',
-        'image2',
+        'mjpeg',
         'pipe:1',
       ];
 
@@ -1612,6 +1611,7 @@ export async function generatePreviewFrame(
             : {}),
         });
         const chunks: Buffer[] = [];
+        let errSnippet = '';
         let settled = false;
         const finish = (buf: Buffer | null) => {
           if (settled) return;
@@ -1628,6 +1628,9 @@ export async function generatePreviewFrame(
         };
         ac.signal.addEventListener('abort', onAbort, { once: true });
 
+        proc.stderr?.on('data', (chunk: Buffer) => {
+          if (errSnippet.length < 400) errSnippet += chunk.toString();
+        });
         proc.stdout?.on('data', (chunk: Buffer) => {
           chunks.push(chunk);
         });
@@ -1637,6 +1640,9 @@ export async function generatePreviewFrame(
           if (code === 0 && out.length > 0) {
             finish(out);
           } else {
+            console.warn(
+              `Preview frame ffmpeg failed (${key} code=${code} bytes=${out.length}): ${redactAuthHeader(errSnippet.trim()).slice(0, 240)}`
+            );
             finish(null);
           }
         });
