@@ -71,10 +71,17 @@ export interface MovieItem {
 }
 
 export type PlayerLifecycleState =
+  | 'initializing'
+  | 'connecting'
   | 'metadata_loaded'
+  | 'waiting_for_frame'
   | 'source_validated'
   | 'loading'
   | 'buffering'
+  | 'seeking'
+  | 'switching_audio'
+  | 'switching_format'
+  | 'recovering'
   | 'playing'
   | 'paused'
   | 'ended'
@@ -244,10 +251,19 @@ export interface MovieMediaInfo {
   movieId: number;
   container: string;
   videoCodec: string | null;
+  videoProfile?: string | null;
+  pixelFormat?: string | null;
+  bitDepth?: number | null;
+  fps?: number | null;
   width: number | null;
   height: number | null;
-  audioTracks: ProbedAudioTrack[];
+  videoBrowserSupported?: boolean;
+  containerBrowserSupported?: boolean;
+  needsVideoTranscode?: boolean;
   needsAudioTranscode: boolean;
+  needsContainerRemux?: boolean;
+  compatibilityReasons?: string[];
+  audioTracks: ProbedAudioTrack[];
 }
 
 export type NavSection = 'home' | 'discover' | 'live' | 'library' | 'watchlist' | 'profile';

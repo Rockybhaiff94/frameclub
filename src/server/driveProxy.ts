@@ -740,13 +740,63 @@ export interface ProbedAudioTrackInfo {
 export interface MediaProbeSummary {
   container: string;
   videoCodec: string | null;
+  videoProfile: string | null;
+  pixelFormat: string | null;
+  bitDepth: number | null;
+  fps: number | null;
   width: number | null;
   height: number | null;
+  videoBrowserSupported: boolean;
+  containerBrowserSupported: boolean;
+  needsVideoTranscode: boolean;
+  needsAudioTranscode: boolean;
+  needsContainerRemux: boolean;
+  compatibilityReasons: string[];
   audioTracks: ProbedAudioTrackInfo[];
   probedAt: number;
 }
 
 const BROWSER_NATIVE_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
+const BROWSER_NATIVE_VIDEO_CODECS = new Set(['h264', 'vp8', 'vp9', 'av1']);
+const BROWSER_NATIVE_PIXEL_FORMATS = new Set(['yuv420p', 'yuvj420p', 'nv12']);
+
+export function classifyVideoCompatibility(input: {
+  videoCodec: string | null;
+  videoProfile: string | null;
+  pixelFormat: string | null;
+  bitDepth: number | null;
+}): { videoBrowserSupported: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  const codec = input.videoCodec?.toLowerCase() ?? null;
+  const profile = input.videoProfile ?? '';
+  const pixFmt = input.pixelFormat?.toLowerCase() ?? '';
+  const bitDepth = input.bitDepth ?? 8;
+
+  if (!codec) {
+    return { videoBrowserSupported: true, reasons };
+  }
+
+  if (!BROWSER_NATIVE_VIDEO_CODECS.has(codec)) {
+    reasons.push(`Video codec "${codec}" is not natively supported in browsers`);
+  }
+
+  const isHighBitDepth =
+    bitDepth > 8 ||
+    /(?:10|12)(?:le|be)|p010|p012/i.test(pixFmt) ||
+    /\b(?:high\s*10|main\s*10|rext|high\s*4:2:2|high\s*4:4:4)\b/i.test(profile);
+  if (isHighBitDepth) {
+    reasons.push(
+      `${bitDepth > 8 ? `${bitDepth}-bit` : 'High bit-depth'} video (${profile || pixFmt || codec}) requires 8-bit H.264 transcoding`
+    );
+  } else if (pixFmt && !BROWSER_NATIVE_PIXEL_FORMATS.has(pixFmt)) {
+    reasons.push(`Pixel format "${pixFmt}" requires yuv420p transcoding`);
+  }
+
+  return {
+    videoBrowserSupported: reasons.length === 0,
+    reasons,
+  };
+}
 
 const ISO639_LABELS: Record<string, string> = {
   hin: 'Hindi',
@@ -794,6 +844,10 @@ export function parseFfmpegProbeOutput(output: string): MediaProbeSummary {
   const container = containerMatch ? containerMatch[1].trim() : 'unknown';
 
   let videoCodec: string | null = null;
+  let videoProfile: string | null = null;
+  let pixelFormat: string | null = null;
+  let bitDepth: number | null = null;
+  let fps: number | null = null;
   let width: number | null = null;
   let height: number | null = null;
   const audioTracks: ProbedAudioTrackInfo[] = [];
@@ -818,6 +872,30 @@ export function parseFfmpegProbeOutput(output: string): MediaProbeSummary {
       if (kind === 'video' && !videoCodec) {
         const vCodecMatch = /^([a-zA-Z0-9_]+)/.exec(desc.trim());
         videoCodec = vCodecMatch ? vCodecMatch[1].toLowerCase() : null;
+        // Extract profile like (High), (High 10), (Main 10), skipping FourCC tags like (avc1 / 0x...)
+        const profileMatch = /^[a-zA-Z0-9_]+\s*\(([^)]+)\)/.exec(desc.trim());
+        if (profileMatch && !/0x[0-9a-f]+/i.test(profileMatch[1])) {
+          videoProfile = profileMatch[1].trim();
+        }
+        const pixMatch = /\b((?:yuv|yuvj|nv|p0|gbrp|rgb|bgr)[a-z0-9_]*)\b/i.exec(desc);
+        if (pixMatch) {
+          pixelFormat = pixMatch[1].toLowerCase();
+        }
+        if (/(?:12le|12be|p012)/i.test(pixelFormat || '')) {
+          bitDepth = 12;
+        } else if (
+          /(?:10le|10be|p010)/i.test(pixelFormat || '') ||
+          /\b(?:high\s*10|main\s*10)\b/i.test(videoProfile || '')
+        ) {
+          bitDepth = 10;
+        } else if (pixelFormat || videoCodec) {
+          bitDepth = 8;
+        }
+        const fpsMatch = /\b(\d+(?:\.\d+)?)\s*(?:fps|tbr)\b/i.exec(desc);
+        if (fpsMatch) {
+          const parsedFps = Number.parseFloat(fpsMatch[1]);
+          if (Number.isFinite(parsedFps) && parsedFps > 0) fps = parsedFps;
+        }
         const dimMatch = /\b(\d{3,5})x(\d{3,5})\b/.exec(desc);
         if (dimMatch) {
           width = Number.parseInt(dimMatch[1], 10);
@@ -895,11 +973,38 @@ export function parseFfmpegProbeOutput(output: string): MediaProbeSummary {
     }
   }
 
+  const videoCompat = classifyVideoCompatibility({
+    videoCodec,
+    videoProfile,
+    pixelFormat,
+    bitDepth,
+  });
+  const containerBrowserSupported = !/matroska|avi|flv|mpegts|asf/i.test(container);
+  const needsAudioTranscode = audioTracks.some((t) => !t.browserSupported);
+  const needsContainerRemux = !containerBrowserSupported;
+  const compatibilityReasons = [...videoCompat.reasons];
+  if (needsAudioTranscode) {
+    compatibilityReasons.push('Audio track requires AAC stereo transcoding');
+  }
+  if (needsContainerRemux) {
+    compatibilityReasons.push(`Container "${container}" requires fragmented MP4 remuxing`);
+  }
+
   return {
     container,
     videoCodec,
+    videoProfile,
+    pixelFormat,
+    bitDepth,
+    fps,
     width,
     height,
+    videoBrowserSupported: videoCompat.videoBrowserSupported,
+    containerBrowserSupported,
+    needsVideoTranscode: !videoCompat.videoBrowserSupported,
+    needsAudioTranscode,
+    needsContainerRemux,
+    compatibilityReasons,
     audioTracks,
     probedAt: Date.now(),
   };
@@ -1126,20 +1231,55 @@ async function startLoopbackRangeProxy(
         if (typeof proxyReq.headers.range === 'string' && proxyReq.headers.range) {
           headers.Range = proxyReq.headers.range;
         }
-        return fetch(buildSourceUrl(source), {
-          method: proxyReq.method === 'HEAD' ? 'HEAD' : 'GET',
-          headers,
-          signal: reqController.signal,
-        });
+        const attemptController = new AbortController();
+        const headerTimeout = setTimeout(() => attemptController.abort(), 20_000);
+        const onReqAbort = () => attemptController.abort();
+        if (reqController.signal.aborted) {
+          attemptController.abort();
+        } else {
+          reqController.signal.addEventListener('abort', onReqAbort, { once: true });
+        }
+        try {
+          return await fetch(buildSourceUrl(source), {
+            method: proxyReq.method === 'HEAD' ? 'HEAD' : 'GET',
+            headers,
+            signal: attemptController.signal,
+          });
+        } finally {
+          clearTimeout(headerTimeout);
+          reqController.signal.removeEventListener('abort', onReqAbort);
+        }
       };
 
-      let upstream = await doFetch();
-      if (upstream.status === 401 && source.type === 'drive' && source.refreshAccessToken) {
-        const fresh = await refreshTokenOnce();
-        if (fresh) {
-          upstream = await doFetch();
+      const fetchWithRetry = async (): Promise<globalThis.Response> => {
+        let lastResp: globalThis.Response | null = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (reqController.signal.aborted) {
+            throw new Error('Range request aborted');
+          }
+          try {
+            let resp = await doFetch();
+            if (resp.status === 401 && source.type === 'drive' && source.refreshAccessToken) {
+              const fresh = await refreshTokenOnce();
+              if (fresh) {
+                resp = await doFetch();
+              }
+            }
+            if ((resp.status === 429 || resp.status >= 500) && attempt < 2 && !reqController.signal.aborted) {
+              await resp.body?.cancel().catch(() => {});
+              await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+              continue;
+            }
+            return resp;
+          } catch (err) {
+            if (reqController.signal.aborted || attempt >= 2) throw err;
+            await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+          }
         }
-      }
+        return lastResp!;
+      };
+
+      const upstream = await fetchWithRetry();
 
       const respHeaders: Record<string, string> = {};
       for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
@@ -1170,6 +1310,24 @@ async function startLoopbackRangeProxy(
       let cacheBytes = 0;
 
       const nodeReadable = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>);
+      let readInactivityTimer: ReturnType<typeof setTimeout> | null = null;
+      const resetReadInactivity = () => {
+        if (readInactivityTimer) clearTimeout(readInactivityTimer);
+        readInactivityTimer = setTimeout(() => {
+          nodeReadable.destroy(new Error('Upstream range read inactivity timeout'));
+        }, 25_000);
+      };
+      resetReadInactivity();
+      nodeReadable.on('data', resetReadInactivity);
+      const clearReadTimer = () => {
+        if (readInactivityTimer) {
+          clearTimeout(readInactivityTimer);
+          readInactivityTimer = null;
+        }
+      };
+      nodeReadable.once('end', clearReadTimer);
+      nodeReadable.once('close', clearReadTimer);
+
       if (cacheChunks) {
         nodeReadable.on('data', (chunk: Buffer) => {
           if (cacheBytes + chunk.length <= MAX_RANGE_CACHE_ENTRY_BYTES) {
@@ -1253,6 +1411,7 @@ export function streamTranscodedAacStream(
     roomId?: number;
     audioTrackIndex?: number;
     copyAudioIfCompatible?: boolean;
+    transcodeVideo?: boolean;
   }
 ): boolean {
   const ffmpegBin = resolveFfmpegBinary();
@@ -1370,8 +1529,30 @@ export function streamTranscodedAacStream(
         '0:v:0',
         '-map',
         `0:a:${audioTrackIdx}?`,
-        '-c:v',
-        'copy',
+        ...(context?.transcodeVideo
+          ? [
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-tune',
+              'zerolatency',
+              '-crf',
+              '22',
+              '-pix_fmt',
+              'yuv420p',
+              '-profile:v',
+              'high',
+              '-level',
+              '4.1',
+              '-g',
+              '48',
+              '-keyint_min',
+              '48',
+              '-sc_threshold',
+              '0',
+            ]
+          : ['-c:v', 'copy']),
         ...(context?.copyAudioIfCompatible
           ? ['-c:a', 'copy']
           : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']),
@@ -1405,6 +1586,41 @@ export function streamTranscodedAacStream(
 
       let errSnippet = '';
       let emittedBytes = false;
+      let totalOutputBytes = 0;
+      let ffmpegTimedOut = false;
+      const startedAtMs = Date.now();
+      let inactivityTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        ffmpegTimedOut = true;
+        console.error(
+          `FFmpeg startup/output timeout after 30s (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} videoTranscode=${Boolean(context?.transcodeVideo)} bytes=${totalOutputBytes})`
+        );
+        cleanup();
+        if (!res.headersSent) {
+          res.status(504).json({
+            code: 'FFMPEG_TRANSCODE_TIMEOUT',
+            error: 'Media transcoding timed out before producing playable output.',
+          });
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+      }, 30_000);
+      const resetOutputWatchdog = () => {
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        inactivityTimer = setTimeout(() => {
+          ffmpegTimedOut = true;
+          console.error(
+            `FFmpeg output inactivity timeout (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} bytes=${totalOutputBytes})`
+          );
+          cleanup();
+          if (!res.writableEnded) res.destroy();
+        }, 30_000);
+      };
+      const clearOutputWatchdog = () => {
+        if (inactivityTimer) {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = null;
+        }
+      };
 
       proc.stderr?.on('data', (chunk) => {
         if (errSnippet.length < 400) {
@@ -1413,7 +1629,9 @@ export function streamTranscodedAacStream(
       });
 
       proc.stdout?.on('data', (chunk: Buffer) => {
-        if (clientClosed || res.writableEnded) return;
+        if (clientClosed || res.writableEnded || ffmpegTimedOut) return;
+        resetOutputWatchdog();
+        totalOutputBytes += chunk.length;
         if (!emittedBytes) {
           emittedBytes = true;
           if (!res.headersSent) {
@@ -1421,6 +1639,7 @@ export function streamTranscodedAacStream(
             res.setHeader('Content-Type', 'video/mp4');
             res.setHeader('Cache-Control', 'private, no-store');
             res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+            res.setHeader('X-FrameClub-Video-Mode', context?.transcodeVideo ? 'h264-8bit' : 'copy');
           }
         }
         if (!res.write(chunk)) {
@@ -1432,30 +1651,45 @@ export function streamTranscodedAacStream(
       });
 
       proc.on('close', (code) => {
+        clearOutputWatchdog();
         cleanup();
+        if (ffmpegTimedOut) return;
+        const durationMs = Date.now() - startedAtMs;
         if (!emittedBytes && errSnippet.trim()) {
           console.error(
-            `FFmpeg transcode failed before output (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} code=${code}): ${redactAuthHeader(errSnippet.trim()).slice(0, 280)}`
+            `FFmpeg transcode failed before output (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} code=${code} ms=${durationMs}): ${redactAuthHeader(errSnippet.trim()).slice(0, 280)}`
           );
-        } else if (code && code !== 0 && errSnippet.trim()) {
+        } else if (code && code !== 0 && !clientClosed) {
           console.error(
-            `FFmpeg transcode warning/error (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} code=${code}): ${redactAuthHeader(errSnippet.trim()).slice(0, 280)}`
+            `FFmpeg transcode exited abnormally (movie=${context?.movieId ?? '?'} track=${audioTrackIdx} code=${code} bytes=${totalOutputBytes} ms=${durationMs}): ${redactAuthHeader(errSnippet.trim()).slice(0, 280)}`
           );
         }
 
         if (!res.headersSent) {
-          res.status(502).json({ error: 'Audio compatibility transcode failed to start.' });
+          res.status(502).json({
+            code: 'FFMPEG_TRANSCODE_FAILED',
+            error: 'Media compatibility transcode failed to start.',
+          });
         } else if (!res.writableEnded) {
-          res.end();
+          // If FFmpeg crashed mid-stream (non-zero exit), destroy socket rather than clean EOF
+          if (code && code !== 0 && !clientClosed) {
+            res.destroy();
+          } else {
+            res.end();
+          }
         }
       });
 
       proc.on('error', () => {
+        clearOutputWatchdog();
         cleanup();
         if (!res.headersSent) {
-          res.status(502).end();
+          res.status(502).json({
+            code: 'FFMPEG_TRANSCODE_FAILED',
+            error: 'Media compatibility transcode process failed.',
+          });
         } else if (!res.writableEnded) {
-          res.end();
+          res.destroy();
         }
       });
     } catch (err) {

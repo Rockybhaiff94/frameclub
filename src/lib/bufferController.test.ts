@@ -300,3 +300,134 @@ test('generatePreviewFrame extracts JPEG and serves subsequent quantized request
 
   srcServer.close();
 });
+
+test('parseFfmpegProbeOutput detects 10-bit H.264 and HEVC as requiring video transcode while keeping 8-bit H.264 on video-copy', async () => {
+  const { parseFfmpegProbeOutput } = await import('../server/driveProxy');
+
+  const xmen10BitProbe = `
+Input #0, matroska,webm, from 'X-Men.2000.1080p.10Bit.BluRay.Hindi.English.mkv':
+  Stream #0:0(eng): Video: h264 (High 10), yuv420p10le(tv, bt709, progressive), 1920x1080, 23.98 fps, 23.98 tbr
+  Stream #0:1(hin): Audio: eac3, 48000 Hz, 5.1(side), fltp, 640 kb/s
+  Stream #0:2(eng): Audio: aac (LC), 48000 Hz, stereo, fltp
+`;
+  const parsed10Bit = parseFfmpegProbeOutput(xmen10BitProbe);
+  assert.equal(parsed10Bit.videoCodec, 'h264');
+  assert.equal(parsed10Bit.videoProfile, 'High 10');
+  assert.equal(parsed10Bit.pixelFormat, 'yuv420p10le');
+  assert.equal(parsed10Bit.bitDepth, 10);
+  assert.equal(parsed10Bit.videoBrowserSupported, false);
+  assert.equal(parsed10Bit.needsVideoTranscode, true);
+  assert.equal(parsed10Bit.needsAudioTranscode, true);
+  assert.equal(parsed10Bit.needsContainerRemux, true);
+
+  const normal8BitProbe = `
+Input #0, matroska,webm, from 'Resident.Evil.2026.1080p.mkv':
+  Stream #0:0(eng): Video: h264 (High), yuv420p(tv, bt709, progressive), 1920x1080, 24 fps
+  Stream #0:1(hin): Audio: eac3, 48000 Hz, 5.1(side), fltp
+`;
+  const parsed8Bit = parseFfmpegProbeOutput(normal8BitProbe);
+  assert.equal(parsed8Bit.videoCodec, 'h264');
+  assert.equal(parsed8Bit.bitDepth, 8);
+  assert.equal(parsed8Bit.videoBrowserSupported, true);
+  assert.equal(parsed8Bit.needsVideoTranscode, false);
+  assert.equal(parsed8Bit.needsAudioTranscode, true);
+});
+
+test('streamTranscodedAacStream transcodes 10-bit MKV to 8-bit yuv420p H.264 MP4 when transcodeVideo=true and fails cleanly on bad input', async () => {
+  const { streamTranscodedAacStream, resolveFfmpegBinary } = await import('../server/driveProxy');
+  const ffmpeg = resolveFfmpegBinary();
+  if (!ffmpeg) return;
+
+  const http = await import('node:http');
+  const { spawn, spawnSync } = await import('node:child_process');
+  // Generate a tiny 10-bit yuv420p10le H.264 MKV
+  const gen = spawn(ffmpeg, [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc=duration=2:size=160x90:rate=12',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=440:duration=2',
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p10le',
+    '-preset',
+    'ultrafast',
+    '-c:a',
+    'aac',
+    '-f',
+    'matroska',
+    'pipe:1',
+  ]);
+  const chunks: Buffer[] = [];
+  gen.stdout.on('data', (c: Buffer) => chunks.push(c));
+  await new Promise((r) => gen.on('close', r));
+  const mkv10Bit = Buffer.concat(chunks);
+  assert.ok(mkv10Bit.length > 500, 'Expected synthetic 10-bit MKV fixture');
+
+  const srcServer = http.createServer((req, res) => {
+    if (req.url === '/bad.mkv') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Length': String(mkv10Bit.length), 'Accept-Ranges': 'bytes' });
+    res.end(mkv10Bit);
+  });
+  await new Promise<void>((r) => srcServer.listen(0, '127.0.0.1', r));
+  const srcPort = (srcServer.address() as { port: number }).port;
+
+  const appServer = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const isBad = u.pathname === '/bad';
+    const fakeReq = req as unknown as import('express').Request;
+    const fakeRes = res as unknown as import('express').Response;
+    fakeRes.status = (code: number) => {
+      res.statusCode = code;
+      return fakeRes;
+    };
+    fakeRes.json = (obj: unknown) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(obj));
+      return fakeRes;
+    };
+    streamTranscodedAacStream(
+      fakeReq,
+      fakeRes,
+      { type: 'remote', url: `http://127.0.0.1:${srcPort}/${isBad ? 'bad.mkv' : '10bit.mkv'}` },
+      0,
+      { movieId: 777, roomId: 1, audioTrackIndex: 0, transcodeVideo: true }
+    );
+  });
+  await new Promise<void>((r) => appServer.listen(0, '127.0.0.1', r));
+  const appPort = (appServer.address() as { port: number }).port;
+
+  const okResp = await fetch(`http://127.0.0.1:${appPort}/ok`);
+  const okBuf = Buffer.from(await okResp.arrayBuffer());
+  assert.equal(okResp.status, 200);
+  assert.equal(okResp.headers.get('x-frameclub-video-mode'), 'h264-8bit');
+  assert.equal(okBuf.includes('ftyp'), true);
+
+  // Probe the transcoded output to verify it is now 8-bit yuv420p H.264
+  const probeOut = spawnSync(ffmpeg, ['-hide_banner', '-i', 'pipe:0'], {
+    input: okBuf,
+    encoding: 'utf8',
+  });
+  assert.match(probeOut.stderr || '', /h264/i);
+  assert.match(probeOut.stderr || '', /yuv420p\b/i);
+
+  // Failing input must return 502 FFMPEG_TRANSCODE_FAILED rather than 200 OK
+  const badResp = await fetch(`http://127.0.0.1:${appPort}/bad`);
+  assert.equal(badResp.status, 502);
+  const badJson = (await badResp.json()) as { code?: string };
+  assert.equal(badJson.code, 'FFMPEG_TRANSCODE_FAILED');
+
+  appServer.close();
+  srcServer.close();
+});

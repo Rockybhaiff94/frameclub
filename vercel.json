@@ -48,6 +48,8 @@
     { "source": "/api/movies/:id/stream", "destination": "https://frameclub-backend.onrender.com/api/movies/:id/stream" },
     { "source": "/.proxy/api/movies/:id/media-info", "destination": "https://frameclub-backend.onrender.com/api/movies/:id/media-info" },
     { "source": "/api/movies/:id/media-info", "destination": "https://frameclub-backend.onrender.com/api/movies/:id/media-info" },
+    { "source": "/.proxy/api/movies/:id/preview-frame", "destination": "https://frameclub-backend.onrender.com/api/movies/:id/preview-frame" },
+    { "source": "/api/movies/:id/preview-frame", "destination": "https://frameclub-backend.onrender.com/api/movies/:id/preview-frame" },
     { "source": "/.proxy/api/(.*)", "destination": "/api/index" },
     { "source": "/.proxy/auth/(.*)", "destination": "/api/index" },
     { "source": "/.proxy/drive-setup", "destination": "/api/index" },

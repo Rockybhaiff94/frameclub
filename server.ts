@@ -4041,10 +4041,19 @@ export async function createApp() {
           movieId,
           container: 'unknown',
           videoCodec: null,
+          videoProfile: null,
+          pixelFormat: null,
+          bitDepth: null,
+          fps: null,
           width: null,
           height: null,
-          audioTracks: [],
+          videoBrowserSupported: true,
+          containerBrowserSupported: true,
+          needsVideoTranscode: false,
           needsAudioTranscode: false,
+          needsContainerRemux: false,
+          compatibilityReasons: [],
+          audioTracks: [],
         });
         return;
       }
@@ -4053,12 +4062,20 @@ export async function createApp() {
         movieId,
         container: summary.container,
         videoCodec: summary.videoCodec,
+        videoProfile: summary.videoProfile,
+        pixelFormat: summary.pixelFormat,
+        bitDepth: summary.bitDepth,
+        fps: summary.fps,
         width: summary.width,
         height: summary.height,
-        audioTracks: summary.audioTracks,
+        videoBrowserSupported: summary.videoBrowserSupported,
+        containerBrowserSupported: summary.containerBrowserSupported,
+        needsVideoTranscode: summary.needsVideoTranscode,
         needsAudioTranscode:
-          summary.audioTracks.some((t) => !t.browserSupported) ||
-          /matroska|avi/i.test(summary.container),
+          summary.needsAudioTranscode || summary.needsContainerRemux || summary.needsVideoTranscode,
+        needsContainerRemux: summary.needsContainerRemux,
+        compatibilityReasons: summary.compatibilityReasons,
+        audioTracks: summary.audioTracks,
       });
     } catch (error) {
       console.error('Media info probe failed:', error);
@@ -4094,7 +4111,9 @@ export async function createApp() {
       const verified = ticketCheck.payload;
 
       const audioTrackIdx = Math.max(0, Number.parseInt(String(req.query.audioTrack ?? '0'), 10) || 0);
-      const wantAudioCompat = req.query.audioCompat === 'aac' || audioTrackIdx > 0;
+      const wantVideoCompat = req.query.videoCompat === 'h264';
+      const wantAudioCompat =
+        req.query.audioCompat === 'aac' || audioTrackIdx > 0 || wantVideoCompat;
       const compatStartSec = Math.max(0, Number.parseFloat(String(req.query.start ?? '0')) || 0);
 
       const proxyToTranscodeBackendIfNeeded = async (): Promise<boolean> => {
@@ -4104,7 +4123,7 @@ export async function createApp() {
         ).replace(/\/+$/, '');
         if (!backendOrigin || req.headers['x-fc-transcode-hop'] === '1') return false;
         try {
-          const targetUrl = `${backendOrigin}/api/movies/${movieId}/stream?ticket=${encodeURIComponent(ticket)}&audioCompat=aac&audioTrack=${audioTrackIdx}&start=${compatStartSec}`;
+          const targetUrl = `${backendOrigin}/api/movies/${movieId}/stream?ticket=${encodeURIComponent(ticket)}&audioCompat=aac&audioTrack=${audioTrackIdx}&start=${compatStartSec}${wantVideoCompat ? '&videoCompat=h264' : ''}`;
           const upstream = await fetch(targetUrl, {
             headers: { 'x-fc-transcode-hop': '1' },
           });
@@ -4225,6 +4244,7 @@ export async function createApp() {
           const copyAudioIfCompatible = Boolean(
             chosenTrack && chosenTrack.codec === 'aac' && chosenTrack.channels <= 2
           );
+          const transcodeVideo = wantVideoCompat || Boolean(cachedProbe?.needsVideoTranscode);
           if (
             streamTranscodedAacStream(
               req,
@@ -4236,6 +4256,7 @@ export async function createApp() {
                 roomId: verified.roomId,
                 audioTrackIndex: audioTrackIdx,
                 copyAudioIfCompatible,
+                transcodeVideo,
               }
             )
           ) {
@@ -4392,6 +4413,7 @@ export async function createApp() {
                   movieId: movie.id,
                   roomId: verified.roomId,
                   audioTrackIndex: audioTrackIdx,
+                  transcodeVideo: wantVideoCompat,
                 }
               ))
           ) {

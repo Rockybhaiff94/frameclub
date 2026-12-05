@@ -63,7 +63,10 @@ import {
   isTimestampBuffered,
 } from '../lib/bufferController';
 import {
+  classifyMediaError,
+  computeDisplayedMovieTime,
   isTicketExpiringSoon,
+  logPlaybackDiag,
   PlaybackOperationCoordinator,
 } from '../lib/playbackOperations';
 import {
@@ -143,10 +146,13 @@ export function WatchPartyRoom({
   const [audioCompatMode, setAudioCompatMode] = useState<boolean>(() =>
     /matroska|mkv|avi/i.test(initialRoom.movie.mediaFormat || '')
   );
+  const [videoCompatMode, setVideoCompatMode] = useState<boolean>(false);
   const [compatStartSec, setCompatStartSec] = useState<number>(0);
   const audioCompatModeRef = useRef<boolean>(audioCompatMode);
+  const videoCompatModeRef = useRef<boolean>(false);
   const compatStartSecRef = useRef<number>(0);
   const compatTriedRef = useRef<boolean>(audioCompatMode);
+  const videoCompatTriedRef = useRef<boolean>(false);
   const bufferControllerRef = useRef<AdaptiveBufferController | null>(null);
   if (!bufferControllerRef.current) {
     const navConn =
@@ -165,10 +171,16 @@ export function WatchPartyRoom({
   const ticketRefreshPromiseRef = useRef<Promise<string | null> | null>(null);
   const ticketRecoveryTriedRef = useRef<boolean>(false);
   const localCommandGuardUntilRef = useRef<number>(0);
+  const streamGenerationRef = useRef<number>(0);
+  const lastRenderedFramePosRef = useRef<number>(initialRoom.playback.positionSec || 0);
+  const recoveryTargetPosRef = useRef<number | null>(null);
+  const hasDecodedFrameRef = useRef<boolean>(false);
+  const retryCountRef = useRef<number>(0);
+  const noProgressWatchdogRef = useRef<number | null>(null);
   const [buffering, setBuffering] = useState<boolean>(true);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [hasDecodedFrame, setHasDecodedFrame] = useState<boolean>(false);
-  const [playerState, setPlayerState] = useState<PlayerLifecycleState>('loading');
+  const [playerState, setPlayerState] = useState<PlayerLifecycleState>('initializing');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [immersiveMode, setImmersiveMode] = useState<boolean>(false);
   const [showNormalMembersPanel, setShowNormalMembersPanel] = useState<boolean>(false);
@@ -191,6 +203,7 @@ export function WatchPartyRoom({
   >([]);
   const [probedAudioTracks, setProbedAudioTracks] = useState<ProbedAudioTrack[]>([]);
   const [selectedAudioTrackIdx, setSelectedAudioTrackIdx] = useState<number>(0);
+  const selectedAudioTrackIdxRef = useRef<number>(0);
   const [selectedLanguage, setSelectedLanguage] = useState<string>(
     initialRoom.selectedLanguage || initialRoom.movie.audioTracks?.[0] || 'Original Stereo'
   );
@@ -237,8 +250,142 @@ export function WatchPartyRoom({
   }, [audioCompatMode]);
 
   useEffect(() => {
+    videoCompatModeRef.current = videoCompatMode;
+  }, [videoCompatMode]);
+
+  useEffect(() => {
     compatStartSecRef.current = compatStartSec;
   }, [compatStartSec]);
+
+  useEffect(() => {
+    selectedAudioTrackIdxRef.current = selectedAudioTrackIdx;
+  }, [selectedAudioTrackIdx]);
+
+  const clearNoProgressWatchdog = useCallback(() => {
+    if (noProgressWatchdogRef.current !== null) {
+      window.clearTimeout(noProgressWatchdogRef.current);
+      noProgressWatchdogRef.current = null;
+    }
+  }, []);
+
+  const markFrameDecoded = useCallback(
+    (v: HTMLVideoElement) => {
+      clearNoProgressWatchdog();
+      retryCountRef.current = 0;
+      const absPos =
+        (audioCompatModeRef.current || videoCompatModeRef.current ? compatStartSecRef.current : 0) +
+        (Number.isFinite(v.currentTime) ? v.currentTime : 0);
+      lastRenderedFramePosRef.current = absPos;
+      recoveryTargetPosRef.current = null;
+      if (!hasDecodedFrameRef.current) {
+        hasDecodedFrameRef.current = true;
+        setHasDecodedFrame(true);
+        logPlaybackDiag('first_decoded_frame', {
+          movieId: room.movieId,
+          roomId: room.id,
+          positionSec: Number(absPos.toFixed(2)),
+          audioCompat: audioCompatModeRef.current,
+          videoCompat: videoCompatModeRef.current,
+          readyState: v.readyState,
+        });
+      }
+      setBuffering(false);
+    },
+    [clearNoProgressWatchdog, room.id, room.movieId]
+  );
+
+  const switchStreamSource = useCallback(
+    (opts: {
+      opType: 'compat_switch' | 'audio_switch' | 'session_recover';
+      audioCompat?: boolean;
+      videoCompat?: boolean;
+      audioTrackIdx?: number;
+      languageLabel?: string;
+      targetPosSec?: number;
+      wasPlaying?: boolean;
+      reason: string;
+    }) => {
+      const video = videoRef.current;
+      const isCompatCurrently = audioCompatModeRef.current || videoCompatModeRef.current;
+      const currentAbsPos =
+        opts.targetPosSec !== undefined
+          ? Math.max(0, opts.targetPosSec)
+          : video && video.readyState >= 1 && Number.isFinite(video.currentTime)
+            ? Math.max(0, (isCompatCurrently ? compatStartSecRef.current : 0) + video.currentTime)
+            : Math.max(0, recoveryTargetPosRef.current ?? lastRenderedFramePosRef.current);
+      const resumeAt = Math.max(0, Math.floor(currentAbsPos));
+      const wasPlaying =
+        opts.wasPlaying ??
+        Boolean(playbackRef.current.isPlaying || (video && !video.paused));
+      const nextTrackIdx = opts.audioTrackIdx ?? selectedAudioTrackIdxRef.current;
+
+      if (video && !video.paused) {
+        video.pause();
+      }
+      clearNoProgressWatchdog();
+      bufferControllerRef.current?.onSeekStart();
+      streamGenerationRef.current += 1;
+
+      const op = opCoordinatorRef.current?.start({
+        type: opts.opType,
+        targetPositionSec: resumeAt,
+        targetAudioTrackIdx: nextTrackIdx,
+        wasPlaying,
+        label: opts.languageLabel,
+      });
+
+      recoveryTargetPosRef.current = resumeAt;
+      compatStartSecRef.current = resumeAt;
+      lastCompatSeekAtRef.current = Date.now();
+      initialSyncedRef.current = false;
+      hasDecodedFrameRef.current = false;
+      setHasDecodedFrame(false);
+      setNeedsUnmutePrompt(false);
+      setVideoError(null);
+      setBuffering(true);
+      setCompatStartSec(resumeAt);
+
+      if (opts.audioCompat !== undefined) {
+        audioCompatModeRef.current = opts.audioCompat;
+        setAudioCompatMode(opts.audioCompat);
+        if (opts.audioCompat) compatTriedRef.current = true;
+      }
+      if (opts.videoCompat !== undefined) {
+        videoCompatModeRef.current = opts.videoCompat;
+        setVideoCompatMode(opts.videoCompat);
+        if (opts.videoCompat) videoCompatTriedRef.current = true;
+      }
+      if (opts.audioTrackIdx !== undefined) {
+        selectedAudioTrackIdxRef.current = opts.audioTrackIdx;
+        setSelectedAudioTrackIdx(opts.audioTrackIdx);
+      }
+      if (opts.languageLabel !== undefined) {
+        setSelectedLanguage(opts.languageLabel);
+      }
+      setPlayerState(
+        opts.opType === 'audio_switch'
+          ? 'switching_audio'
+          : opts.opType === 'compat_switch'
+            ? 'switching_format'
+            : 'recovering'
+      );
+
+      logPlaybackDiag('source_switch_started', {
+        movieId: room.movieId,
+        roomId: room.id,
+        opId: op?.opId,
+        opType: opts.opType,
+        reason: opts.reason,
+        resumeAt,
+        wasPlaying,
+        audioCompat: opts.audioCompat ?? audioCompatModeRef.current,
+        videoCompat: opts.videoCompat ?? videoCompatModeRef.current,
+        trackIdx: nextTrackIdx,
+        generation: streamGenerationRef.current,
+      });
+    },
+    [clearNoProgressWatchdog, room.id, room.movieId]
+  );
 
   useEffect(() => {
     const prefs = loadUserAudioPrefs(currentUser.uid);
@@ -324,9 +471,13 @@ export function WatchPartyRoom({
       const video = videoRef.current;
       if (!video) return;
 
-      // Never fight an active audio-track switch or session recovery; onCanPlay completes it with preserved play/pause state
+      // Never fight an active audio-track switch, format switch, or session recovery; onCanPlay completes it
       const activeOpType = opCoordinatorRef.current?.getActive()?.type;
-      if (activeOpType === 'audio_switch' || activeOpType === 'session_recover') {
+      if (
+        activeOpType === 'audio_switch' ||
+        activeOpType === 'compat_switch' ||
+        activeOpType === 'session_recover'
+      ) {
         return;
       }
 
@@ -728,15 +879,29 @@ export function WatchPartyRoom({
     };
   }, [currentUser.id, initialRoom.code, onNotify, onRoomClosed, syncVideoElement]);
 
-  // Smooth UI timeline updater + drift check every 1s
+  // Smooth UI timeline updater + drift check every 500ms
   useEffect(() => {
     const id = setInterval(() => {
       const video = videoRef.current;
       const pb = playbackRef.current;
+      const isCompat = audioCompatModeRef.current || videoCompatModeRef.current;
       if (video && video.readyState >= 1) {
         const movieTime =
-          (audioCompatModeRef.current ? compatStartSecRef.current : 0) + video.currentTime;
-        setDisplayTime(movieTime);
+          (isCompat ? compatStartSecRef.current : 0) + video.currentTime;
+        if (hasDecodedFrameRef.current) {
+          lastRenderedFramePosRef.current = movieTime;
+        }
+        setDisplayTime(
+          computeDisplayedMovieTime({
+            videoReadyState: video.readyState,
+            videoCurrentTime: video.currentTime,
+            hasDecodedFrame: hasDecodedFrameRef.current,
+            compatMode: isCompat,
+            compatStartSec: compatStartSecRef.current,
+            lastRenderedFramePosSec: lastRenderedFramePosRef.current,
+            recoveryTargetPosSec: recoveryTargetPosRef.current,
+          })
+        );
         // Only run periodic drift correction while actively playing or out-of-sync with play state;
         // never re-sync or reload a locally paused player.
         if (pb.isPlaying || !video.paused) {
@@ -761,13 +926,12 @@ export function WatchPartyRoom({
             vExt.webkitAudioDecodedByteCount === 0
           ) {
             if (!compatTriedRef.current) {
-              compatTriedRef.current = true;
-              const resumeAt = Math.max(0, Math.floor(movieTime));
-              initialSyncedRef.current = false;
-              setCompatStartSec(resumeAt);
-              setAudioCompatMode(true);
-              setBuffering(true);
               setAudioDiagnostic('Switching to browser-compatible AAC audio...');
+              switchStreamSource({
+                opType: 'compat_switch',
+                audioCompat: true,
+                reason: 'webkit_zero_audio_bytes',
+              });
             } else {
               setAudioDiagnostic(
                 'No decodable audio track found in this video source.'
@@ -781,11 +945,21 @@ export function WatchPartyRoom({
           }
         }
       } else {
-        setDisplayTime(computeExpectedPosition(pb, Date.now() + clockOffsetRef.current));
+        setDisplayTime(
+          computeDisplayedMovieTime({
+            videoReadyState: video?.readyState ?? 0,
+            videoCurrentTime: video?.currentTime ?? 0,
+            hasDecodedFrame: false,
+            compatMode: isCompat,
+            compatStartSec: compatStartSecRef.current,
+            lastRenderedFramePosSec: lastRenderedFramePosRef.current,
+            recoveryTargetPosSec: recoveryTargetPosRef.current,
+          })
+        );
       }
     }, 500);
     return () => clearInterval(id);
-  }, [syncVideoElement]);
+  }, [syncVideoElement, switchStreamSource]);
 
   // Record unique view when playback runs + save progress periodically
   useEffect(() => {
@@ -837,51 +1011,71 @@ export function WatchPartyRoom({
     };
   }, [room.code]);
 
-  // Probe real movie streams (container, audio codecs, Hindi/English tracks) with backend caching
+  // Probe real movie streams (container, video pixel format/10-bit, audio codecs, Hindi/English tracks)
   useEffect(() => {
     let active = true;
     const rawUrl = room.streamUrl || '';
     const qIdx = rawUrl.indexOf('ticket=');
     const ticket =
       qIdx >= 0 ? decodeURIComponent(rawUrl.slice(qIdx + 7).split('&')[0] || '') : undefined;
+    const probeGen = streamGenerationRef.current;
     void api
       .getMovieMediaInfo(room.movieId, ticket)
       .then((info) => {
-        if (!active) return;
-        if (!info.audioTracks?.length) {
-          if (info.container && info.container !== 'unknown') {
-            setAudioDiagnostic('No audio track found in this video source.');
-          }
-          return;
-        }
-        setProbedAudioTracks(info.audioTracks);
-        if (info.needsAudioTranscode && !audioCompatModeRef.current) {
-          setAudioCompatMode(true);
+        if (!active || probeGen !== streamGenerationRef.current) return;
+        const tracks = info.audioTracks || [];
+        if (!tracks.length && info.container && info.container !== 'unknown') {
+          setAudioDiagnostic('No audio track found in this video source.');
         }
         const preferredIdx = initialRoom.selectedLanguage
-          ? info.audioTracks.findIndex(
+          ? tracks.findIndex(
               (t) =>
                 t.label.toLowerCase().includes(initialRoom.selectedLanguage!.toLowerCase()) ||
-                (t.language && initialRoom.selectedLanguage!.toLowerCase().startsWith(t.language.toLowerCase()))
+                (t.language &&
+                  initialRoom.selectedLanguage!
+                    .toLowerCase()
+                    .startsWith(t.language.toLowerCase()))
             )
           : 0;
-        const resolvedIdx = preferredIdx >= 0 ? preferredIdx : 0;
-        setSelectedAudioTrackIdx(resolvedIdx);
-        setSelectedLanguage(info.audioTracks[resolvedIdx].label);
-        setNativeAudioTracks(
-          info.audioTracks.map((t) => ({
-            index: t.index,
-            label: t.label,
-            language: t.language || '',
-            enabled: t.index === resolvedIdx,
-          }))
+        const resolvedIdx = tracks.length > 0 ? (preferredIdx >= 0 ? preferredIdx : 0) : 0;
+        if (tracks.length > 0) {
+          setProbedAudioTracks(tracks);
+          setSelectedAudioTrackIdx(resolvedIdx);
+          selectedAudioTrackIdxRef.current = resolvedIdx;
+          setSelectedLanguage(tracks[resolvedIdx].label);
+          setNativeAudioTracks(
+            tracks.map((t) => ({
+              index: t.index,
+              label: t.label,
+              language: t.language || '',
+              enabled: t.index === resolvedIdx,
+            }))
+          );
+        }
+
+        const needsVideo = Boolean(info.needsVideoTranscode);
+        const needsCompat = Boolean(
+          needsVideo || info.needsAudioTranscode || info.needsContainerRemux
         );
+        if (
+          needsCompat &&
+          (!audioCompatModeRef.current || (needsVideo && !videoCompatModeRef.current))
+        ) {
+          switchStreamSource({
+            opType: 'compat_switch',
+            audioCompat: true,
+            videoCompat: needsVideo,
+            audioTrackIdx: resolvedIdx,
+            languageLabel: tracks[resolvedIdx]?.label,
+            reason: needsVideo ? 'media_info_video_10bit_or_codec' : 'media_info_audio_or_container',
+          });
+        }
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [room.movieId, room.streamUrl, initialRoom.selectedLanguage]);
+  }, [room.movieId, room.streamUrl, initialRoom.selectedLanguage, switchStreamSource]);
 
   useEffect(() => {
     let active = true;
@@ -1034,29 +1228,14 @@ export function WatchPartyRoom({
       void ensureFreshStreamTicket(false).then((freshUrl) => {
         const v = videoRef.current;
         if (!v) return;
-        const wasPlaying = playbackRef.current.isPlaying;
         if (v.error || videoError) {
-          const resumeAt = Math.max(
-            0,
-            Math.floor(
-              (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
-                (Number.isFinite(v.currentTime) ? v.currentTime : displayTime)
-            )
-          );
-          opCoordinatorRef.current?.start({
-            type: 'session_recover',
-            targetPositionSec: resumeAt,
-            targetAudioTrackIdx: selectedAudioTrackIdx,
-            wasPlaying,
+          switchStreamSource({
+            opType: 'session_recover',
+            wasPlaying: playbackRef.current.isPlaying,
+            reason: 'visibility_recover',
           });
-          setVideoError(null);
-          setBuffering(true);
-          if (audioCompatModeRef.current) {
-            compatStartSecRef.current = resumeAt;
-            setCompatStartSec(resumeAt);
-          }
           if (freshUrl) {
-            v.load();
+            window.setTimeout(() => videoRef.current?.load(), 30);
           }
         }
       });
@@ -1486,33 +1665,8 @@ export function WatchPartyRoom({
                 (t.language && label.toLowerCase().includes(t.language.toLowerCase()))
             );
       const nextIdx = matched ? matched.index : typeof trackIdx === 'number' ? trackIdx : 0;
-      const resumeAt = Math.max(
-        0,
-        Math.floor(
-          (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
-            (video && Number.isFinite(video.currentTime) ? video.currentTime : displayTime)
-        )
-      );
-      const wasPlaying = Boolean(
-        video ? !video.paused || playbackRef.current.isPlaying : playbackRef.current.isPlaying
-      );
-
-      // Pause video immediately while switching audio so video never advances ahead of audio
-      if (video && !video.paused) {
-        video.pause();
-      }
-      bufferControllerRef.current?.onSeekStart();
-      opCoordinatorRef.current?.start({
-        type: 'audio_switch',
-        targetPositionSec: resumeAt,
-        targetAudioTrackIdx: nextIdx,
-        wasPlaying,
-        label: matched?.label ?? label,
-      });
+      const nextLabel = matched?.label ?? label;
       void ensureFreshStreamTicket(false);
-
-      setSelectedAudioTrackIdx(nextIdx);
-      setSelectedLanguage(matched?.label ?? label);
       setNativeAudioTracks(
         probedAudioTracks.map((t) => ({
           index: t.index,
@@ -1521,16 +1675,15 @@ export function WatchPartyRoom({
           enabled: t.index === nextIdx,
         }))
       );
-      if (audioCompatModeRef.current || probedAudioTracks.length > 1) {
-        initialSyncedRef.current = false;
-        compatStartSecRef.current = resumeAt;
-        lastCompatSeekAtRef.current = Date.now();
-        setCompatStartSec(resumeAt);
-        setAudioCompatMode(true);
-        setBuffering(true);
-      }
+      switchStreamSource({
+        opType: 'audio_switch',
+        audioCompat: audioCompatModeRef.current || probedAudioTracks.length > 1,
+        audioTrackIdx: nextIdx,
+        languageLabel: nextLabel,
+        reason: 'user_audio_switch',
+      });
       setShowLanguageMenu(false);
-      void api.setRoomLanguage(room.code, matched?.label ?? label).catch(() => {});
+      void api.setRoomLanguage(room.code, nextLabel).catch(() => {});
       return;
     }
 
@@ -1549,37 +1702,14 @@ export function WatchPartyRoom({
         (t) => t.toLowerCase() === label.toLowerCase()
       );
       if (idx >= 0) {
-        const resumeAt = Math.max(
-          0,
-          Math.floor(
-            video && video.readyState >= 1
-              ? (audioCompatModeRef.current ? compatStartSecRef.current : 0) + video.currentTime
-              : displayTime
-          )
-        );
-        const wasPlaying = Boolean(
-          video ? !video.paused || playbackRef.current.isPlaying : playbackRef.current.isPlaying
-        );
-        if (video && !video.paused) {
-          video.pause();
-        }
-        bufferControllerRef.current?.onSeekStart();
-        opCoordinatorRef.current?.start({
-          type: 'audio_switch',
-          targetPositionSec: resumeAt,
-          targetAudioTrackIdx: idx,
-          wasPlaying,
-          label,
-        });
         void ensureFreshStreamTicket(false);
-        initialSyncedRef.current = false;
-        compatStartSecRef.current = resumeAt;
-        lastCompatSeekAtRef.current = Date.now();
-        setSelectedAudioTrackIdx(idx);
-        setCompatStartSec(resumeAt);
-        setAudioCompatMode(true);
-        setBuffering(true);
-        setSelectedLanguage(label);
+        switchStreamSource({
+          opType: 'audio_switch',
+          audioCompat: true,
+          audioTrackIdx: idx,
+          languageLabel: label,
+          reason: 'fallback_audio_switch',
+        });
         setShowLanguageMenu(false);
         void api.setRoomLanguage(room.code, label).catch(() => {});
         return;
@@ -1630,7 +1760,7 @@ export function WatchPartyRoom({
 
   const baseStreamPath = resolveProxiedPath(room.streamUrl);
   const effectiveStreamUrl = useMemo(() => {
-    const needsCompat = audioCompatMode || selectedAudioTrackIdx > 0;
+    const needsCompat = audioCompatMode || videoCompatMode || selectedAudioTrackIdx > 0;
     if (!needsCompat) return baseStreamPath;
     // On Website production (*.vercel.app), stream transcoded MP4 directly from the persistent
     // Render media backend so multi-hour 1080p streams never hit Vercel's 4.5MB / timeout limits.
@@ -1642,8 +1772,16 @@ export function WatchPartyRoom({
       ? `https://frameclub-backend.onrender.com${room.streamUrl}`
       : baseStreamPath;
     const sep = streamTarget.includes('?') ? '&' : '?';
-    return `${streamTarget}${sep}audioCompat=aac&audioTrack=${selectedAudioTrackIdx}&start=${Math.max(0, Math.floor(compatStartSec))}`;
-  }, [baseStreamPath, room.streamUrl, discord.inDiscord, audioCompatMode, selectedAudioTrackIdx, compatStartSec]);
+    return `${streamTarget}${sep}audioCompat=aac&audioTrack=${selectedAudioTrackIdx}&start=${Math.max(0, Math.floor(compatStartSec))}${videoCompatMode ? '&videoCompat=h264' : ''}`;
+  }, [
+    baseStreamPath,
+    room.streamUrl,
+    discord.inDiscord,
+    audioCompatMode,
+    videoCompatMode,
+    selectedAudioTrackIdx,
+    compatStartSec,
+  ]);
 
   const isSourceUnavailable =
     room.movie.mediaSourceStatus === 'disconnected' || !room.streamUrl;
@@ -1662,21 +1800,148 @@ export function WatchPartyRoom({
 
   const seekPreview = useSeekPreview(effectiveDuration, previewUrlBase);
 
+  const startNoProgressWatchdog = useCallback(
+    (reason: string, timeoutMs = 20_000) => {
+      clearNoProgressWatchdog();
+      const gen = streamGenerationRef.current;
+      noProgressWatchdogRef.current = window.setTimeout(() => {
+        if (gen !== streamGenerationRef.current) return;
+        const v = videoRef.current;
+        if (hasDecodedFrameRef.current && v && !v.paused && v.readyState >= 3) {
+          return;
+        }
+        logPlaybackDiag('no_progress_timeout', {
+          movieId: room.movieId,
+          roomId: room.id,
+          reason,
+          generation: gen,
+          readyState: v?.readyState ?? 0,
+          networkState: v?.networkState ?? 0,
+          audioCompat: audioCompatModeRef.current,
+          videoCompat: videoCompatModeRef.current,
+        });
+        if (!audioCompatModeRef.current && !compatTriedRef.current) {
+          switchStreamSource({
+            opType: 'compat_switch',
+            audioCompat: true,
+            reason: `watchdog_${reason}`,
+          });
+          return;
+        }
+        if (!videoCompatModeRef.current && !videoCompatTriedRef.current) {
+          switchStreamSource({
+            opType: 'compat_switch',
+            audioCompat: true,
+            videoCompat: true,
+            reason: `watchdog_video_${reason}`,
+          });
+          return;
+        }
+        setBuffering(false);
+        setNeedsUnmutePrompt(false);
+        setPlayerState('failed');
+        setVideoError(
+          'Stream timed out before producing a video frame. Click Retry Stream to try again.'
+        );
+      }, timeoutMs);
+    },
+    [clearNoProgressWatchdog, room.id, room.movieId, switchStreamSource]
+  );
+
   useEffect(() => {
+    hasDecodedFrameRef.current = false;
     setHasDecodedFrame(false);
     if (!isSourceUnavailable) {
-      setPlayerState('loading');
+      setPlayerState('connecting');
+      setBuffering(true);
+      logPlaybackDiag('stream_request_started', {
+        movieId: room.movieId,
+        roomId: room.id,
+        audioCompat: audioCompatModeRef.current,
+        videoCompat: videoCompatModeRef.current,
+        trackIdx: selectedAudioTrackIdxRef.current,
+        compatStartSec: compatStartSecRef.current,
+      });
+      startNoProgressWatchdog(
+        audioCompatModeRef.current || videoCompatModeRef.current ? 'compat_load' : 'initial_load',
+        audioCompatModeRef.current || videoCompatModeRef.current ? 25_000 : 18_000
+      );
     } else {
+      clearNoProgressWatchdog();
+      setBuffering(false);
       setPlayerState('disconnected');
     }
-  }, [effectiveStreamUrl, isSourceUnavailable]);
+    return () => {
+      clearNoProgressWatchdog();
+    };
+  }, [
+    effectiveStreamUrl,
+    isSourceUnavailable,
+    room.id,
+    room.movieId,
+    startNoProgressWatchdog,
+    clearNoProgressWatchdog,
+  ]);
+
+  // Attach requestVideoFrameCallback where supported so buffering only clears after a real frame renders
+  useEffect(() => {
+    const v = videoRef.current as
+      | (HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: () => void) => number;
+          cancelVideoFrameCallback?: (handle: number) => void;
+        })
+      | null;
+    if (!v || typeof v.requestVideoFrameCallback !== 'function' || isSourceUnavailable) {
+      return;
+    }
+    let cancelled = false;
+    let handle = 0;
+    const onFrame = () => {
+      if (cancelled) return;
+      if (v.videoWidth > 0 && v.readyState >= 2) {
+        markFrameDecoded(v);
+      } else {
+        handle = v.requestVideoFrameCallback!(onFrame);
+      }
+    };
+    handle = v.requestVideoFrameCallback(onFrame);
+    return () => {
+      cancelled = true;
+      if (handle && typeof v.cancelVideoFrameCallback === 'function') {
+        v.cancelVideoFrameCallback(handle);
+      }
+    };
+  }, [effectiveStreamUrl, isSourceUnavailable, isCompactPip, markFrameDecoded]);
 
   const handleRetryStream = async () => {
+    if (retryCountRef.current >= 4) {
+      retryCountRef.current = 0;
+    }
+    retryCountRef.current += 1;
+    const myGen = ++streamGenerationRef.current;
+    const resumeAt = Math.max(
+      0,
+      Math.floor(recoveryTargetPosRef.current ?? lastRenderedFramePosRef.current ?? displayTime)
+    );
+    const wasPlaying = Boolean(playbackRef.current.isPlaying);
+
+    clearNoProgressWatchdog();
     setVideoError(null);
     setAudioDiagnostic(null);
+    setNeedsUnmutePrompt(false);
+    hasDecodedFrameRef.current = false;
     setHasDecodedFrame(false);
     setBuffering(true);
-    setPlayerState('loading');
+    setPlayerState('recovering');
+    recoveryTargetPosRef.current = resumeAt;
+    logPlaybackDiag('retry_started', {
+      movieId: room.movieId,
+      roomId: room.id,
+      attempt: retryCountRef.current,
+      resumeAt,
+      wasPlaying,
+    });
+
     try {
       // Genuine backend source validation before attempting playback
       const validation = await api.validateMovieSource(room.movieId).catch((err) => ({
@@ -1687,6 +1952,7 @@ export function WatchPartyRoom({
             ? err.message
             : 'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.',
       }));
+      if (myGen !== streamGenerationRef.current) return;
       if (!validation.ok) {
         setBuffering(false);
         setPlayerState('disconnected');
@@ -1703,6 +1969,7 @@ export function WatchPartyRoom({
 
       setPlayerState('source_validated');
       const fresh = await api.getRoom(room.code);
+      if (myGen !== streamGenerationRef.current) return;
       setRoom(fresh.room);
       setPlayback(fresh.room.playback);
       setParticipants(fresh.room.participants);
@@ -1710,16 +1977,31 @@ export function WatchPartyRoom({
       const qIdx = rawUrl.indexOf('ticket=');
       const freshTicket =
         qIdx >= 0 ? decodeURIComponent(rawUrl.slice(qIdx + 7).split('&')[0] || '') : undefined;
+      let nextAudioCompat = audioCompatModeRef.current;
+      let nextVideoCompat = videoCompatModeRef.current;
       if (freshTicket) {
         const info = await api.getMovieMediaInfo(fresh.room.movieId, freshTicket).catch(() => null);
+        if (myGen !== streamGenerationRef.current) return;
         if (info?.audioTracks?.length) {
           setProbedAudioTracks(info.audioTracks);
-          if (info.needsAudioTranscode && !audioCompatModeRef.current) {
-            setAudioCompatMode(true);
-          }
+        }
+        if (info?.needsVideoTranscode) {
+          nextAudioCompat = true;
+          nextVideoCompat = true;
+        } else if (info?.needsAudioTranscode || info?.needsContainerRemux) {
+          nextAudioCompat = true;
         }
       }
-      initialSyncedRef.current = false;
+
+      switchStreamSource({
+        opType: 'session_recover',
+        audioCompat: nextAudioCompat,
+        videoCompat: nextVideoCompat,
+        targetPosSec: resumeAt,
+        wasPlaying,
+        reason: 'manual_retry',
+      });
+      startNoProgressWatchdog('manual_retry', 25_000);
       window.setTimeout(() => {
         const v = videoRef.current;
         if (v) {
@@ -1729,6 +2011,7 @@ export function WatchPartyRoom({
         }
       }, 40);
     } catch (err) {
+      if (myGen !== streamGenerationRef.current) return;
       setBuffering(false);
       setPlayerState('failed');
       setVideoError(
@@ -1757,23 +2040,31 @@ export function WatchPartyRoom({
         const v = e.currentTarget;
         v.volume = volumeRef.current;
         v.muted = userExplicitlyMutedRef.current;
-        if (!audioCompatMode && Number.isFinite(v.duration) && v.duration > 0) {
+        if (!audioCompatMode && !videoCompatMode && Number.isFinite(v.duration) && v.duration > 0) {
           setVideoDuration(v.duration);
         }
         inspectNativeAudioTracks(v);
-        setPlayerState('metadata_loaded');
-        setBuffering(false);
+        setPlayerState(hasDecodedFrameRef.current ? 'ready' as PlayerLifecycleState : 'waiting_for_frame');
+        // Do NOT clear buffering here — wait until a real decoded frame is confirmed
         setVideoError(null);
+        logPlaybackDiag('metadata_loaded', {
+          movieId: room.movieId,
+          roomId: room.id,
+          duration: Number.isFinite(v.duration) ? Math.round(v.duration) : null,
+          readyState: v.readyState,
+        });
         syncVideoElement(playbackRef.current, true);
       }}
       onCanPlay={(e) => {
-        setBuffering(false);
         const v = e.currentTarget;
+        if (hasDecodedFrameRef.current) {
+          setBuffering(false);
+        }
         const pendingOp = opCoordinatorRef.current?.getActive();
         if (pendingOp && pendingOp.type === 'seek') {
           const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
           if (completed) {
-            if (!audioCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
+            if (!audioCompatModeRef.current && !videoCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
               v.currentTime = completed.targetPositionSec;
             }
             if (completed.wasPlaying && playbackRef.current.isPlaying && v.paused) {
@@ -1785,7 +2076,7 @@ export function WatchPartyRoom({
                   setNeedsUnmutePrompt(false);
                 })
                 .catch(() => {
-                  setNeedsUnmutePrompt(true);
+                  if (!videoError && !isSourceUnavailable) setNeedsUnmutePrompt(true);
                 });
             } else if ((!completed.wasPlaying || !playbackRef.current.isPlaying) && !v.paused) {
               v.pause();
@@ -1793,11 +2084,16 @@ export function WatchPartyRoom({
           }
           return;
         }
-        if (pendingOp && (pendingOp.type === 'audio_switch' || pendingOp.type === 'session_recover')) {
-          if (pendingOp.targetAudioTrackIdx === selectedAudioTrackIdx) {
+        if (
+          pendingOp &&
+          (pendingOp.type === 'audio_switch' ||
+            pendingOp.type === 'compat_switch' ||
+            pendingOp.type === 'session_recover')
+        ) {
+          if (pendingOp.targetAudioTrackIdx === selectedAudioTrackIdxRef.current) {
             const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
             if (completed) {
-              if (!audioCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
+              if (!audioCompatModeRef.current && !videoCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
                 v.currentTime = completed.targetPositionSec;
               }
               if (completed.wasPlaying && v.paused) {
@@ -1809,7 +2105,7 @@ export function WatchPartyRoom({
                     setNeedsUnmutePrompt(false);
                   })
                   .catch(() => {
-                    setNeedsUnmutePrompt(true);
+                    if (!videoError && !isSourceUnavailable) setNeedsUnmutePrompt(true);
                   });
               } else if (!completed.wasPlaying && !v.paused) {
                 v.pause();
@@ -1831,7 +2127,7 @@ export function WatchPartyRoom({
               setNeedsUnmutePrompt(false);
             })
             .catch(() => {
-              setNeedsUnmutePrompt(true);
+              if (!videoError && !isSourceUnavailable) setNeedsUnmutePrompt(true);
             });
         }
       }}
@@ -1856,31 +2152,75 @@ export function WatchPartyRoom({
         }
       }}
       onLoadedData={(e) => {
-        setBuffering(false);
-        if (e.currentTarget.videoWidth > 0 && e.currentTarget.readyState >= 2) {
-          setHasDecodedFrame(true);
+        const v = e.currentTarget as HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: () => void) => number;
+        };
+        if (
+          v.videoWidth > 0 &&
+          v.readyState >= 2 &&
+          typeof v.requestVideoFrameCallback !== 'function'
+        ) {
+          markFrameDecoded(v);
         }
       }}
       onPlaying={(e) => {
-        setBuffering(false);
-        if (e.currentTarget.videoWidth > 0 && e.currentTarget.readyState >= 2) {
-          setHasDecodedFrame(true);
+        const v = e.currentTarget;
+        if (v.videoWidth > 0 && v.readyState >= 2) {
+          markFrameDecoded(v);
           setPlayerState('playing');
+          logPlaybackDiag('playback_started', {
+            movieId: room.movieId,
+            roomId: room.id,
+            positionSec: Number(
+              (
+                (audioCompatModeRef.current || videoCompatModeRef.current
+                  ? compatStartSecRef.current
+                  : 0) + v.currentTime
+              ).toFixed(2)
+            ),
+          });
         }
       }}
       onPause={() => {
+        clearNoProgressWatchdog();
         if (!videoError && !isSourceUnavailable) setPlayerState('paused');
       }}
-      onEnded={() => setPlayerState('ended')}
+      onEnded={() => {
+        clearNoProgressWatchdog();
+        setPlayerState('ended');
+      }}
       onTimeUpdate={(e) => {
+        const v = e.currentTarget;
+        const isCompat = audioCompatModeRef.current || videoCompatModeRef.current;
+        const absPos = (isCompat ? compatStartSecRef.current : 0) + v.currentTime;
+        if (v.videoWidth > 0 && v.readyState >= 2 && v.currentTime > 0 && !v.paused) {
+          markFrameDecoded(v);
+        }
         setDisplayTime(
-          (audioCompatModeRef.current ? compatStartSecRef.current : 0) +
-            e.currentTarget.currentTime
+          computeDisplayedMovieTime({
+            videoReadyState: v.readyState,
+            videoCurrentTime: v.currentTime,
+            hasDecodedFrame: hasDecodedFrameRef.current,
+            compatMode: isCompat,
+            compatStartSec: compatStartSecRef.current,
+            lastRenderedFramePosSec: lastRenderedFramePosRef.current,
+            recoveryTargetPosSec: recoveryTargetPosRef.current,
+          })
         );
       }}
       onWaiting={() => {
         setBuffering(true);
         bufferControllerRef.current?.recordStall();
+        if (playbackRef.current.isPlaying) {
+          startNoProgressWatchdog('waiting', 22_000);
+        }
+      }}
+      onStalled={() => {
+        setBuffering(true);
+        bufferControllerRef.current?.recordStall();
+        if (playbackRef.current.isPlaying) {
+          startNoProgressWatchdog('stalled', 22_000);
+        }
       }}
       onProgress={(e) => {
         const v = e.currentTarget;
@@ -1910,67 +2250,114 @@ export function WatchPartyRoom({
           });
         }
       }}
-      onError={() => {
+      onError={(e) => {
+        const v = e.currentTarget;
+        const myGen = streamGenerationRef.current;
+        const videoErrCode = v.error?.code ?? 0;
+        clearNoProgressWatchdog();
         setBuffering(false);
+        setNeedsUnmutePrompt(false);
+        hasDecodedFrameRef.current = false;
         setHasDecodedFrame(false);
         setPlayerState('failed');
         setVideoError('Temporary stream interruption. Checking playback authorization...');
-        if (effectiveStreamUrl) {
-          const probeInit: RequestInit = audioCompatModeRef.current
+
+        logPlaybackDiag('video_element_error', {
+          movieId: room.movieId,
+          roomId: room.id,
+          videoErrorCode: videoErrCode,
+          networkState: v.networkState,
+          readyState: v.readyState,
+          audioCompat: audioCompatModeRef.current,
+          videoCompat: videoCompatModeRef.current,
+          generation: myGen,
+        });
+
+        if (!effectiveStreamUrl) return;
+        const probeInit: RequestInit =
+          audioCompatModeRef.current || videoCompatModeRef.current
             ? { method: 'HEAD' }
             : { headers: { Range: 'bytes=0-0' } };
-          void fetch(effectiveStreamUrl, probeInit)
-            .then(async (resp) => {
-              if (resp.status === 401 || resp.status === 403) {
-                const payload = (await resp.json().catch(() => null)) as { error?: string; code?: string } | null;
-                if (
-                  (resp.status === 401 || payload?.code === 'STREAM_TICKET_EXPIRED') &&
-                  !ticketRecoveryTriedRef.current
-                ) {
-                  ticketRecoveryTriedRef.current = true;
-                  const renewed = await ensureFreshStreamTicket(true);
-                  if (renewed) {
-                    setVideoError(null);
-                    setBuffering(true);
-                    setPlayerState('loading');
-                    window.setTimeout(() => videoRef.current?.load(), 30);
-                    return;
-                  }
-                }
-                if (payload?.code === 'DRIVE_DISCONNECTED') {
-                  setPlayerState('disconnected');
-                  setVideoError(
-                    payload.error ||
-                      'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.'
-                  );
-                  return;
-                }
-                setVideoError(
-                  payload?.error || 'Stream authorization could not be verified. Click Retry Stream.'
-                );
-              } else if (!resp.ok && resp.status !== 206) {
-                const payload = (await resp.json().catch(() => null)) as { error?: string; code?: string } | null;
-                setVideoError(
-                  payload?.error ||
-                    `Temporary streaming error (${resp.status}). Click Retry Stream to resume.`
-                );
-              } else {
-                await resp.body?.cancel().catch(() => {});
-                // Stream endpoint returned 200/206: Drive IS connected, so browser failed on container/codec (e.g. MKV/DDP)
-                if (!audioCompatModeRef.current && !compatTriedRef.current) {
-                  compatTriedRef.current = true;
-                  setVideoError(null);
-                  setBuffering(true);
-                  setAudioCompatMode(true);
-                  return;
-                }
-                setVideoError('Media stream format is unsupported in this browser. Click Retry Stream to transcode.');
-              }
-            })
-            .catch(() => {
-              setVideoError('Temporary network interruption. Click Retry Stream to resume.');
+        void fetch(effectiveStreamUrl, probeInit)
+          .then(async (resp) => {
+            if (myGen !== streamGenerationRef.current) {
+              await resp.body?.cancel().catch(() => {});
+              return;
+            }
+            let backendCode: string | null = null;
+            let backendError: string | null = null;
+            if (!resp.ok && resp.status !== 206) {
+              const payload = (await resp.json().catch(() => null)) as
+                | { error?: string; code?: string }
+                | null;
+              backendCode = payload?.code ?? null;
+              backendError = payload?.error ?? null;
+            } else {
+              await resp.body?.cancel().catch(() => {});
+            }
+
+            const classified = classifyMediaError({
+              videoErrorCode: videoErrCode,
+              httpStatus: resp.status,
+              backendCode,
+              backendError,
+              audioCompatMode: audioCompatModeRef.current,
+              videoCompatMode: videoCompatModeRef.current,
+              compatTried: compatTriedRef.current,
+              videoCompatTried: videoCompatTriedRef.current,
             });
-        }
+
+            if (classified.canAutoRetryTicket && !ticketRecoveryTriedRef.current) {
+              ticketRecoveryTriedRef.current = true;
+              const renewed = await ensureFreshStreamTicket(true);
+              if (myGen !== streamGenerationRef.current) return;
+              if (renewed) {
+                switchStreamSource({
+                  opType: 'session_recover',
+                  wasPlaying: playbackRef.current.isPlaying,
+                  reason: 'auto_ticket_renew',
+                });
+                window.setTimeout(() => videoRef.current?.load(), 30);
+                return;
+              }
+            }
+            if (classified.canAutoSwitchAudioCompat) {
+              switchStreamSource({
+                opType: 'compat_switch',
+                audioCompat: true,
+                reason: 'error_fallback_audio_compat',
+              });
+              return;
+            }
+            if (classified.canAutoSwitchVideoCompat) {
+              switchStreamSource({
+                opType: 'compat_switch',
+                audioCompat: true,
+                videoCompat: true,
+                reason: 'error_fallback_video_compat',
+              });
+              return;
+            }
+            if (classified.category === 'drive_disconnected') {
+              setPlayerState('disconnected');
+            } else {
+              setPlayerState('failed');
+            }
+            setVideoError(classified.message);
+          })
+          .catch(() => {
+            if (myGen !== streamGenerationRef.current) return;
+            const classified = classifyMediaError({
+              videoErrorCode: videoErrCode,
+              networkFailed: true,
+              audioCompatMode: audioCompatModeRef.current,
+              videoCompatMode: videoCompatModeRef.current,
+              compatTried: compatTriedRef.current,
+              videoCompatTried: videoCompatTriedRef.current,
+            });
+            setPlayerState('failed');
+            setVideoError(classified.message);
+          });
       }}
       className="h-full w-full object-contain"
     >
@@ -2144,146 +2531,7 @@ export function WatchPartyRoom({
           className="paper-panel mx-auto flex max-w-md flex-col overflow-hidden rounded-2xl"
         >
           <div className="relative aspect-video w-full bg-[#1C1917]">
-            <video
-              ref={videoRef}
-              src={effectiveStreamUrl}
-              poster={resolveProxiedPath(room.movie.backdropUrl)}
-              playsInline
-              muted={muted}
-              onLoadedMetadata={(e) => {
-                const v = e.currentTarget;
-                v.volume = volumeRef.current;
-                v.muted = userExplicitlyMutedRef.current;
-                if (Number.isFinite(v.duration) && v.duration > 0) setVideoDuration(v.duration);
-                inspectNativeAudioTracks(v);
-                setBuffering(false);
-                syncVideoElement(playbackRef.current, true);
-              }}
-              onCanPlay={(e) => {
-        setBuffering(false);
-        const v = e.currentTarget;
-        const pendingOp = opCoordinatorRef.current?.getActive();
-        if (pendingOp && pendingOp.type === 'seek') {
-          const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
-          if (completed) {
-            if (!audioCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
-              v.currentTime = completed.targetPositionSec;
-            }
-            if (completed.wasPlaying && playbackRef.current.isPlaying && v.paused) {
-              v.volume = volumeRef.current;
-              v.muted = userExplicitlyMutedRef.current;
-              void v
-                .play()
-                .then(() => {
-                  setNeedsUnmutePrompt(false);
-                })
-                .catch(() => {
-                  setNeedsUnmutePrompt(true);
-                });
-            } else if ((!completed.wasPlaying || !playbackRef.current.isPlaying) && !v.paused) {
-              v.pause();
-            }
-          }
-          return;
-        }
-        if (pendingOp && (pendingOp.type === 'audio_switch' || pendingOp.type === 'session_recover')) {
-          if (pendingOp.targetAudioTrackIdx === selectedAudioTrackIdx) {
-            const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
-            if (completed) {
-              if (!audioCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
-                v.currentTime = completed.targetPositionSec;
-              }
-              if (completed.wasPlaying && v.paused) {
-                v.volume = volumeRef.current;
-                v.muted = userExplicitlyMutedRef.current;
-                void v
-                  .play()
-                  .then(() => {
-                    setNeedsUnmutePrompt(false);
-                  })
-                  .catch(() => {
-                    setNeedsUnmutePrompt(true);
-                  });
-              } else if (!completed.wasPlaying && !v.paused) {
-                v.pause();
-              }
-              if (completed.type === 'audio_switch' && completed.label) {
-                onNotify(`Audio track switched to ${completed.label}.`);
-              }
-            }
-          }
-          return;
-        }
-        // Automatically start/resume playback once initial buffering/sync finishes
-        if (playbackRef.current.isPlaying && v.paused && !videoError && !isSourceUnavailable) {
-          v.volume = volumeRef.current;
-          v.muted = userExplicitlyMutedRef.current;
-          void v
-            .play()
-            .then(() => {
-              setNeedsUnmutePrompt(false);
-            })
-            .catch(() => {
-              setNeedsUnmutePrompt(true);
-            });
-        }
-      }}
-      onSeeked={(e) => {
-        const v = e.currentTarget;
-        const pendingOp = opCoordinatorRef.current?.getActive();
-        if (pendingOp && pendingOp.type === 'seek' && v.readyState >= 3) {
-          setBuffering(false);
-          const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
-          if (completed && completed.wasPlaying && playbackRef.current.isPlaying && v.paused) {
-            v.volume = volumeRef.current;
-            v.muted = userExplicitlyMutedRef.current;
-            void v
-              .play()
-              .then(() => {
-                setNeedsUnmutePrompt(false);
-              })
-              .catch(() => {
-                setNeedsUnmutePrompt(true);
-              });
-          }
-        }
-      }}
-              onLoadedData={() => setBuffering(false)}
-              onPlaying={() => setBuffering(false)}
-              onWaiting={() => {
-        setBuffering(true);
-        bufferControllerRef.current?.recordStall();
-      }}
-      onProgress={(e) => {
-        const v = e.currentTarget;
-        if (
-          !audioCompatModeRef.current &&
-          effectiveStreamUrl &&
-          Number.isFinite(v.duration) &&
-          v.duration > 0
-        ) {
-          let bufferedEnd = v.currentTime;
-          for (let i = 0; i < v.buffered.length; i++) {
-            if (v.currentTime >= v.buffered.start(i) - 0.25 && v.currentTime <= v.buffered.end(i)) {
-              bufferedEnd = v.buffered.end(i);
-              break;
-            }
-          }
-          const estTotalBytes = Math.max(10_000_000, v.duration * 450_000);
-          const estOffset = Math.floor((bufferedEnd / v.duration) * estTotalBytes);
-          void bufferControllerRef.current?.maybePreloadNextRange({
-            streamUrl: effectiveStreamUrl,
-            buffered: v.buffered,
-            currentTime: v.currentTime,
-            durationSec: v.duration,
-            playbackRate: v.playbackRate || 1,
-            isRangeSeekable: true,
-            estimatedByteOffset: estOffset,
-          });
-        }
-      }}
-              className="h-full w-full object-contain"
-            />
+            {sharedVideoNode}
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#1C1917]/95 via-[#1C1917]/45 to-transparent p-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
@@ -2516,7 +2764,7 @@ export function WatchPartyRoom({
                   )}
 
                   {/* User-initiated playback prompt when browser blocks ungestured autoplay with audio */}
-                  {needsUnmutePrompt && (
+                  {needsUnmutePrompt && !videoError && !isSourceUnavailable && hasDecodedFrame && (
                     <div className="absolute right-4 top-4 z-20">
                       <button
                         type="button"

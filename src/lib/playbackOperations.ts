@@ -5,7 +5,11 @@
  * user actions, while preserving exact play/pause intent.
  */
 
-export type PlaybackOperationType = 'seek' | 'audio_switch' | 'session_recover';
+export type PlaybackOperationType =
+  | 'seek'
+  | 'audio_switch'
+  | 'compat_switch'
+  | 'session_recover';
 
 export type PlaybackMachineState =
   | 'IDLE'
@@ -139,4 +143,187 @@ export function isTicketExpiringSoon(
   const expMs = parseStreamTicketExpMs(streamUrl);
   if (expMs === null) return false;
   return expMs - nowMs <= renewWindowSec * 1000;
+}
+
+/**
+ * Computes the user-visible movie clock without falsely ticking forward
+ * while the video element is black / unready during buffering or recovery.
+ */
+export function computeDisplayedMovieTime(params: {
+  videoReadyState: number;
+  videoCurrentTime: number;
+  hasDecodedFrame: boolean;
+  compatMode: boolean;
+  compatStartSec: number;
+  lastRenderedFramePosSec: number;
+  recoveryTargetPosSec: number | null;
+}): number {
+  if (params.hasDecodedFrame && params.videoReadyState >= 1 && Number.isFinite(params.videoCurrentTime)) {
+    return Math.max(
+      0,
+      (params.compatMode ? params.compatStartSec : 0) + params.videoCurrentTime
+    );
+  }
+  if (params.recoveryTargetPosSec !== null && Number.isFinite(params.recoveryTargetPosSec)) {
+    return Math.max(0, params.recoveryTargetPosSec);
+  }
+  return Math.max(0, params.lastRenderedFramePosSec);
+}
+
+export type MediaErrorCategory =
+  | 'aborted'
+  | 'ticket_expired'
+  | 'drive_disconnected'
+  | 'ffmpeg_failed'
+  | 'timeout'
+  | 'network'
+  | 'decode'
+  | 'unsupported_format'
+  | 'unknown';
+
+export interface ClassifiedMediaError {
+  category: MediaErrorCategory;
+  message: string;
+  canAutoRetryTicket: boolean;
+  canAutoSwitchAudioCompat: boolean;
+  canAutoSwitchVideoCompat: boolean;
+}
+
+export function classifyMediaError(input: {
+  videoErrorCode?: number | null;
+  httpStatus?: number | null;
+  backendCode?: string | null;
+  backendError?: string | null;
+  networkFailed?: boolean;
+  audioCompatMode: boolean;
+  videoCompatMode: boolean;
+  compatTried: boolean;
+  videoCompatTried: boolean;
+}): ClassifiedMediaError {
+  const code = input.videoErrorCode ?? 0;
+  const status = input.httpStatus ?? null;
+  const bCode = input.backendCode ?? null;
+
+  if (status === 401 || bCode === 'STREAM_TICKET_EXPIRED') {
+    return {
+      category: 'ticket_expired',
+      message: 'Streaming authorization expired. Renewing playback session...',
+      canAutoRetryTicket: true,
+      canAutoSwitchAudioCompat: false,
+      canAutoSwitchVideoCompat: false,
+    };
+  }
+  if (bCode === 'DRIVE_DISCONNECTED') {
+    return {
+      category: 'drive_disconnected',
+      message:
+        input.backendError ||
+        'Unable to stream this Google Drive file. Please verify that the publisher\'s Google Drive is still connected.',
+      canAutoRetryTicket: false,
+      canAutoSwitchAudioCompat: false,
+      canAutoSwitchVideoCompat: false,
+    };
+  }
+  if (status === 403) {
+    return {
+      category: 'drive_disconnected',
+      message: input.backendError || 'Stream authorization could not be verified. Click Retry Stream.',
+      canAutoRetryTicket: false,
+      canAutoSwitchAudioCompat: false,
+      canAutoSwitchVideoCompat: false,
+    };
+  }
+  if (bCode === 'FFMPEG_TRANSCODE_TIMEOUT' || status === 504) {
+    return {
+      category: 'timeout',
+      message:
+        input.backendError ||
+        'Media transcoding timed out before producing playable output. Click Retry Stream.',
+      canAutoRetryTicket: false,
+      canAutoSwitchAudioCompat: false,
+      canAutoSwitchVideoCompat: false,
+    };
+  }
+  if (bCode === 'FFMPEG_TRANSCODE_FAILED' || status === 502) {
+    return {
+      category: 'ffmpeg_failed',
+      message: input.backendError || 'Media compatibility transcode failed. Click Retry Stream.',
+      canAutoRetryTicket: false,
+      canAutoSwitchAudioCompat: false,
+      canAutoSwitchVideoCompat: false,
+    };
+  }
+  if (input.networkFailed || code === 2) {
+    return {
+      category: 'network',
+      message: 'Temporary network interruption while loading stream. Click Retry Stream to resume.',
+      canAutoRetryTicket: false,
+      canAutoSwitchAudioCompat: false,
+      canAutoSwitchVideoCompat: false,
+    };
+  }
+  if (status !== null && status >= 400) {
+    return {
+      category: 'network',
+      message:
+        input.backendError ||
+        `Temporary streaming error (HTTP ${status}). Click Retry Stream to resume.`,
+      canAutoRetryTicket: false,
+      canAutoSwitchAudioCompat: false,
+      canAutoSwitchVideoCompat: false,
+    };
+  }
+  if (code === 1) {
+    return {
+      category: 'aborted',
+      message: 'Media loading was interrupted. Click Retry Stream to resume.',
+      canAutoRetryTicket: false,
+      canAutoSwitchAudioCompat: false,
+      canAutoSwitchVideoCompat: false,
+    };
+  }
+  if (code === 3) {
+    if (!input.videoCompatMode && !input.videoCompatTried) {
+      return {
+        category: 'decode',
+        message: 'Video decode failed in browser; switching to 8-bit H.264 compatibility stream...',
+        canAutoRetryTicket: false,
+        canAutoSwitchAudioCompat: false,
+        canAutoSwitchVideoCompat: true,
+      };
+    }
+    return {
+      category: 'decode',
+      message: 'Browser failed to decode this video stream. Click Retry Stream.',
+      canAutoRetryTicket: false,
+      canAutoSwitchAudioCompat: false,
+      canAutoSwitchVideoCompat: false,
+    };
+  }
+  // code === 4 (MEDIA_ERR_SRC_NOT_SUPPORTED) or fallback when HTTP 200/206 returned
+  if (!input.audioCompatMode && !input.compatTried) {
+    return {
+      category: 'unsupported_format',
+      message: 'Switching to browser-compatible AAC/MP4 stream...',
+      canAutoRetryTicket: false,
+      canAutoSwitchAudioCompat: true,
+      canAutoSwitchVideoCompat: false,
+    };
+  }
+  if (!input.videoCompatMode && !input.videoCompatTried) {
+    return {
+      category: 'unsupported_format',
+      message: 'Video codec or 10-bit pixel format is unsupported natively; switching to 8-bit H.264 transcode...',
+      canAutoRetryTicket: false,
+      canAutoSwitchAudioCompat: false,
+      canAutoSwitchVideoCompat: true,
+    };
+  }
+  return {
+    category: 'unsupported_format',
+    message: 'Media stream format is unsupported or transcode failed. Click Retry Stream.',
+    canAutoRetryTicket: false,
+    canAutoSwitchAudioCompat: false,
+    canAutoSwitchVideoCompat: false,
+  };
 }

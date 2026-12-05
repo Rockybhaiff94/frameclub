@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  classifyMediaError,
+  computeDisplayedMovieTime,
   isTicketExpiringSoon,
   parseStreamTicketExpMs,
   PlaybackOperationCoordinator,
@@ -132,4 +134,122 @@ test('PlaybackOperationCoordinator coordinates seek pause-until-ready and preser
   const completedPaused = coord.complete(s3.opId);
   assert.ok(completedPaused);
   assert.equal(completedPaused.wasPlaying, false);
+});
+
+test('compat_switch preserves 18s position and play/pause intent across delayed media info', () => {
+  const coord = new PlaybackOperationCoordinator();
+  // Switching from normal stream at 18s -> compat_switch must preserve 18s and wasPlaying=true
+  const c1 = coord.start({
+    type: 'compat_switch',
+    targetPositionSec: 18,
+    targetAudioTrackIdx: 0,
+    wasPlaying: true,
+    label: 'Hindi',
+  });
+  const done1 = coord.complete(c1.opId);
+  assert.ok(done1);
+  assert.equal(done1.type, 'compat_switch');
+  assert.equal(done1.targetPositionSec, 18);
+  assert.equal(done1.wasPlaying, true);
+
+  // Switching while paused must keep wasPlaying=false
+  const c2 = coord.start({
+    type: 'compat_switch',
+    targetPositionSec: 44,
+    targetAudioTrackIdx: 1,
+    wasPlaying: false,
+  });
+  const done2 = coord.complete(c2.opId);
+  assert.ok(done2);
+  assert.equal(done2.targetPositionSec, 44);
+  assert.equal(done2.wasPlaying, false);
+});
+
+test('computeDisplayedMovieTime freezes clock during black-screen recovery and updates after decoded frame', () => {
+  // Metadata loaded (readyState=1) but no decoded frame yet -> holds recoveryTargetPosSec (44s)
+  assert.equal(
+    computeDisplayedMovieTime({
+      videoReadyState: 1,
+      videoCurrentTime: 0,
+      hasDecodedFrame: false,
+      compatMode: true,
+      compatStartSec: 44,
+      lastRenderedFramePosSec: 44,
+      recoveryTargetPosSec: 44,
+    }),
+    44
+  );
+
+  // First frame decoded -> adds compatStartSec + videoCurrentTime
+  assert.equal(
+    computeDisplayedMovieTime({
+      videoReadyState: 3,
+      videoCurrentTime: 2.5,
+      hasDecodedFrame: true,
+      compatMode: true,
+      compatStartSec: 44,
+      lastRenderedFramePosSec: 44,
+      recoveryTargetPosSec: null,
+    }),
+    46.5
+  );
+});
+
+test('classifyMediaError distinguishes ticket expiry, Drive disconnect, FFmpeg failure, network, and 10-bit decode errors', () => {
+  const expired = classifyMediaError({
+    videoErrorCode: 4,
+    httpStatus: 401,
+    backendCode: 'STREAM_TICKET_EXPIRED',
+    audioCompatMode: false,
+    videoCompatMode: false,
+    compatTried: false,
+    videoCompatTried: false,
+  });
+  assert.equal(expired.category, 'ticket_expired');
+  assert.equal(expired.canAutoRetryTicket, true);
+
+  const driveOff = classifyMediaError({
+    videoErrorCode: 4,
+    httpStatus: 403,
+    backendCode: 'DRIVE_DISCONNECTED',
+    audioCompatMode: false,
+    videoCompatMode: false,
+    compatTried: false,
+    videoCompatTried: false,
+  });
+  assert.equal(driveOff.category, 'drive_disconnected');
+
+  const ffmpegFail = classifyMediaError({
+    videoErrorCode: 4,
+    httpStatus: 502,
+    backendCode: 'FFMPEG_TRANSCODE_FAILED',
+    audioCompatMode: true,
+    videoCompatMode: false,
+    compatTried: true,
+    videoCompatTried: false,
+  });
+  assert.equal(ffmpegFail.category, 'ffmpeg_failed');
+  assert.equal(ffmpegFail.canAutoSwitchVideoCompat, false);
+
+  const netErr = classifyMediaError({
+    videoErrorCode: 2,
+    networkFailed: true,
+    audioCompatMode: true,
+    videoCompatMode: false,
+    compatTried: true,
+    videoCompatTried: false,
+  });
+  assert.equal(netErr.category, 'network');
+
+  // When audioCompat is already active and browser throws decode/unsupported error -> escalates to 8-bit H.264 video compat
+  const tenBitUnsupported = classifyMediaError({
+    videoErrorCode: 4,
+    httpStatus: 200,
+    audioCompatMode: true,
+    videoCompatMode: false,
+    compatTried: true,
+    videoCompatTried: false,
+  });
+  assert.equal(tenBitUnsupported.category, 'unsupported_format');
+  assert.equal(tenBitUnsupported.canAutoSwitchVideoCompat, true);
 });
