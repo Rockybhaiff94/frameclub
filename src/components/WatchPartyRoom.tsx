@@ -1273,8 +1273,7 @@ export function WatchPartyRoom({
 
     const nextState: PlaybackSnapshot = {
       ...playbackRef.current,
-      // Anchor host playback at target while waiting for seek target to become playable
-      isPlaying: isHost ? false : playbackRef.current.isPlaying,
+      isPlaying: wasPlaying,
       positionSec: clamped,
       lastSyncAtMs: nowMs,
     };
@@ -1291,6 +1290,15 @@ export function WatchPartyRoom({
     });
     if (isHost && seekOp) {
       hostSeekAnchorRef.current = { targetSec: clamped, wasPlaying, opId: seekOp.opId };
+    }
+    if (!audioCompatModeRef.current && !videoCompatModeRef.current && video && video.readyState >= 1) {
+      const targetLocal =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? Math.min(video.duration - 0.1, Math.max(0, clamped))
+          : clamped;
+      if (Math.abs(video.currentTime - targetLocal) > 0.25) {
+        video.currentTime = targetLocal;
+      }
     }
     opCoordinatorRef.current?.transition('SEEKING', 'user_seek', { targetSec: clamped });
     logPlaybackDiag('seek_started', {
@@ -1311,9 +1319,6 @@ export function WatchPartyRoom({
     }
     rapidSeekTimerRef.current = window.setTimeout(() => {
       rapidSeekTimerRef.current = null;
-      if (isHost && wasPlaying) {
-        sendPlaybackCommand('pause', { positionSec: clamped });
-      }
       sendPlaybackCommand('seek', { positionSec: clamped });
     }, 120);
   };
