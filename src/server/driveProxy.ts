@@ -1427,6 +1427,8 @@ export function streamTranscodedAacStream(
     res.setHeader('Content-Type', 'video/mp4');
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-FrameClub-Preflight', 'ok');
+    res.setHeader('X-FrameClub-Video-Mode', context?.transcodeVideo ? 'h264-8bit' : 'copy');
     res.end();
     return true;
   }
@@ -1531,14 +1533,22 @@ export function streamTranscodedAacStream(
         `0:a:${audioTrackIdx}?`,
         ...(context?.transcodeVideo
           ? [
+              '-threads',
+              '2',
+              '-vf',
+              "scale='min(1280,iw)':-2",
               '-c:v',
               'libx264',
               '-preset',
-              'veryfast',
+              'ultrafast',
               '-tune',
               'zerolatency',
               '-crf',
-              '22',
+              '23',
+              '-maxrate',
+              '2500k',
+              '-bufsize',
+              '5000k',
               '-pix_fmt',
               'yuv420p',
               '-profile:v',
@@ -1643,9 +1653,14 @@ export function streamTranscodedAacStream(
           }
         }
         if (!res.write(chunk)) {
+          // Pause inactivity watchdog while downstream browser TCP buffer is full (e.g. paused/buffered ahead)
+          clearOutputWatchdog();
           proc?.stdout?.pause();
           res.once('drain', () => {
-            if (!cleanedUp && !clientClosed) proc?.stdout?.resume();
+            if (!cleanedUp && !clientClosed) {
+              resetOutputWatchdog();
+              proc?.stdout?.resume();
+            }
           });
         }
       });
@@ -1787,9 +1802,17 @@ export async function generatePreviewFrame(
   const ffmpegBin = resolveFfmpegBinary();
   if (!ffmpegBin) return null;
 
-  // Never starve active video playback with concurrent preview extraction
+  // Wait briefly if another preview extraction is finishing (latest-wins bounded queue)
   if (activePreviewGenerations >= MAX_PREVIEW_CONCURRENCY) {
-    return null;
+    const deadline = Date.now() + 4_000;
+    while (activePreviewGenerations >= MAX_PREVIEW_CONCURRENCY && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      const hit = getCachedPreviewFrame(key);
+      if (hit) return hit;
+    }
+    if (activePreviewGenerations >= MAX_PREVIEW_CONCURRENCY) {
+      return null;
+    }
   }
 
   const task = (async (): Promise<Buffer | null> => {
@@ -1818,6 +1841,8 @@ export async function generatePreviewFrame(
         '-i',
         inputTarget,
         '-frames:v',
+        '1',
+        '-threads',
         '1',
         '-vf',
         'scale=160:-2',
@@ -1852,13 +1877,15 @@ export async function generatePreviewFrame(
           settled = true;
           resolve(buf);
         };
+        const isValidJpeg = (buf: Buffer) => buf.length > 2 && buf[0] === 0xff && buf[1] === 0xd8;
         const onAbort = () => {
           try {
             proc.kill('SIGKILL');
           } catch {
             // ignore
           }
-          finish(null);
+          const partial = Buffer.concat(chunks);
+          finish(isValidJpeg(partial) ? partial : null);
         };
         ac.signal.addEventListener('abort', onAbort, { once: true });
 
@@ -1871,7 +1898,7 @@ export async function generatePreviewFrame(
         proc.on('close', (code) => {
           ac.signal.removeEventListener('abort', onAbort);
           const out = Buffer.concat(chunks);
-          if (code === 0 && out.length > 0) {
+          if ((code === 0 && out.length > 0) || isValidJpeg(out)) {
             finish(out);
           } else {
             console.warn(
@@ -1902,5 +1929,252 @@ export async function generatePreviewFrame(
   })();
 
   inFlightPreviewFrames.set(key, task);
+  return task;
+}
+
+export const SEGMENT_DURATION_SEC = 10;
+const SEGMENT_CACHE_MAX_ENTRIES = 60;
+const SEGMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const SEGMENT_CACHE_TTL_MS = 15 * 60 * 1000;
+
+interface SegmentCacheEntry {
+  mp4: Buffer;
+  expiresAt: number;
+}
+
+const segmentCache = new Map<string, SegmentCacheEntry>();
+const inFlightSegments = new Map<string, Promise<{ mp4: Buffer | null; cacheHit: boolean; ffmpegSpawned: boolean }>>();
+let segmentCacheBytes = 0;
+
+function getCachedSegment(key: string): Buffer | null {
+  const entry = segmentCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    segmentCacheBytes -= entry.mp4.length;
+    segmentCache.delete(key);
+    return null;
+  }
+  segmentCache.delete(key);
+  segmentCache.set(key, entry);
+  return entry.mp4;
+}
+
+function setCachedSegment(key: string, mp4: Buffer): void {
+  if (mp4.length > SEGMENT_CACHE_MAX_BYTES / 2) return;
+  const existing = segmentCache.get(key);
+  if (existing) {
+    segmentCacheBytes -= existing.mp4.length;
+    segmentCache.delete(key);
+  }
+  while (
+    segmentCache.size > 0 &&
+    (segmentCache.size >= SEGMENT_CACHE_MAX_ENTRIES ||
+      segmentCacheBytes + mp4.length > SEGMENT_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = segmentCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = segmentCache.get(oldestKey);
+    if (oldest) segmentCacheBytes -= oldest.mp4.length;
+    segmentCache.delete(oldestKey);
+  }
+  segmentCache.set(key, {
+    mp4,
+    expiresAt: Date.now() + SEGMENT_CACHE_TTL_MS,
+  });
+  segmentCacheBytes += mp4.length;
+}
+
+/**
+ * Generates (or serves from bounded 64 MB LRU cache) a self-contained, keyframe-aligned
+ * 10-second fragmented MP4 segment (`ftyp+moov+moof+mdat`) with `-output_ts_offset` so
+ * MediaSource (MSE) can seek to any timestamp with instant cached-segment reuse.
+ */
+export async function generateSegmentMp4(
+  source: TranscodeSource,
+  segmentIndex: number,
+  options: {
+    cachePrefix: string;
+    audioTrackIndex?: number;
+    copyAudioIfCompatible?: boolean;
+    transcodeVideo?: boolean;
+    signal?: AbortSignal;
+  }
+): Promise<{ mp4: Buffer | null; cacheHit: boolean; ffmpegSpawned: boolean }> {
+  const segIdx = Math.max(0, Math.floor(segmentIndex));
+  const audioTrackIdx = Math.max(0, Math.floor(options.audioTrackIndex ?? 0));
+  const transcodeVideo = Boolean(options.transcodeVideo);
+  const copyAudio = Boolean(options.copyAudioIfCompatible);
+  const key = `${options.cachePrefix}:seg:${segIdx}:t${audioTrackIdx}:${transcodeVideo ? 'h264' : 'copy'}:${copyAudio ? 'acopy' : 'aac'}`;
+
+  const cached = getCachedSegment(key);
+  if (cached) {
+    return { mp4: cached, cacheHit: true, ffmpegSpawned: false };
+  }
+
+  const existingFlight = inFlightSegments.get(key);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const ffmpegBin = resolveFfmpegBinary();
+  if (!ffmpegBin) {
+    return { mp4: null, cacheHit: false, ffmpegSpawned: false };
+  }
+
+  const startSec = segIdx * SEGMENT_DURATION_SEC;
+  const task = (async (): Promise<{ mp4: Buffer | null; cacheHit: boolean; ffmpegSpawned: boolean }> => {
+    const ac = new AbortController();
+    const timeout = setTimeout(() => ac.abort(), 25_000);
+    const onParentAbort = () => ac.abort();
+    if (options.signal) {
+      if (options.signal.aborted) ac.abort();
+      else options.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    let closeLoopback: (() => void) | null = null;
+    try {
+      let inputTarget: string;
+      let isLoopback = false;
+      if (source.type === 'local') {
+        inputTarget = source.filePath;
+      } else {
+        const loopback = await startLoopbackRangeProxy(source, ac.signal);
+        inputTarget = loopback.url;
+        closeLoopback = loopback.close;
+        isLoopback = true;
+      }
+
+      if (ac.signal.aborted) {
+        return { mp4: null, cacheHit: false, ffmpegSpawned: false };
+      }
+
+      const args: string[] = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-probesize',
+        '1000000',
+        '-analyzeduration',
+        '1000000',
+        '-fflags',
+        '+discardcorrupt',
+      ];
+      if (startSec > 0) {
+        args.push('-noaccurate_seek', '-ss', String(startSec));
+      }
+      args.push(
+        '-t',
+        String(SEGMENT_DURATION_SEC),
+        '-i',
+        inputTarget,
+        '-map',
+        '0:v:0',
+        '-map',
+        `0:a:${audioTrackIdx}?`,
+        ...(transcodeVideo
+          ? [
+              '-threads',
+              '2',
+              '-vf',
+              "scale='min(1280,iw)':-2",
+              '-c:v',
+              'libx264',
+              '-preset',
+              'ultrafast',
+              '-tune',
+              'zerolatency',
+              '-crf',
+              '23',
+              '-maxrate',
+              '2500k',
+              '-bufsize',
+              '5000k',
+              '-pix_fmt',
+              'yuv420p',
+              '-profile:v',
+              'high',
+              '-level',
+              '4.1',
+              '-g',
+              '48',
+              '-keyint_min',
+              '48',
+              '-sc_threshold',
+              '0',
+            ]
+          : ['-c:v', 'copy']),
+        ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']),
+        '-output_ts_offset',
+        String(startSec),
+        '-avoid_negative_ts',
+        'make_zero',
+        '-movflags',
+        'frag_keyframe+empty_moov+default_base_moof',
+        '-f',
+        'mp4',
+        'pipe:1'
+      );
+
+      const mp4 = await new Promise<Buffer | null>((resolve) => {
+        const proc = spawn(ffmpegBin, args, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          ...(isLoopback
+            ? {
+                env: {
+                  ...process.env,
+                  HTTP_PROXY: '',
+                  HTTPS_PROXY: '',
+                  http_proxy: '',
+                  https_proxy: '',
+                  NO_PROXY: '127.0.0.1,localhost',
+                },
+              }
+            : {}),
+        });
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const finish = (buf: Buffer | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(buf);
+        };
+        const onAbort = () => {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          finish(null);
+        };
+        ac.signal.addEventListener('abort', onAbort, { once: true });
+        proc.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
+        proc.on('close', (code) => {
+          ac.signal.removeEventListener('abort', onAbort);
+          const out = Buffer.concat(chunks);
+          if (code === 0 && out.length > 0 && out.includes('ftyp')) {
+            finish(out);
+          } else {
+            finish(null);
+          }
+        });
+        proc.on('error', () => {
+          ac.signal.removeEventListener('abort', onAbort);
+          finish(null);
+        });
+      });
+
+      if (mp4 && mp4.length > 0) {
+        setCachedSegment(key, mp4);
+        return { mp4, cacheHit: false, ffmpegSpawned: true };
+      }
+      return { mp4: null, cacheHit: false, ffmpegSpawned: true };
+    } finally {
+      clearTimeout(timeout);
+      if (options.signal) options.signal.removeEventListener('abort', onParentAbort);
+      if (closeLoopback) closeLoopback();
+      inFlightSegments.delete(key);
+    }
+  })();
+
+  inFlightSegments.set(key, task);
   return task;
 }

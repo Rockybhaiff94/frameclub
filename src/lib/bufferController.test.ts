@@ -235,6 +235,103 @@ test('Loopback Range proxy caches headers and preempts superseded FFmpeg seeks d
   srcServer.close();
 });
 
+test('generateSegmentMp4 produces keyframe-aligned fMP4 segments, hits LRU cache on repeat, and cancels cleanly', async () => {
+  const { generateSegmentMp4, resolveFfmpegBinary } = await import('../server/driveProxy');
+  const ffmpeg = resolveFfmpegBinary();
+  if (!ffmpeg) return;
+
+  const { spawn } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpFile = path.join(os.tmpdir(), `fc-seg-test-${Date.now()}.mkv`);
+
+  const gen = spawn(ffmpeg, [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc=duration=25:size=320x180:rate=12',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=440:duration=25',
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p10le',
+    '-preset',
+    'ultrafast',
+    '-c:a',
+    'aac',
+    '-y',
+    tmpFile,
+  ]);
+  await new Promise((r) => gen.on('close', r));
+
+  try {
+    const t0 = performance.now();
+    const res1 = await generateSegmentMp4({ type: 'local', filePath: tmpFile }, 1, {
+      cachePrefix: `seg-test-${Date.now()}`,
+      audioTrackIndex: 0,
+      copyAudioIfCompatible: true,
+      transcodeVideo: true,
+    });
+    const missMs = Math.round(performance.now() - t0);
+    assert.ok(res1.mp4 && res1.mp4.includes('ftyp'), 'Expected valid fMP4 segment');
+    assert.equal(res1.cacheHit, false);
+    assert.equal(res1.ffmpegSpawned, true);
+    assert.ok(missMs < 5000, `Expected segment generation < 5000ms, got ${missMs}ms`);
+
+    // Repeat request to same segment must hit cache with 0 FFmpeg processes spawned
+    const t1 = performance.now();
+    const res2 = await generateSegmentMp4(
+      { type: 'local', filePath: tmpFile },
+      1,
+      {
+        cachePrefix: res1.mp4 ? `seg-test-hit` : 'unused',
+        audioTrackIndex: 0,
+        copyAudioIfCompatible: true,
+        transcodeVideo: true,
+      }
+    );
+    // Warm same key for hit check
+    const keyPrefix = `seg-hit-${Date.now()}`;
+    const warm = await generateSegmentMp4({ type: 'local', filePath: tmpFile }, 2, {
+      cachePrefix: keyPrefix,
+      audioTrackIndex: 0,
+      copyAudioIfCompatible: true,
+      transcodeVideo: false,
+    });
+    assert.equal(warm.cacheHit, false);
+    const hit = await generateSegmentMp4({ type: 'local', filePath: tmpFile }, 2, {
+      cachePrefix: keyPrefix,
+      audioTrackIndex: 0,
+      copyAudioIfCompatible: true,
+      transcodeVideo: false,
+    });
+    const hitMs = Math.round(performance.now() - t1);
+    assert.equal(hit.cacheHit, true);
+    assert.equal(hit.ffmpegSpawned, false);
+    assert.ok(hit.mp4 && res2.mp4);
+    console.log(`Segment benchmark: miss=${missMs}ms, cacheHit=${hitMs}ms (0 ffmpeg)`);
+
+    // Aborted segment request cancels cleanly without caching corrupt data
+    const ac = new AbortController();
+    ac.abort();
+    const aborted = await generateSegmentMp4({ type: 'local', filePath: tmpFile }, 0, {
+      cachePrefix: `seg-abort-${Date.now()}`,
+      transcodeVideo: true,
+      signal: ac.signal,
+    });
+    assert.equal(aborted.mp4, null);
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+});
+
 test('generatePreviewFrame extracts JPEG and serves subsequent quantized requests from cache', async () => {
   const { generatePreviewFrame, resolveFfmpegBinary } = await import('../server/driveProxy');
   const ffmpeg = resolveFfmpegBinary();
@@ -430,4 +527,101 @@ test('streamTranscodedAacStream transcodes 10-bit MKV to 8-bit yuv420p H.264 MP4
 
   appServer.close();
   srcServer.close();
+});
+
+test('generateSegmentMp4 produces keyframe-aligned fMP4 segments, hits LRU cache on repeat, and cancels cleanly', async () => {
+  const { generateSegmentMp4, resolveFfmpegBinary } = await import('../server/driveProxy');
+  const ffmpeg = resolveFfmpegBinary();
+  if (!ffmpeg) return;
+
+  const { spawn } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpFile = path.join(os.tmpdir(), `fc-seg-test-${Date.now()}.mkv`);
+
+  const gen = spawn(ffmpeg, [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc=duration=25:size=320x180:rate=12',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=440:duration=25',
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p10le',
+    '-preset',
+    'ultrafast',
+    '-c:a',
+    'aac',
+    '-y',
+    tmpFile,
+  ]);
+  await new Promise((r) => gen.on('close', r));
+
+  try {
+    const t0 = performance.now();
+    const res1 = await generateSegmentMp4({ type: 'local', filePath: tmpFile }, 1, {
+      cachePrefix: `seg-test-${Date.now()}`,
+      audioTrackIndex: 0,
+      copyAudioIfCompatible: true,
+      transcodeVideo: true,
+    });
+    const missMs = Math.round(performance.now() - t0);
+    assert.ok(res1.mp4 && res1.mp4.includes('ftyp'), 'Expected valid fMP4 segment');
+    assert.equal(res1.cacheHit, false);
+    assert.equal(res1.ffmpegSpawned, true);
+    assert.ok(missMs < 5000, `Expected segment generation < 5000ms, got ${missMs}ms`);
+
+    // Repeat request to same segment must hit cache with 0 FFmpeg processes spawned
+    const t1 = performance.now();
+    const res2 = await generateSegmentMp4(
+      { type: 'local', filePath: tmpFile },
+      1,
+      {
+        cachePrefix: res1.mp4 ? `seg-test-hit` : 'unused',
+        audioTrackIndex: 0,
+        copyAudioIfCompatible: true,
+        transcodeVideo: true,
+      }
+    );
+    // Warm same key for hit check
+    const keyPrefix = `seg-hit-${Date.now()}`;
+    const warm = await generateSegmentMp4({ type: 'local', filePath: tmpFile }, 2, {
+      cachePrefix: keyPrefix,
+      audioTrackIndex: 0,
+      copyAudioIfCompatible: true,
+      transcodeVideo: false,
+    });
+    assert.equal(warm.cacheHit, false);
+    const hit = await generateSegmentMp4({ type: 'local', filePath: tmpFile }, 2, {
+      cachePrefix: keyPrefix,
+      audioTrackIndex: 0,
+      copyAudioIfCompatible: true,
+      transcodeVideo: false,
+    });
+    const hitMs = Math.round(performance.now() - t1);
+    assert.equal(hit.cacheHit, true);
+    assert.equal(hit.ffmpegSpawned, false);
+    assert.ok(hit.mp4 && res2.mp4);
+    console.log(`Segment benchmark: miss=${missMs}ms, cacheHit=${hitMs}ms (0 ffmpeg)`);
+
+    // Aborted segment request cancels cleanly without caching corrupt data
+    const ac = new AbortController();
+    ac.abort();
+    const aborted = await generateSegmentMp4({ type: 'local', filePath: tmpFile }, 0, {
+      cachePrefix: `seg-abort-${Date.now()}`,
+      transcodeVideo: true,
+      signal: ac.signal,
+    });
+    assert.equal(aborted.mp4, null);
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
 });

@@ -253,3 +253,42 @@ test('classifyMediaError distinguishes ticket expiry, Drive disconnect, FFmpeg f
   assert.equal(tenBitUnsupported.category, 'unsupported_format');
   assert.equal(tenBitUnsupported.canAutoSwitchVideoCompat, true);
 });
+
+test('PlaybackOperationCoordinator rejects stale generation completions and rapid distant seeks keep only newest target', () => {
+  const coord = new PlaybackOperationCoordinator();
+
+  // Seek from 1:20:24 (4824s) -> 45:17 (2717s) -> 1:39:50 (5990s) across stream generations
+  const s1 = coord.start({
+    type: 'seek',
+    targetPositionSec: 4824,
+    targetAudioTrackIdx: 0,
+    wasPlaying: true,
+    generation: 1,
+  });
+  const s2 = coord.start({
+    type: 'seek',
+    targetPositionSec: 2717,
+    targetAudioTrackIdx: 0,
+    wasPlaying: true,
+    generation: 2,
+  });
+  const s3 = coord.start({
+    type: 'seek',
+    targetPositionSec: 5990,
+    targetAudioTrackIdx: 1,
+    wasPlaying: true,
+    generation: 3,
+  });
+
+  // Stale seeked/canplay from gen 1 or 2 must be rejected
+  assert.equal(coord.complete(s1.opId, 3), null);
+  assert.equal(coord.complete(s2.opId, 3), null);
+  assert.equal(coord.complete(s3.opId, 2), null);
+
+  // Only matching opId + generation 3 completes at 5990s
+  const done = coord.complete(s3.opId, 3);
+  assert.ok(done);
+  assert.equal(done.targetPositionSec, 5990);
+  assert.equal(done.targetAudioTrackIdx, 1);
+  assert.equal(done.wasPlaying, true);
+});

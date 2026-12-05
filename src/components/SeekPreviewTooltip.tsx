@@ -19,15 +19,105 @@ export function buildPreviewFrameUrl(
 export function useSeekPreview(duration: number, previewUrlBase?: string | null) {
   const [hover, setHover] = useState<HoverPreviewState | null>(null);
   const [debouncedUrl, setDebouncedUrl] = useState<string | null>(null);
+  const [resolvedBlobUrl, setResolvedBlobUrl] = useState<string | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const blobCacheRef = useRef<Map<string, string>>(new Map());
+  const latestRequestedUrlRef = useRef<string | null>(null);
+
+  const revokeAllBlobs = useCallback(() => {
+    for (const url of blobCacheRef.current.values()) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }
+    blobCacheRef.current.clear();
+  }, []);
 
   useEffect(() => {
     return () => {
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
       }
+      abortRef.current?.abort();
+      revokeAllBlobs();
     };
+  }, [revokeAllBlobs]);
+
+  const requestPreviewAtUrl = useCallback((nextUrl: string | null) => {
+    latestRequestedUrlRef.current = nextUrl;
+    if (!nextUrl) {
+      abortRef.current?.abort();
+      setDebouncedUrl(null);
+      setResolvedBlobUrl(null);
+      return;
+    }
+
+    const cached = blobCacheRef.current.get(nextUrl);
+    if (cached) {
+      setDebouncedUrl(nextUrl);
+      setResolvedBlobUrl(cached);
+      return;
+    }
+
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    setDebouncedUrl(nextUrl);
+    setResolvedBlobUrl(null);
+
+    void fetch(nextUrl, { signal: ac.signal })
+      .then(async (resp) => {
+        if (!resp.ok) return null;
+        const blob = await resp.blob();
+        if (ac.signal.aborted || latestRequestedUrlRef.current !== nextUrl) return null;
+        const objUrl = URL.createObjectURL(blob);
+        // Bound client-side object URL cache to 40 entries
+        if (blobCacheRef.current.size >= 40) {
+          const oldestKey = blobCacheRef.current.keys().next().value;
+          if (oldestKey) {
+            const oldUrl = blobCacheRef.current.get(oldestKey);
+            if (oldUrl) URL.revokeObjectURL(oldUrl);
+            blobCacheRef.current.delete(oldestKey);
+          }
+        }
+        blobCacheRef.current.set(nextUrl, objUrl);
+        setResolvedBlobUrl(objUrl);
+        return objUrl;
+      })
+      .catch(() => {
+        // Aborted obsolete preview request or transient error; ignore cleanly
+      });
   }, []);
+
+  const updateHoverAtTime = useCallback(
+    (timeSec: number, pct: number) => {
+      const clampedPct = Math.min(1, Math.max(0, pct));
+      const clampedTime = Math.max(0, Math.min(duration || 0, timeSec));
+      setHover({ timeSec: clampedTime, pct: clampedPct });
+
+      const nextUrl = buildPreviewFrameUrl(previewUrlBase, clampedTime);
+      if (nextUrl && blobCacheRef.current.has(nextUrl)) {
+        if (debounceTimerRef.current !== null) {
+          window.clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        requestPreviewAtUrl(nextUrl);
+        return;
+      }
+
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        requestPreviewAtUrl(nextUrl);
+      }, 120);
+    },
+    [duration, previewUrlBase, requestPreviewAtUrl]
+  );
 
   const handleMouseMove = useCallback(
     (e: MouseEvent<HTMLElement>) => {
@@ -35,23 +125,9 @@ export function useSeekPreview(duration: number, previewUrlBase?: string | null)
       const rect = e.currentTarget.getBoundingClientRect();
       if (rect.width <= 0) return;
       const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-      const timeSec = pct * duration;
-      setHover({ timeSec, pct });
-
-      const nextUrl = buildPreviewFrameUrl(previewUrlBase, timeSec);
-      if (!nextUrl) {
-        setDebouncedUrl(null);
-        return;
-      }
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-      }
-      debounceTimerRef.current = window.setTimeout(() => {
-        debounceTimerRef.current = null;
-        setDebouncedUrl(nextUrl);
-      }, 140);
+      updateHoverAtTime(pct * duration, pct);
     },
-    [duration, previewUrlBase]
+    [duration, updateHoverAtTime]
   );
 
   const handleMouseLeave = useCallback(() => {
@@ -59,13 +135,17 @@ export function useSeekPreview(duration: number, previewUrlBase?: string | null)
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    abortRef.current?.abort();
+    latestRequestedUrlRef.current = null;
     setHover(null);
     setDebouncedUrl(null);
+    setResolvedBlobUrl(null);
   }, []);
 
   return {
     hover,
-    previewImageUrl: debouncedUrl,
+    previewImageUrl: resolvedBlobUrl || debouncedUrl,
+    updateHoverAtTime,
     handleMouseMove,
     handleMouseLeave,
   };

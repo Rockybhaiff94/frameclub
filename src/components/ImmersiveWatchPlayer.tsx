@@ -356,7 +356,13 @@ export function ImmersiveWatchPlayer({
   };
 
   const progressMax = Math.max(videoDuration || room.movie.durationSec || 1, 1);
-  const progressClamped = Math.min(progressMax, Math.max(0, displayTime));
+  const [scrubSec, setScrubSec] = useState<number | null>(null);
+  const isPointerScrubbingRef = useRef<boolean>(false);
+  const scrubSecRef = useRef<number | null>(null);
+  const progressClamped = Math.min(
+    progressMax,
+    Math.max(0, scrubSec !== null ? scrubSec : displayTime)
+  );
   const seekPreview = useSeekPreview(progressMax, previewUrlBase);
 
   const hostParticipant = useMemo(
@@ -629,7 +635,52 @@ export function ImmersiveWatchPlayer({
               step={1}
               value={progressClamped}
               disabled={!isHost}
-              onChange={(e) => onSeekTo(Number(e.target.value))}
+              onPointerDown={() => {
+                if (!isHost) return;
+                isPointerScrubbingRef.current = true;
+                scrubSecRef.current = progressClamped;
+                setScrubSec(progressClamped);
+              }}
+              onTouchStart={() => {
+                if (!isHost) return;
+                isPointerScrubbingRef.current = true;
+                scrubSecRef.current = progressClamped;
+                setScrubSec(progressClamped);
+              }}
+              onChange={(e) => {
+                const nextVal = Number(e.target.value);
+                if (isPointerScrubbingRef.current) {
+                  scrubSecRef.current = nextVal;
+                  setScrubSec(nextVal);
+                  seekPreview.updateHoverAtTime(nextVal, progressMax > 0 ? nextVal / progressMax : 0);
+                } else {
+                  onSeekTo(nextVal);
+                }
+              }}
+              onPointerUp={(e) => {
+                if (!isPointerScrubbingRef.current) return;
+                isPointerScrubbingRef.current = false;
+                const finalSec = scrubSecRef.current ?? Number(e.currentTarget.value);
+                scrubSecRef.current = null;
+                setScrubSec(null);
+                onSeekTo(finalSec);
+              }}
+              onTouchEnd={(e) => {
+                if (!isPointerScrubbingRef.current) return;
+                isPointerScrubbingRef.current = false;
+                const finalSec = scrubSecRef.current ?? Number(e.currentTarget.value);
+                scrubSecRef.current = null;
+                setScrubSec(null);
+                onSeekTo(finalSec);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && isPointerScrubbingRef.current) {
+                  isPointerScrubbingRef.current = false;
+                  scrubSecRef.current = null;
+                  setScrubSec(null);
+                  seekPreview.handleMouseLeave();
+                }
+              }}
               aria-label="Playback progress"
               className="h-1.5 flex-1 cursor-pointer accent-[#E04332] disabled:cursor-default disabled:opacity-80"
             />

@@ -177,6 +177,11 @@ export function WatchPartyRoom({
   const hasDecodedFrameRef = useRef<boolean>(false);
   const retryCountRef = useRef<number>(0);
   const noProgressWatchdogRef = useRef<number | null>(null);
+  const [scrubSec, setScrubSec] = useState<number | null>(null);
+  const isScrubbingRef = useRef<boolean>(false);
+  const scrubTargetSecRef = useRef<number | null>(null);
+  const scrubOriginalPlayingRef = useRef<boolean>(false);
+  const hostSeekAnchorRef = useRef<{ targetSec: number; wasPlaying: boolean; opId: number } | null>(null);
   const [buffering, setBuffering] = useState<boolean>(true);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [hasDecodedFrame, setHasDecodedFrame] = useState<boolean>(false);
@@ -331,6 +336,7 @@ export function WatchPartyRoom({
         targetPositionSec: resumeAt,
         targetAudioTrackIdx: nextTrackIdx,
         wasPlaying,
+        generation: streamGenerationRef.current,
         label: opts.languageLabel,
       });
 
@@ -1244,7 +1250,7 @@ export function WatchPartyRoom({
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [displayTime, ensureFreshStreamTicket, selectedAudioTrackIdx, videoError]);
 
-  const handleSeek = (newPos: number) => {
+  const handleSeek = (newPos: number, explicitWasPlaying?: boolean) => {
     const maxDur = videoDuration || playback.durationSec || 48;
     const clamped = Math.min(maxDur, Math.max(0, newPos));
     const nowMs = Date.now();
@@ -1253,17 +1259,22 @@ export function WatchPartyRoom({
     const video = videoRef.current;
     // Preserve original play intent across rapid consecutive seeks
     const wasPlaying =
-      existingOp?.type === 'seek'
-        ? existingOp.wasPlaying
-        : Boolean(playbackRef.current.isPlaying || (video && !video.paused));
+      explicitWasPlaying !== undefined
+        ? explicitWasPlaying
+        : existingOp?.type === 'seek'
+          ? existingOp.wasPlaying
+          : Boolean(playbackRef.current.isPlaying || (video && !video.paused));
 
     if (video && !video.paused) {
       video.pause();
     }
     setBuffering(true);
+    recoveryTargetPosRef.current = clamped;
 
     const nextState: PlaybackSnapshot = {
       ...playbackRef.current,
+      // Anchor host playback at target while waiting for seek target to become playable
+      isPlaying: isHost ? false : playbackRef.current.isPlaying,
       positionSec: clamped,
       lastSyncAtMs: nowMs,
     };
@@ -1271,13 +1282,26 @@ export function WatchPartyRoom({
     lastAppliedPlaybackTsRef.current = nowMs;
     setDisplayTime(clamped);
     bufferControllerRef.current?.onSeekStart();
-    opCoordinatorRef.current?.start({
+    const seekOp = opCoordinatorRef.current?.start({
       type: 'seek',
       targetPositionSec: clamped,
-      targetAudioTrackIdx: selectedAudioTrackIdx,
+      targetAudioTrackIdx: selectedAudioTrackIdxRef.current,
       wasPlaying,
+      generation: streamGenerationRef.current,
     });
+    if (isHost && seekOp) {
+      hostSeekAnchorRef.current = { targetSec: clamped, wasPlaying, opId: seekOp.opId };
+    }
     opCoordinatorRef.current?.transition('SEEKING', 'user_seek', { targetSec: clamped });
+    logPlaybackDiag('seek_started', {
+      movieId: room.movieId,
+      roomId: room.id,
+      opId: seekOp?.opId,
+      targetSec: clamped,
+      wasPlaying,
+      generation: streamGenerationRef.current,
+    });
+    startNoProgressWatchdog('seek', 22_000);
     void ensureFreshStreamTicket(false);
 
     // Coalesce rapid consecutive seeks (e.g. 20:00 -> 35:00) so obsolete seeks are cancelled
@@ -1287,6 +1311,9 @@ export function WatchPartyRoom({
     }
     rapidSeekTimerRef.current = window.setTimeout(() => {
       rapidSeekTimerRef.current = null;
+      if (isHost && wasPlaying) {
+        sendPlaybackCommand('pause', { positionSec: clamped });
+      }
       sendPlaybackCommand('seek', { positionSec: clamped });
     }, 120);
   };
@@ -2062,12 +2089,44 @@ export function WatchPartyRoom({
         }
         const pendingOp = opCoordinatorRef.current?.getActive();
         if (pendingOp && pendingOp.type === 'seek') {
-          const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
-          if (completed) {
-            if (!audioCompatModeRef.current && !videoCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
-              v.currentTime = completed.targetPositionSec;
+          const completed = opCoordinatorRef.current?.complete(
+            pendingOp.opId,
+            streamGenerationRef.current
+          );
+          if (!completed) {
+            logPlaybackDiag('stale_event_rejected', {
+              event: 'canplay_seek',
+              opId: pendingOp.opId,
+              opGen: pendingOp.generation,
+              currentGen: streamGenerationRef.current,
+            });
+            return;
+          }
+          clearNoProgressWatchdog();
+          logPlaybackDiag('seek_completed', {
+            movieId: room.movieId,
+            roomId: room.id,
+            opId: completed.opId,
+            targetSec: completed.targetPositionSec,
+            wasPlaying: completed.wasPlaying,
+          });
+          if (!audioCompatModeRef.current && !videoCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
+            v.currentTime = completed.targetPositionSec;
+          }
+          const anchor = hostSeekAnchorRef.current;
+          hostSeekAnchorRef.current = null;
+          const shouldPlay = Boolean(completed.wasPlaying || anchor?.wasPlaying);
+          if (shouldPlay && (playbackRef.current.isPlaying || anchor?.wasPlaying)) {
+            playbackRef.current = {
+              ...playbackRef.current,
+              isPlaying: true,
+              positionSec: completed.targetPositionSec,
+              lastSyncAtMs: Date.now(),
+            };
+            if (isHost && anchor?.wasPlaying) {
+              sendPlaybackCommand('play', { positionSec: completed.targetPositionSec });
             }
-            if (completed.wasPlaying && playbackRef.current.isPlaying && v.paused) {
+            if (v.paused) {
               v.volume = volumeRef.current;
               v.muted = userExplicitlyMutedRef.current;
               void v
@@ -2078,9 +2137,9 @@ export function WatchPartyRoom({
                 .catch(() => {
                   if (!videoError && !isSourceUnavailable) setNeedsUnmutePrompt(true);
                 });
-            } else if ((!completed.wasPlaying || !playbackRef.current.isPlaying) && !v.paused) {
-              v.pause();
             }
+          } else if (!shouldPlay && !v.paused) {
+            v.pause();
           }
           return;
         }
@@ -2091,8 +2150,19 @@ export function WatchPartyRoom({
             pendingOp.type === 'session_recover')
         ) {
           if (pendingOp.targetAudioTrackIdx === selectedAudioTrackIdxRef.current) {
-            const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
-            if (completed) {
+            const completed = opCoordinatorRef.current?.complete(
+              pendingOp.opId,
+              streamGenerationRef.current
+            );
+            if (!completed) {
+              logPlaybackDiag('stale_event_rejected', {
+                event: `canplay_${pendingOp.type}`,
+                opId: pendingOp.opId,
+                opGen: pendingOp.generation,
+                currentGen: streamGenerationRef.current,
+              });
+              return;
+            }
               if (!audioCompatModeRef.current && !videoCompatModeRef.current && Math.abs(v.currentTime - completed.targetPositionSec) > 0.5) {
                 v.currentTime = completed.targetPositionSec;
               }
@@ -2113,7 +2183,6 @@ export function WatchPartyRoom({
               if (completed.type === 'audio_switch' && completed.label) {
                 onNotify(`Audio track switched to ${completed.label}.`);
               }
-            }
           }
           return;
         }
@@ -2135,19 +2204,46 @@ export function WatchPartyRoom({
         const v = e.currentTarget;
         const pendingOp = opCoordinatorRef.current?.getActive();
         if (pendingOp && pendingOp.type === 'seek' && v.readyState >= 3) {
+          const completed = opCoordinatorRef.current?.complete(
+            pendingOp.opId,
+            streamGenerationRef.current
+          );
+          if (!completed) {
+            logPlaybackDiag('stale_event_rejected', {
+              event: 'seeked',
+              opId: pendingOp.opId,
+              opGen: pendingOp.generation,
+              currentGen: streamGenerationRef.current,
+            });
+            return;
+          }
+          clearNoProgressWatchdog();
           setBuffering(false);
-          const completed = opCoordinatorRef.current?.complete(pendingOp.opId);
-          if (completed && completed.wasPlaying && playbackRef.current.isPlaying && v.paused) {
-            v.volume = volumeRef.current;
-            v.muted = userExplicitlyMutedRef.current;
-            void v
-              .play()
-              .then(() => {
-                setNeedsUnmutePrompt(false);
-              })
-              .catch(() => {
-                setNeedsUnmutePrompt(true);
-              });
+          const anchor = hostSeekAnchorRef.current;
+          hostSeekAnchorRef.current = null;
+          const shouldPlay = Boolean(completed.wasPlaying || anchor?.wasPlaying);
+          if (shouldPlay && (playbackRef.current.isPlaying || anchor?.wasPlaying)) {
+            playbackRef.current = {
+              ...playbackRef.current,
+              isPlaying: true,
+              positionSec: completed.targetPositionSec,
+              lastSyncAtMs: Date.now(),
+            };
+            if (isHost && anchor?.wasPlaying) {
+              sendPlaybackCommand('play', { positionSec: completed.targetPositionSec });
+            }
+            if (v.paused) {
+              v.volume = volumeRef.current;
+              v.muted = userExplicitlyMutedRef.current;
+              void v
+                .play()
+                .then(() => {
+                  setNeedsUnmutePrompt(false);
+                })
+                .catch(() => {
+                  if (!videoError && !isSourceUnavailable) setNeedsUnmutePrompt(true);
+                });
+            }
           }
         }
       }}
@@ -2182,7 +2278,10 @@ export function WatchPartyRoom({
         }
       }}
       onPause={() => {
-        clearNoProgressWatchdog();
+        // Never clear a seek watchdog merely because the video paused during seek buffering
+        if (opCoordinatorRef.current?.getActive()?.type !== 'seek') {
+          clearNoProgressWatchdog();
+        }
         if (!videoError && !isSourceUnavailable) setPlayerState('paused');
       }}
       onEnded={() => {
@@ -2274,11 +2373,14 @@ export function WatchPartyRoom({
         });
 
         if (!effectiveStreamUrl) return;
-        const probeInit: RequestInit =
-          audioCompatModeRef.current || videoCompatModeRef.current
-            ? { method: 'HEAD' }
-            : { headers: { Range: 'bytes=0-0' } };
-        void fetch(effectiveStreamUrl, probeInit)
+        const isCompatStream = audioCompatModeRef.current || videoCompatModeRef.current;
+        const healthUrl = effectiveStreamUrl
+          .replace(/\/stream(\?|$)/, '/stream-health$1')
+          .replace(/&(?:audioCompat|videoCompat|audioTrack|start)=[^&]*/g, '');
+        const probeReq = isCompatStream
+          ? fetch(healthUrl)
+          : fetch(effectiveStreamUrl, { headers: { Range: 'bytes=0-0' } });
+        void probeReq
           .then(async (resp) => {
             if (myGen !== streamGenerationRef.current) {
               await resp.body?.cancel().catch(() => {});
@@ -2286,12 +2388,18 @@ export function WatchPartyRoom({
             }
             let backendCode: string | null = null;
             let backendError: string | null = null;
-            if (!resp.ok && resp.status !== 206) {
+            const ct = resp.headers.get('content-type') || '';
+            if ((!resp.ok && resp.status !== 206) || ct.includes('application/json')) {
               const payload = (await resp.json().catch(() => null)) as
-                | { error?: string; code?: string }
+                | { ok?: boolean; error?: string; code?: string }
                 | null;
-              backendCode = payload?.code ?? null;
-              backendError = payload?.error ?? null;
+              if (payload && payload.ok === false) {
+                backendCode = payload.code ?? null;
+                backendError = payload.error ?? null;
+              } else if (!resp.ok && resp.status !== 206) {
+                backendCode = payload?.code ?? null;
+                backendError = payload?.error ?? null;
+              }
             } else {
               await resp.body?.cancel().catch(() => {});
             }
@@ -2821,7 +2929,7 @@ export function WatchPartyRoom({
               {/* Timeline Scrubber */}
               <div className="mb-3 flex items-center gap-3">
                 <span className="w-12 font-mono text-xs font-semibold tabular-nums text-[#1C1917]">
-                  {formatTimecode(displayTime)}
+                  {formatTimecode(scrubSec !== null ? scrubSec : displayTime)}
                 </span>
                 <div
                   className="relative flex flex-1 items-center"
@@ -2837,9 +2945,78 @@ export function WatchPartyRoom({
                     min={0}
                     max={effectiveDuration}
                     step={0.5}
-                    value={Math.min(effectiveDuration, displayTime)}
+                    value={Math.min(effectiveDuration, scrubSec !== null ? scrubSec : displayTime)}
                     disabled={!isHost}
-                    onChange={(e) => handleSeek(Number(e.target.value))}
+                    onPointerDown={() => {
+                      if (!isHost) return;
+                      const v = videoRef.current;
+                      isScrubbingRef.current = true;
+                      scrubOriginalPlayingRef.current = Boolean(
+                        playbackRef.current.isPlaying || (v && !v.paused)
+                      );
+                      scrubTargetSecRef.current = displayTime;
+                      setScrubSec(displayTime);
+                      logPlaybackDiag('scrub_started', {
+                        movieId: room.movieId,
+                        roomId: room.id,
+                        fromSec: Number(displayTime.toFixed(2)),
+                        wasPlaying: scrubOriginalPlayingRef.current,
+                      });
+                    }}
+                    onTouchStart={() => {
+                      if (!isHost) return;
+                      const v = videoRef.current;
+                      isScrubbingRef.current = true;
+                      scrubOriginalPlayingRef.current = Boolean(
+                        playbackRef.current.isPlaying || (v && !v.paused)
+                      );
+                      scrubTargetSecRef.current = displayTime;
+                      setScrubSec(displayTime);
+                    }}
+                    onChange={(e) => {
+                      const nextVal = Number(e.target.value);
+                      if (isScrubbingRef.current) {
+                        scrubTargetSecRef.current = nextVal;
+                        setScrubSec(nextVal);
+                        seekPreview.updateHoverAtTime(
+                          nextVal,
+                          effectiveDuration > 0 ? nextVal / effectiveDuration : 0
+                        );
+                      } else {
+                        handleSeek(nextVal);
+                      }
+                    }}
+                    onPointerUp={(e) => {
+                      if (!isScrubbingRef.current) return;
+                      isScrubbingRef.current = false;
+                      const finalSec = scrubTargetSecRef.current ?? Number(e.currentTarget.value);
+                      scrubTargetSecRef.current = null;
+                      setScrubSec(null);
+                      logPlaybackDiag('scrub_committed', {
+                        movieId: room.movieId,
+                        roomId: room.id,
+                        targetSec: finalSec,
+                        wasPlaying: scrubOriginalPlayingRef.current,
+                      });
+                      handleSeek(finalSec, scrubOriginalPlayingRef.current);
+                    }}
+                    onTouchEnd={(e) => {
+                      if (!isScrubbingRef.current) return;
+                      isScrubbingRef.current = false;
+                      const finalSec = scrubTargetSecRef.current ?? Number(e.currentTarget.value);
+                      scrubTargetSecRef.current = null;
+                      setScrubSec(null);
+                      handleSeek(finalSec, scrubOriginalPlayingRef.current);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && isScrubbingRef.current) {
+                        isScrubbingRef.current = false;
+                        scrubTargetSecRef.current = null;
+                        setScrubSec(null);
+                        seekPreview.handleMouseLeave();
+                        logPlaybackDiag('seek_cancelled', { movieId: room.movieId, roomId: room.id });
+                      }
+                    }}
                     aria-label="Movie playback timeline"
                     className="cinema-range flex-1 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
                   />

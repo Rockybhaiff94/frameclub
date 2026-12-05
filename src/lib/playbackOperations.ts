@@ -40,6 +40,7 @@ export interface PlaybackOperation {
   targetPositionSec: number;
   targetAudioTrackIdx: number;
   wasPlaying: boolean;
+  generation?: number;
   label?: string;
   startedAtMs: number;
   status: 'pending' | 'completed' | 'cancelled';
@@ -66,6 +67,7 @@ export class PlaybackOperationCoordinator {
     targetPositionSec: number;
     targetAudioTrackIdx: number;
     wasPlaying: boolean;
+    generation?: number;
     label?: string;
     nowMs?: number;
   }): PlaybackOperation {
@@ -79,6 +81,7 @@ export class PlaybackOperationCoordinator {
       targetPositionSec: Math.max(0, input.targetPositionSec),
       targetAudioTrackIdx: Math.max(0, input.targetAudioTrackIdx),
       wasPlaying: input.wasPlaying,
+      generation: input.generation,
       label: input.label,
       startedAtMs: input.nowMs ?? Date.now(),
       status: 'pending',
@@ -95,8 +98,15 @@ export class PlaybackOperationCoordinator {
     return Boolean(this.activeOp && this.activeOp.opId === opId && this.activeOp.status === 'pending');
   }
 
-  public complete(opId: number): PlaybackOperation | null {
+  public complete(opId: number, currentGeneration?: number): PlaybackOperation | null {
     if (!this.activeOp || this.activeOp.opId !== opId || this.activeOp.status !== 'pending') {
+      return null;
+    }
+    if (
+      currentGeneration !== undefined &&
+      this.activeOp.generation !== undefined &&
+      this.activeOp.generation !== currentGeneration
+    ) {
       return null;
     }
     this.activeOp.status = 'completed';
