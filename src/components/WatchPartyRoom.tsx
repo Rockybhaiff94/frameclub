@@ -291,6 +291,15 @@ export function WatchPartyRoom({
       if (!hasDecodedFrameRef.current) {
         hasDecodedFrameRef.current = true;
         setHasDecodedFrame(true);
+        if (isHost && playbackRef.current.isPlaying && !hostSeekAnchorRef.current) {
+          const nowMs = Date.now();
+          playbackRef.current = {
+            ...playbackRef.current,
+            positionSec: absPos,
+            lastSyncAtMs: nowMs,
+          };
+          sendPlaybackCommand('play', { positionSec: absPos });
+        }
         logPlaybackDiag('first_decoded_frame', {
           movieId: room.movieId,
           roomId: room.id,
@@ -573,8 +582,8 @@ export function WatchPartyRoom({
           );
           if (decision.action === 'hard_seek') {
             if (msePlayerRef.current) {
-              // Do not abort an in-flight MSE segment before its first frame decodes on periodic drift ticks
-              if (hasDecodedFrameRef.current) {
+              // Do not abort an in-flight MSE segment on periodic drift ticks
+              if (hasDecodedFrameRef.current && !msePlayerRef.current.isSeeking()) {
                 void msePlayerRef.current.seekTo(decision.targetSec);
                 setDisplayTime(decision.targetSec);
               }

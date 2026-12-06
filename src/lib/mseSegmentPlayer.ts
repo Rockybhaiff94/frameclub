@@ -164,6 +164,10 @@ export class MseSegmentPlayer {
     void this.seekTo(targetSec);
   }
 
+  public isSeeking(): boolean {
+    return this.inFlightIndex !== null;
+  }
+
   public async seekTo(targetSec: number): Promise<void> {
     if (this.disposed) return;
     const clamped = Math.max(0, Math.min(this.opts.durationSec || targetSec, targetSec));
