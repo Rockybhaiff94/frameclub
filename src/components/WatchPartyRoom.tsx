@@ -69,6 +69,7 @@ import {
   logPlaybackDiag,
   PlaybackOperationCoordinator,
 } from '../lib/playbackOperations';
+import { MseSegmentPlayer, pickSupportedMseMime } from '../lib/mseSegmentPlayer';
 import {
   openDiscordInviteDialog,
   resolveProxiedPath,
@@ -177,6 +178,8 @@ export function WatchPartyRoom({
   const hasDecodedFrameRef = useRef<boolean>(false);
   const retryCountRef = useRef<number>(0);
   const noProgressWatchdogRef = useRef<number | null>(null);
+  const msePlayerRef = useRef<MseSegmentPlayer | null>(null);
+  const [mseDisabledFallback, setMseDisabledFallback] = useState<boolean>(false);
   const [scrubSec, setScrubSec] = useState<number | null>(null);
   const isScrubbingRef = useRef<boolean>(false);
   const scrubTargetSecRef = useRef<number | null>(null);
@@ -278,8 +281,11 @@ export function WatchPartyRoom({
       clearNoProgressWatchdog();
       retryCountRef.current = 0;
       const absPos =
-        (audioCompatModeRef.current || videoCompatModeRef.current ? compatStartSecRef.current : 0) +
-        (Number.isFinite(v.currentTime) ? v.currentTime : 0);
+        (msePlayerRef.current
+          ? 0
+          : audioCompatModeRef.current || videoCompatModeRef.current
+            ? compatStartSecRef.current
+            : 0) + (Number.isFinite(v.currentTime) ? v.currentTime : 0);
       lastRenderedFramePosRef.current = absPos;
       recoveryTargetPosRef.current = null;
       if (!hasDecodedFrameRef.current) {
@@ -311,7 +317,8 @@ export function WatchPartyRoom({
       reason: string;
     }) => {
       const video = videoRef.current;
-      const isCompatCurrently = audioCompatModeRef.current || videoCompatModeRef.current;
+      const isCompatCurrently =
+        !msePlayerRef.current && (audioCompatModeRef.current || videoCompatModeRef.current);
       const currentAbsPos =
         opts.targetPosSec !== undefined
           ? Math.max(0, opts.targetPosSec)
@@ -492,7 +499,7 @@ export function WatchPartyRoom({
 
       // If an explicit seek arrives while a previous audioCompat stream is still loading (readyState === 0),
       // preempt it immediately with the latest target timestamp instead of waiting for the obsolete stream.
-      if (forceSeek && audioCompatModeRef.current && video.readyState === 0) {
+      if (forceSeek && audioCompatModeRef.current && video.readyState === 0 && !msePlayerRef.current) {
         const nextStart = Math.max(0, Math.floor(targetSec));
         if (Math.abs(nextStart - compatStartSecRef.current) >= 1) {
           compatStartSecRef.current = nextStart;
@@ -504,10 +511,19 @@ export function WatchPartyRoom({
       }
 
       if (video.readyState >= 1) {
-        const offset = audioCompatModeRef.current ? compatStartSecRef.current : 0;
+        const offset = msePlayerRef.current
+          ? 0
+          : audioCompatModeRef.current
+            ? compatStartSecRef.current
+            : 0;
         const currentMoviePos = offset + video.currentTime;
         if (forceSeek || !initialSyncedRef.current) {
-          if (audioCompatModeRef.current) {
+          if (msePlayerRef.current) {
+            if (Math.abs(video.currentTime - targetSec) > 0.35) {
+              void msePlayerRef.current.seekTo(targetSec);
+            }
+            setDisplayTime(targetSec);
+          } else if (audioCompatModeRef.current) {
             const localTarget = Math.max(0, targetSec - offset);
             const alreadyBuffered = isTimestampBuffered(video.buffered, localTarget, 0.35);
             const withinPlayableRange =
@@ -552,7 +568,10 @@ export function WatchPartyRoom({
             clockOffsetRef.current
           );
           if (decision.action === 'hard_seek') {
-            if (audioCompatModeRef.current) {
+            if (msePlayerRef.current) {
+              void msePlayerRef.current.seekTo(decision.targetSec);
+              setDisplayTime(decision.targetSec);
+            } else if (audioCompatModeRef.current) {
               const localTarget = Math.max(0, decision.targetSec - offset);
               const alreadyBuffered = isTimestampBuffered(video.buffered, localTarget, 0.35);
               if (!alreadyBuffered && decision.targetSec < offset - 1) {
@@ -890,7 +909,8 @@ export function WatchPartyRoom({
     const id = setInterval(() => {
       const video = videoRef.current;
       const pb = playbackRef.current;
-      const isCompat = audioCompatModeRef.current || videoCompatModeRef.current;
+      const isCompat =
+        !msePlayerRef.current && (audioCompatModeRef.current || videoCompatModeRef.current);
       if (video && video.readyState >= 1) {
         const movieTime =
           (isCompat ? compatStartSecRef.current : 0) + video.currentTime;
@@ -1150,7 +1170,8 @@ export function WatchPartyRoom({
     const video = videoRef.current;
     const currentPos =
       video && video.readyState >= 1
-        ? (audioCompatModeRef.current ? compatStartSecRef.current : 0) + video.currentTime
+        ? (!msePlayerRef.current && audioCompatModeRef.current ? compatStartSecRef.current : 0) +
+          video.currentTime
         : displayTime;
     const currentlyPlaying = playbackRef.current.isPlaying || Boolean(video && !video.paused);
     const nowMs = Date.now();
@@ -1291,7 +1312,14 @@ export function WatchPartyRoom({
     if (isHost && seekOp) {
       hostSeekAnchorRef.current = { targetSec: clamped, wasPlaying, opId: seekOp.opId };
     }
-    if (!audioCompatModeRef.current && !videoCompatModeRef.current && video && video.readyState >= 1) {
+    if (msePlayerRef.current) {
+      void msePlayerRef.current.seekTo(clamped);
+    } else if (
+      !audioCompatModeRef.current &&
+      !videoCompatModeRef.current &&
+      video &&
+      video.readyState >= 1
+    ) {
       const targetLocal =
         Number.isFinite(video.duration) && video.duration > 0
           ? Math.min(video.duration - 0.1, Math.max(0, clamped))
@@ -1818,6 +1846,102 @@ export function WatchPartyRoom({
   const isSourceUnavailable =
     room.movie.mediaSourceStatus === 'disconnected' || !room.streamUrl;
 
+  const mseSupported = useMemo(() => pickSupportedMseMime() !== null, []);
+  const needsCompatMode = audioCompatMode || videoCompatMode || selectedAudioTrackIdx > 0;
+  const useMseSegments =
+    needsCompatMode && mseSupported && !mseDisabledFallback && !isSourceUnavailable && !videoError;
+
+  const segmentUrlBase = useMemo(() => {
+    if (isSourceUnavailable || !room.streamUrl) return null;
+    const isVercelWebsite =
+      typeof window !== 'undefined' &&
+      !discord.inDiscord &&
+      window.location.hostname.endsWith('.vercel.app');
+    const target = isVercelWebsite
+      ? `https://frameclub-backend.onrender.com${room.streamUrl}`
+      : baseStreamPath;
+    return target.replace(/\/stream(\?|$)/, '/segments/0$1');
+  }, [baseStreamPath, discord.inDiscord, isSourceUnavailable, room.streamUrl]);
+
+  // Drive compatibility streams via MSE 10s cached fMP4 segments (both Web & Discord /.proxy/)
+  useEffect(() => {
+    if (!useMseSegments || !segmentUrlBase) {
+      if (msePlayerRef.current) {
+        msePlayerRef.current.dispose();
+        msePlayerRef.current = null;
+      }
+      return;
+    }
+    const video = videoRef.current;
+    if (!video) return;
+
+    if (msePlayerRef.current) {
+      msePlayerRef.current.updateConfig({
+        segmentUrlBase,
+        audioTrackIdx: selectedAudioTrackIdx,
+        videoCompat: videoCompatMode,
+        seekToSec: recoveryTargetPosRef.current ?? lastRenderedFramePosRef.current,
+      });
+      return;
+    }
+
+    const player = new MseSegmentPlayer({
+      video,
+      segmentUrlBase,
+      durationSec: effectiveDuration,
+      audioTrackIdx: selectedAudioTrackIdx,
+      videoCompat: videoCompatMode,
+      initialPositionSec:
+        recoveryTargetPosRef.current ?? lastRenderedFramePosRef.current ?? compatStartSecRef.current,
+      movieId: room.movieId,
+      roomId: room.id,
+      onError: (err) => {
+        if (err.status === 401 || err.code === 'STREAM_TICKET_EXPIRED') {
+          void ensureFreshStreamTicket(true);
+          return;
+        }
+        if (err.code === 'DRIVE_DISCONNECTED') {
+          setBuffering(false);
+          setPlayerState('disconnected');
+          setVideoError(err.message);
+          return;
+        }
+        // Fallback cleanly to continuous compat stream if MSE SourceBuffer hits an unsupported error
+        logPlaybackDiag('mse_fallback_to_stream', {
+          movieId: room.movieId,
+          roomId: room.id,
+          status: err.status,
+          code: err.code,
+        });
+        msePlayerRef.current?.dispose();
+        msePlayerRef.current = null;
+        setMseDisabledFallback(true);
+      },
+    });
+    const started = player.start();
+    if (!started) {
+      setMseDisabledFallback(true);
+      return;
+    }
+    msePlayerRef.current = player;
+  }, [
+    useMseSegments,
+    segmentUrlBase,
+    effectiveDuration,
+    selectedAudioTrackIdx,
+    videoCompatMode,
+    room.movieId,
+    room.id,
+    ensureFreshStreamTicket,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      msePlayerRef.current?.dispose();
+      msePlayerRef.current = null;
+    };
+  }, []);
+
   const previewUrlBase = useMemo(() => {
     if (isSourceUnavailable || !room.streamUrl) return null;
     const isVercelWebsite =
@@ -2059,7 +2183,9 @@ export function WatchPartyRoom({
       ref={videoRef}
       data-player-state={playerState}
       data-has-decoded-frame={hasDecodedFrame ? 'true' : 'false'}
-      src={isSourceUnavailable || videoError ? undefined : effectiveStreamUrl}
+      src={
+        useMseSegments || isSourceUnavailable || videoError ? undefined : effectiveStreamUrl
+      }
       poster={
         !hasDecodedFrame && !isSourceUnavailable && !videoError
           ? resolveProxiedPath(room.movie.backdropUrl)
@@ -2295,10 +2421,14 @@ export function WatchPartyRoom({
       }}
       onTimeUpdate={(e) => {
         const v = e.currentTarget;
-        const isCompat = audioCompatModeRef.current || videoCompatModeRef.current;
+        const isCompat =
+          !msePlayerRef.current && (audioCompatModeRef.current || videoCompatModeRef.current);
         const absPos = (isCompat ? compatStartSecRef.current : 0) + v.currentTime;
         if (v.videoWidth > 0 && v.readyState >= 2 && v.currentTime > 0 && !v.paused) {
           markFrameDecoded(v);
+        }
+        if (msePlayerRef.current) {
+          void msePlayerRef.current.onTimeProgress(v.currentTime);
         }
         setDisplayTime(
           computeDisplayedMovieTime({

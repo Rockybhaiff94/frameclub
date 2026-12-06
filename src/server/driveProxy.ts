@@ -2024,7 +2024,7 @@ export async function generateSegmentMp4(
   const startSec = segIdx * SEGMENT_DURATION_SEC;
   const task = (async (): Promise<{ mp4: Buffer | null; cacheHit: boolean; ffmpegSpawned: boolean }> => {
     const ac = new AbortController();
-    const timeout = setTimeout(() => ac.abort(), 25_000);
+    const timeout = setTimeout(() => ac.abort(), 45_000);
     const onParentAbort = () => ac.abort();
     if (options.signal) {
       if (options.signal.aborted) ac.abort();

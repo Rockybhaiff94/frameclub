@@ -292,3 +292,31 @@ test('PlaybackOperationCoordinator rejects stale generation completions and rapi
   assert.equal(done.targetAudioTrackIdx, 1);
   assert.equal(done.wasPlaying, true);
 });
+
+test('buildSegmentUrl constructs segment 271 URLs for both website and Discord /.proxy/ paths', async () => {
+  const { buildSegmentUrl, MSE_SEGMENT_DURATION_SEC } = await import('./mseSegmentPlayer.ts');
+  const segIdx = Math.floor(2717 / MSE_SEGMENT_DURATION_SEC);
+  assert.equal(segIdx, 271);
+
+  const webUrl = buildSegmentUrl(
+    'https://frameclub-backend.onrender.com/api/movies/1078664474/segments/0?ticket=abc',
+    segIdx,
+    1,
+    true
+  );
+  assert.equal(
+    webUrl,
+    'https://frameclub-backend.onrender.com/api/movies/1078664474/segments/271?ticket=abc&audioTrack=1&videoCompat=h264'
+  );
+
+  const discordUrl = buildSegmentUrl(
+    '/.proxy/api/movies/1078664474/segments/0?ticket=abc',
+    segIdx,
+    0,
+    true
+  );
+  assert.equal(
+    discordUrl,
+    '/.proxy/api/movies/1078664474/segments/271?ticket=abc&audioTrack=0&videoCompat=h264'
+  );
+});
