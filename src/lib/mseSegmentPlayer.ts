@@ -279,6 +279,10 @@ export class MseSegmentPlayer {
             // ignore eviction errors
           }
           if (this.disposed || gen !== this.generation || ms.readyState !== 'open') return;
+          const segStartSec = segIdx * MSE_SEGMENT_DURATION_SEC;
+          if (Math.abs(sb.timestampOffset - segStartSec) > 0.05) {
+            sb.timestampOffset = segStartSec;
+          }
           sb.appendBuffer(ab);
           await this.waitForNotUpdating(sb);
           this.loadedSegments.add(segIdx);

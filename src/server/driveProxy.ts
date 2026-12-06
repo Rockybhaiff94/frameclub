@@ -2103,8 +2103,6 @@ export async function generateSegmentMp4(
             ]
           : ['-c:v', 'copy']),
         ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']),
-        '-output_ts_offset',
-        String(startSec),
         '-avoid_negative_ts',
         'make_zero',
         '-movflags',
