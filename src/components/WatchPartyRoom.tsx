@@ -519,10 +519,14 @@ export function WatchPartyRoom({
         const currentMoviePos = offset + video.currentTime;
         if (forceSeek || !initialSyncedRef.current) {
           if (msePlayerRef.current) {
-            if (Math.abs(video.currentTime - targetSec) > 0.35) {
+            const alreadyBufferedHere = isTimestampBuffered(video.buffered, video.currentTime, 0.5);
+            const driftThreshold = alreadyBufferedHere ? 30 : 0.35;
+            if (Math.abs(video.currentTime - targetSec) > driftThreshold) {
               void msePlayerRef.current.seekTo(targetSec);
+              setDisplayTime(targetSec);
+            } else {
+              setDisplayTime(video.currentTime);
             }
-            setDisplayTime(targetSec);
           } else if (audioCompatModeRef.current) {
             const localTarget = Math.max(0, targetSec - offset);
             const alreadyBuffered = isTimestampBuffered(video.buffered, localTarget, 0.35);
