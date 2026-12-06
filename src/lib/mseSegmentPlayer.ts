@@ -278,6 +278,28 @@ export class MseSegmentPlayer {
           sb.appendBuffer(ab);
           await this.waitForNotUpdating(sb);
           this.loadedSegments.add(segIdx);
+          if (isPrioritySeek && sb.buffered.length > 0) {
+            const cur = this.opts.video.currentTime;
+            let inside = false;
+            let nearestStart = sb.buffered.start(0);
+            let bestDist = Math.abs(nearestStart - cur);
+            for (let i = 0; i < sb.buffered.length; i++) {
+              const s = sb.buffered.start(i);
+              const e = sb.buffered.end(i);
+              if (cur >= s - 0.1 && cur <= e) {
+                inside = true;
+                break;
+              }
+              const d = Math.abs(s - cur);
+              if (d < bestDist) {
+                bestDist = d;
+                nearestStart = s;
+              }
+            }
+            if (!inside) {
+              this.opts.video.currentTime = nearestStart + 0.05;
+            }
+          }
         });
       await this.appendQueue;
     } catch (err) {
