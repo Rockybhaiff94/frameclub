@@ -569,8 +569,11 @@ export function WatchPartyRoom({
           );
           if (decision.action === 'hard_seek') {
             if (msePlayerRef.current) {
-              void msePlayerRef.current.seekTo(decision.targetSec);
-              setDisplayTime(decision.targetSec);
+              // Do not abort an in-flight MSE segment before its first frame decodes on periodic drift ticks
+              if (hasDecodedFrameRef.current) {
+                void msePlayerRef.current.seekTo(decision.targetSec);
+                setDisplayTime(decision.targetSec);
+              }
             } else if (audioCompatModeRef.current) {
               const localTarget = Math.max(0, decision.targetSec - offset);
               const alreadyBuffered = isTimestampBuffered(video.buffered, localTarget, 0.35);
