@@ -327,26 +327,67 @@ export async function proxyGoogleDriveStream(
   };
 
   const abortController = new AbortController();
+  const onPreHeadersDisconnect = () => {
+    if (!res.writableFinished) abortController.abort();
+  };
+  res.on('close', onPreHeadersDisconnect);
   const timeout = setTimeout(() => abortController.abort(), 45_000);
 
-  let upstream: globalThis.Response;
+  let upstream: globalThis.Response | null = null;
+  let activeToken = accessToken;
+  let refreshedOnce = false;
+  const maxAttempts = 3;
   try {
-    upstream = await fetchDriveUpstream(accessToken, abortController.signal);
-    if (upstream.status === 401 && context?.refreshAccessToken) {
-      const freshToken = await context.refreshAccessToken();
-      if (freshToken) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        upstream = await fetchDriveUpstream(activeToken, abortController.signal);
+        if (upstream.status === 401 && !refreshedOnce && context?.refreshAccessToken) {
+          refreshedOnce = true;
+          const freshToken = await context.refreshAccessToken();
+          if (freshToken) {
+            activeToken = freshToken;
+            await upstream.body?.cancel().catch(() => undefined);
+            upstream = await fetchDriveUpstream(activeToken, abortController.signal);
+          }
+        }
+        const isTransientStatus = upstream.status === 429 || upstream.status >= 500;
+        if (!isTransientStatus || attempt === maxAttempts || abortController.signal.aborted) {
+          break;
+        }
         await upstream.body?.cancel().catch(() => undefined);
-        upstream = await fetchDriveUpstream(freshToken, abortController.signal);
+      } catch (err) {
+        if (attempt === maxAttempts || abortController.signal.aborted) {
+          throw err;
+        }
       }
+      await new Promise<void>((resolve) => {
+        const delayTimer = setTimeout(resolve, 250 * attempt);
+        abortController.signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(delayTimer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+      if (abortController.signal.aborted) {
+        throw new Error('Aborted');
+      }
+    }
+    if (!upstream) {
+      throw new Error('Upstream Google Drive stream unavailable');
     }
   } catch {
     clearTimeout(timeout);
+    res.removeListener('close', onPreHeadersDisconnect);
     if (!res.headersSent) {
       res.status(504).json({ error: 'Upstream Google Drive stream timed out.' });
     }
     return;
   }
   clearTimeout(timeout);
+  res.removeListener('close', onPreHeadersDisconnect);
 
   if (!upstream.ok && upstream.status !== 206) {
     const errText = await upstream.text().catch(() => '');
@@ -451,7 +492,10 @@ export async function proxyGoogleDriveStream(
     });
   }
 
-  req.on('close', cleanup);
+  const onDisconnect = () => {
+    if (!res.writableFinished) cleanup();
+  };
+  res.on('close', onDisconnect);
   res.on('finish', cleanup);
   nodeStream.on('error', () => {
     cleanup();
@@ -558,7 +602,10 @@ export async function proxyRemoteVideoStream(
     });
   }
 
-  req.on('close', cleanup);
+  const onDisconnect = () => {
+    if (!res.writableFinished) cleanup();
+  };
+  res.on('close', onDisconnect);
   res.on('finish', cleanup);
   nodeStream.on('error', () => {
     cleanup();
@@ -657,7 +704,10 @@ export function streamLocalMediaFile(
         },
       });
     }
-    req.on('close', cleanup);
+    const onDisconnect = () => {
+      if (!res.writableFinished) cleanup();
+    };
+    res.on('close', onDisconnect);
     res.on('finish', cleanup);
     stream.pipe(res);
   };
@@ -979,7 +1029,7 @@ export function parseFfmpegProbeOutput(output: string): MediaProbeSummary {
     pixelFormat,
     bitDepth,
   });
-  const containerBrowserSupported = !/matroska|avi|flv|mpegts|asf/i.test(container);
+  const containerBrowserSupported = !/avi|flv|mpegts|asf/i.test(container);
   const needsAudioTranscode = audioTracks.some((t) => !t.browserSupported);
   const needsContainerRemux = !containerBrowserSupported;
   const compatibilityReasons = [...videoCompat.reasons];
@@ -1208,7 +1258,9 @@ async function startLoopbackRangeProxy(
     } else {
       parentSignal.addEventListener('abort', onParentAbort, { once: true });
     }
-    proxyReq.on('close', () => reqController.abort());
+    proxyRes.on('close', () => {
+      if (!proxyRes.writableFinished) reqController.abort();
+    });
 
     try {
       const sourceKey = getRangeCacheSourceKey(source);
@@ -1451,10 +1503,11 @@ export function streamTranscodedAacStream(
   let clientClosed = false;
   let activeCleanup: (() => void) | null = null;
   const onClientClose = () => {
+    if (res.writableFinished) return;
     clientClosed = true;
     activeCleanup?.();
   };
-  req.on('close', onClientClose);
+  res.on('close', onClientClose);
   res.on('finish', () => {
     activeCleanup?.();
   });

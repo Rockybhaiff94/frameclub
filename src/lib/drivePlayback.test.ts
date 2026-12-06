@@ -5,7 +5,7 @@ import express from 'express';
 import { encryptSecret, decryptSecret } from './security.ts';
 import { fallbackStore } from '../server/fallbackStore.ts';
 import { resolveValidDriveAccessToken } from '../server/googleDriveOAuth.ts';
-import { proxyGoogleDriveStream } from '../server/driveProxy.ts';
+import { proxyGoogleDriveStream, parseFfmpegProbeOutput } from '../server/driveProxy.ts';
 
 function startTestApp(handler: express.RequestHandler): Promise<{ baseUrl: string; close: () => Promise<void> }> {
   const app = express();
@@ -299,4 +299,146 @@ test('Test D: Revoked refresh token marks expired cleanly, and 403/404/429 Drive
     else process.env.GOOGLE_CLIENT_SECRET = prevCsec;
     await srv.close();
   }
+});
+
+test('Regression: slow chunked Drive stream completes when req closes early, and aborts on genuine client disconnect', async () => {
+  const origFetch = globalThis.fetch;
+  const chunks = [Buffer.from('CHUNK1-'), Buffer.from('CHUNK2-'), Buffer.from('CHUNK3')];
+  const fullPayload = Buffer.concat(chunks);
+  let upstreamAborted = false;
+  let chunksSent = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith('http://127.0.0.1:')) return origFetch(input, init);
+    if (url.includes('googleapis.com/drive/v3/files/')) {
+      upstreamAborted = false;
+      chunksSent = 0;
+      init?.signal?.addEventListener('abort', () => {
+        upstreamAborted = true;
+      });
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          for (const c of chunks) {
+            if (init?.signal?.aborted) return;
+            await new Promise((r) => setTimeout(r, 25));
+            if (init?.signal?.aborted) return;
+            chunksSent++;
+            controller.enqueue(c);
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 206,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Length': String(fullPayload.length),
+          'Content-Range': `bytes 0-${fullPayload.length - 1}/${fullPayload.length}`,
+        },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const srv = await startTestApp(async (req, res) => {
+    // Explicitly emit 'close' on req to simulate Node.js IncomingMessage ending before response pipes
+    req.emit('close');
+    await proxyGoogleDriveStream(req, res, 'ya29.ok', 'driveFileChunk123', 'video/mp4', { movieId: 904 });
+  });
+
+  try {
+    const resp = await fetch(`${srv.baseUrl}/stream`, { headers: { Range: 'bytes=0-19' } });
+    assert.equal(resp.status, 206);
+    const body = Buffer.from(await resp.arrayBuffer());
+    assert.equal(body.toString(), fullPayload.toString());
+    assert.equal(chunksSent, chunks.length);
+
+    // Now test genuine client disconnect mid-stream
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 30);
+    await assert.rejects(() => fetch(`${srv.baseUrl}/stream`, { signal: ac.signal }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(upstreamAborted, true);
+    assert.ok(chunksSent < chunks.length);
+  } finally {
+    globalThis.fetch = origFetch;
+    await srv.close();
+  }
+});
+
+test('Regression: proxyGoogleDriveStream retries transient 503 Drive errors and succeeds', async () => {
+  const origFetch = globalThis.fetch;
+  let attempts = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith('http://127.0.0.1:')) return origFetch(input, init);
+    if (url.includes('googleapis.com/drive/v3/files/')) {
+      attempts++;
+      if (attempts < 3) {
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      const payload = Buffer.from('RECOVERED_STREAM');
+      return new Response(payload, {
+        status: 206,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Length': String(payload.length),
+          'Content-Range': `bytes 0-${payload.length - 1}/${payload.length}`,
+        },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const srv = await startTestApp(async (req, res) => {
+    await proxyGoogleDriveStream(req, res, 'ya29.ok', 'driveFileRetry123', 'video/mp4', { movieId: 905 });
+  });
+
+  try {
+    const resp = await fetch(`${srv.baseUrl}/stream`, { headers: { Range: 'bytes=0-15' } });
+    assert.equal(resp.status, 206);
+    assert.equal(await resp.text(), 'RECOVERED_STREAM');
+    assert.equal(attempts, 3);
+  } finally {
+    globalThis.fetch = origFetch;
+    await srv.close();
+  }
+});
+
+test('Regression: parseFfmpegProbeOutput classifies Path A (native MKV), Path B (audio-only), and Path C (10-bit HEVC)', () => {
+  const pathAProbe = [
+    "Input #0, matroska,webm, from 'http://127.0.0.1:9999/':",
+    '  Duration: 01:44:00.00, start: 0.000000, bitrate: 4500 kb/s',
+    '  Stream #0:0(eng): Video: h264 (High), yuv420p(tv, bt709, progressive), 1920x1080, 23.98 fps',
+    '  Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo, fltp (default)',
+  ].join('\n');
+  const a = parseFfmpegProbeOutput(pathAProbe);
+  assert.equal(a.containerBrowserSupported, true);
+  assert.equal(a.needsContainerRemux, false);
+  assert.equal(a.needsVideoTranscode, false);
+  assert.equal(a.needsAudioTranscode, false);
+
+  const pathBProbe = [
+    "Input #0, matroska,webm, from 'http://127.0.0.1:9999/':",
+    '  Duration: 01:44:00.00, start: 0.000000, bitrate: 6000 kb/s',
+    '  Stream #0:0(eng): Video: h264 (High), yuv420p(tv, bt709, progressive), 1920x1080, 23.98 fps',
+    '  Stream #0:1(hin): Audio: eac3, 48000 Hz, 5.1(side), fltp (default)',
+  ].join('\n');
+  const b = parseFfmpegProbeOutput(pathBProbe);
+  assert.equal(b.containerBrowserSupported, true);
+  assert.equal(b.needsContainerRemux, false);
+  assert.equal(b.needsVideoTranscode, false);
+  assert.equal(b.needsAudioTranscode, true);
+
+  const pathCProbe = [
+    "Input #0, matroska,webm, from 'http://127.0.0.1:9999/':",
+    '  Duration: 01:44:00.00, start: 0.000000, bitrate: 8000 kb/s',
+    '  Stream #0:0(eng): Video: hevc (Main 10), yuv420p10le(tv, bt709), 1920x1080, 23.98 fps',
+    '  Stream #0:1(eng): Audio: ac3, 48000 Hz, 5.1(side), fltp (default)',
+  ].join('\n');
+  const c = parseFfmpegProbeOutput(pathCProbe);
+  assert.equal(c.needsVideoTranscode, true);
+  assert.equal(c.needsAudioTranscode, true);
 });

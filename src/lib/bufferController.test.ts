@@ -415,7 +415,7 @@ Input #0, matroska,webm, from 'X-Men.2000.1080p.10Bit.BluRay.Hindi.English.mkv':
   assert.equal(parsed10Bit.videoBrowserSupported, false);
   assert.equal(parsed10Bit.needsVideoTranscode, true);
   assert.equal(parsed10Bit.needsAudioTranscode, true);
-  assert.equal(parsed10Bit.needsContainerRemux, true);
+  assert.equal(parsed10Bit.needsContainerRemux, false);
 
   const normal8BitProbe = `
 Input #0, matroska,webm, from 'Resident.Evil.2026.1080p.mkv':

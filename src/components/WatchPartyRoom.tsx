@@ -145,7 +145,7 @@ export function WatchPartyRoom({
   const [needsUnmutePrompt, setNeedsUnmutePrompt] = useState<boolean>(false);
   const [audioDiagnostic, setAudioDiagnostic] = useState<string | null>(null);
   const [audioCompatMode, setAudioCompatMode] = useState<boolean>(() =>
-    /matroska|mkv|avi/i.test(initialRoom.movie.mediaFormat || '')
+    /avi|flv/i.test(initialRoom.movie.mediaFormat || '')
   );
   const [videoCompatMode, setVideoCompatMode] = useState<boolean>(false);
   const [compatStartSec, setCompatStartSec] = useState<number>(0);
@@ -1095,9 +1095,13 @@ export function WatchPartyRoom({
           );
         }
 
+        const selectedTrackUnsupported =
+          tracks.length > 0 && tracks[resolvedIdx]
+            ? tracks[resolvedIdx].browserSupported === false
+            : Boolean(info.needsAudioTranscode);
         const needsVideo = Boolean(info.needsVideoTranscode);
         const needsCompat = Boolean(
-          needsVideo || info.needsAudioTranscode || info.needsContainerRemux
+          needsVideo || selectedTrackUnsupported || info.needsContainerRemux || resolvedIdx > 0
         );
         if (
           needsCompat &&

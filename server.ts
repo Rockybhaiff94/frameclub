@@ -4643,7 +4643,9 @@ export async function createApp() {
   // On-demand 10s keyframe-aligned fMP4 segment endpoint (cached in 64MB LRU for instant random-access seeking)
   app.get('/api/movies/:id/segments/:index', async (req, res) => {
     const ac = new AbortController();
-    req.on('close', () => ac.abort());
+    res.on('close', () => {
+      if (!res.writableFinished) ac.abort();
+    });
     try {
       const movieId = Number.parseInt(String(req.params.id), 10);
       const segIndex = Math.max(0, Number.parseInt(String(req.params.index), 10) || 0);
