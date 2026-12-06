@@ -1866,6 +1866,7 @@ export function WatchPartyRoom({
     const isVercelWebsite =
       typeof window !== 'undefined' &&
       !discord.inDiscord &&
+      !window.location.pathname.startsWith('/.proxy') &&
       window.location.hostname.endsWith('.vercel.app');
     const target = isVercelWebsite
       ? `https://frameclub-backend.onrender.com${room.streamUrl}`

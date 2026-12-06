@@ -279,26 +279,24 @@ export class MseSegmentPlayer {
           await this.waitForNotUpdating(sb);
           this.loadedSegments.add(segIdx);
           if (isPrioritySeek && sb.buffered.length > 0) {
-            const cur = this.opts.video.currentTime;
+            // Compare against the requested target `timeSec` (not video.currentTime, which browser clamps before append)
             let inside = false;
             let nearestStart = sb.buffered.start(0);
-            let bestDist = Math.abs(nearestStart - cur);
+            let bestDist = Math.abs(nearestStart - timeSec);
             for (let i = 0; i < sb.buffered.length; i++) {
               const s = sb.buffered.start(i);
               const e = sb.buffered.end(i);
-              if (cur >= s - 0.1 && cur <= e) {
+              if (timeSec >= s - 0.1 && timeSec <= e) {
                 inside = true;
                 break;
               }
-              const d = Math.abs(s - cur);
+              const d = Math.abs(s - timeSec);
               if (d < bestDist) {
                 bestDist = d;
                 nearestStart = s;
               }
             }
-            if (!inside) {
-              this.opts.video.currentTime = nearestStart + 0.05;
-            }
+            this.opts.video.currentTime = inside ? timeSec : nearestStart + 0.05;
           }
         });
       await this.appendQueue;
