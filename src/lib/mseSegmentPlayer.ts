@@ -1,6 +1,6 @@
 import { logPlaybackDiag } from './playbackOperations';
 
-export const MSE_SEGMENT_DURATION_SEC = 10;
+export const MSE_SEGMENT_DURATION_SEC = 5;
 
 export function pickSupportedMseMime(): string | null {
   if (typeof window === 'undefined' || typeof MediaSource === 'undefined') {

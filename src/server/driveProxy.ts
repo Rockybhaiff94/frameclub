@@ -1932,8 +1932,8 @@ export async function generatePreviewFrame(
   return task;
 }
 
-export const SEGMENT_DURATION_SEC = 10;
-const SEGMENT_CACHE_MAX_ENTRIES = 60;
+export const SEGMENT_DURATION_SEC = 5;
+const SEGMENT_CACHE_MAX_ENTRIES = 120;
 const SEGMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const SEGMENT_CACHE_TTL_MS = 15 * 60 * 1000;
 

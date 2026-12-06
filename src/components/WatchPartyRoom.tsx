@@ -1337,7 +1337,10 @@ export function WatchPartyRoom({
       wasPlaying,
       generation: streamGenerationRef.current,
     });
-    startNoProgressWatchdog('seek', 22_000);
+    startNoProgressWatchdog(
+      'seek',
+      videoCompatModeRef.current ? 45_000 : audioCompatModeRef.current ? 30_000 : 22_000
+    );
     void ensureFreshStreamTicket(false);
 
     // Coalesce rapid consecutive seeks (e.g. 20:00 -> 35:00) so obsolete seeks are cancelled
@@ -2020,7 +2023,7 @@ export function WatchPartyRoom({
       });
       startNoProgressWatchdog(
         audioCompatModeRef.current || videoCompatModeRef.current ? 'compat_load' : 'initial_load',
-        audioCompatModeRef.current || videoCompatModeRef.current ? 25_000 : 18_000
+        videoCompatModeRef.current ? 45_000 : audioCompatModeRef.current ? 30_000 : 18_000
       );
     } else {
       clearNoProgressWatchdog();
